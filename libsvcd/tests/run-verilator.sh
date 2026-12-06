@@ -1,0 +1,100 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-FileCopyrightText: 2026 D. Kevin Cameron
+#
+# run-verilator.sh [-j N] [-k] [TEST.py ...]
+#
+# Runs Verilator's own regression tests that write VCD twice: once on the
+# stock runtime, once on the Super-VCD drop-in (tiny segments, so every
+# test crosses many segment boundaries and forks many savers; VCD exported
+# from the store at close).  Then:
+#   - every VCD from the stock run must match the one exported from the
+#     store: byte-identical where Verilator's own order is deterministic,
+#     at least equivalent (wavediff: order within a time step is not
+#     significant; it changes in parallel runs),
+#   - every store must pass `svcd check` (hashes and keyframe replay),
+#   - a test may fail on the Super-VCD side only if it fails on stock too.
+#
+# Environment: VLT_STOCK (built Verilator tree, default
+# /usr/local/src/verilator), SVCD_TEST_WORK (default ~/build/svcd-vlt),
+# WAVEDIFF (default: wavediff on PATH or ~/.local/bin).
+set -eu
+here=$(cd "$(dirname "$0")" && pwd)
+lib=$(cd "$here/.." && pwd)
+jobs=$(nproc)
+keep=0
+while [ $# -gt 0 ]; do
+    case $1 in
+    -j) jobs=$2; shift 2 ;;
+    -k) keep=1; shift ;;
+    *) break ;;
+    esac
+done
+stock=${VLT_STOCK:-/usr/local/src/verilator}
+work=${SVCD_TEST_WORK:-$HOME/build/svcd-vlt}
+export PATH="$HOME/.local/bin:$PATH"
+command -v wavediff >/dev/null || { echo "run-verilator: wavediff not found (Verilator's golden VCD check needs it)" >&2; exit 2; }
+svcd=$lib/build/svcd
+[ -x "$svcd" ] || { echo "run-verilator: build libsvcd first" >&2; exit 2; }
+
+if [ "$keep" = 0 ]; then
+    rm -rf "$work/stock/test_regress/obj_"* "$work/svcd/test_regress/obj_"*
+fi
+"$lib/verilator/mkroot.sh" "$stock" "$work/stock" stock >/dev/null
+"$lib/verilator/mkroot.sh" "$stock" "$work/svcd" svcd >/dev/null
+
+if [ $# -gt 0 ]; then
+    tests="$*"
+else
+    tests=$(cd "$stock/test_regress" && grep -lE "trace-vcd|'--trace'|\"--trace\"|--trace |\.vcd|VerilatedVcdC" t/*.py | grep -v "_sc" | sort)
+fi
+ntests=$(echo $tests | wc -w)
+echo "run-verilator: $ntests tests, $jobs jobs, work $work"
+
+run_side() { # side env...
+    side=$1; shift
+    ( cd "$work/$side/test_regress" && env VERILATOR_ROOT="$work/$side" "$@" \
+        python3 ./driver.py --vlt --vltmt --jobs "$jobs" $tests > "$work/$side.log" 2>&1 ) || true
+    grep -E "^==TESTS DONE" "$work/$side.log" | tail -1 | sed "s/^/  $side: /"
+}
+run_side stock SVCD=0
+run_side svcd SVCD_VCD=1 SVCD_SEGMENT=4096
+
+# Per-test outcome: the driver's final list names failures as "#scenario/test: ..."
+failed() { grep -E "^#?[a-z]+/t_[A-Za-z0-9_]+: %Error" "$work/$1.log" | sed -E 's/^#?([a-z]+\/t_[A-Za-z0-9_]+):.*/\1/' | sort -u; }
+failed stock > "$work/stock.failed"
+failed svcd > "$work/svcd.failed"
+newfail=$(comm -13 "$work/stock.failed" "$work/svcd.failed")
+
+same=0; equiv=0; differ=0; missing=0; stores=0; badstore=0; parallel=0
+: > "$work/differ.txt"
+# profile_exec.vcd is verilator_gantt's rendering of wall-clock profiling,
+# not trace output; it differs between any two runs.
+for f in $(cd "$work/stock/test_regress" && find obj_* -name "*.vcd" ! -name profile_exec.vcd | sort); do
+    b="$work/svcd/test_regress/$f"
+    if [ ! -f "$b" ]; then
+        missing=$((missing + 1)); echo "missing $f" >> "$work/differ.txt"
+    elif cmp -s "$work/stock/test_regress/$f" "$b"; then
+        same=$((same + 1))
+    elif wavediff --epsilon 0.0000001 "$work/stock/test_regress/$f" "$b" > /dev/null 2>&1; then
+        equiv=$((equiv + 1)); echo "equiv   $f" >> "$work/differ.txt"
+    else
+        differ=$((differ + 1)); echo "differ  $f" >> "$work/differ.txt"
+    fi
+done
+for d in $(cd "$work/svcd/test_regress" && find obj_* -type d -name "*.svcd" | sort); do
+    stores=$((stores + 1))
+    if ! "$svcd" check "$work/svcd/test_regress/$d" > /dev/null 2>> "$work/badstore.txt"; then
+        badstore=$((badstore + 1)); echo "  bad store $d" >> "$work/differ.txt"
+    fi
+    if "$svcd" info "$work/svcd/test_regress/$d" 2>/dev/null | grep -q "^parallel"; then
+        parallel=$((parallel + 1))
+    fi
+done
+echo "  VCD files: $same identical, $equiv equivalent, $differ differ, $missing missing (list: $work/differ.txt)"
+echo "  stores: $stores ($parallel traced in parallel), $badstore failed svcd check"
+echo "  failing on stock: $(wc -l < "$work/stock.failed"), on svcd: $(wc -l < "$work/svcd.failed")"
+if [ -n "$newfail" ]; then
+    echo "  failing only with svcd:"; echo "$newfail" | sed 's/^/    /'
+fi
+[ "$differ" = 0 ] && [ "$missing" = 0 ] && [ "$badstore" = 0 ] && [ -z "$newfail" ] && [ "$same" -gt 0 ]
