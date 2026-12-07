@@ -11,3 +11,4 @@
 #include "svcd_vlt.c"
 #include "svcd_nvc.c"
 #include "svcd_ring.c"
+#include "svcd_index.c"

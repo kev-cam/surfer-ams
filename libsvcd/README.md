@@ -99,6 +99,41 @@ FST writer formats them, a handle written when its value is not the one
 written last (FST drops repeats), delta cycles folded into their time
 step.  `svcd check` replays each segment from the previous keyframe.
 
+## Index
+
+Where runs, slices and segments are, kept in Valkey or Redis (any RESP2
+server; plan, step 4).  The files stay the truth: each store has an
+`ident` file (run, slice, host, pid, state, command), and
+`svcd reindex PATH...` rebuilds every key from the stores under the paths.
+
+A writer joins in when `SVCD_INDEX` is set (`unix:/path`, `host:port`):
+it registers its slice when it opens the store, each saver child
+announces its segment after writing it (sockets and poll only, so it is
+safe in a child forked from a threaded simulator), and the slice is marked
+done at close.  Nothing is added to the simulator's hot path.  An index
+that cannot be reached costs one warning and is left alone for the rest
+of the run.  The run and slice come from `SVCD_RUN` (or
+`SVCD_RUN_PREFIX/<store name>`, or `<store name>@<host>:<pid>`) and
+`SVCD_SLICE` (default `0`).  Keys: `include/svcd_index.h`.
+
+    svcd find                    runs, newest first: slices, state, time reached, result
+    svcd find RUN                its slices (host, pid, path, heartbeat) and segments
+    svcd find RUN TIME           the segment of each slice that holds TIME
+    svcd set RUN result=fail fail_time=12ns message=...
+    svcd find --failed [PREFIX]  failed runs, with `surfer STORE -C 'cursor_set 12ns'`
+    svcd reindex [--clear] PATH...
+
+`regress` (sv2ghdl) records into the index when `SVCD_INDEX` is set: each
+block runs with `SVCD_RUN_PREFIX=regress/<run dir>/<block>`, and each
+result goes to `regress/<run dir>/<block>/<test>` with its status,
+message, log and, from nvc or GHDL report lines, the failure time; so a
+failing test whose store is named after it opens at its failure.
+`results.db` stays the history; the index is the live layer.
+
+No server is needed to build or use libsvcd.  For the tests,
+`valkey-server` from Debian's package runs as any user (unpacked with
+`dpkg-deb -x` under `~/.local`).
+
 ## Surfer
 
 Surfer opens a store like a file: `surfer x.svcd` (any directory with a
@@ -154,6 +189,13 @@ comparison tool, hudson-trading/wavetools).
 (`test/regress`, option `wave`) with `--format=vcd` and with
 `--format=svcd` (256-byte segments), then requires every store to pass
 `svcd check` and its export to equal nvc's VCD (wavediff).
+
+`tests/run-index.sh` starts a private Valkey (or Redis) on a unix socket
+and checks registration, segments announced by the savers, `find`,
+`set` and `--failed`, that `reindex --clear` gives back what the writers
+announced, a writer that died (`dead` after reindex), a moved store, a
+writer with no index (one warning, store whole) and nvc scopes; skipped
+when no server is installed.
 
 `tests/bench-vortex.sh [THREADS...]` times RTLMeter's Vortex (2 clusters x
 4 cores, saxpy) with no trace, stock VCD, Super-VCD and deferred Super-VCD
