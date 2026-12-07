@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # SPDX-FileCopyrightText: 2026 D. Kevin Cameron
 #
-# run-verilator.sh [-j N] [-k] [-d] [TEST.py ...]
+# run-verilator.sh [-j N] [-k] [-d] [-p] [TEST.py ...]
 #
 # Runs Verilator's own regression tests that write VCD twice: once on the
 # stock runtime, once on the Super-VCD drop-in (tiny segments, so every
@@ -18,6 +18,9 @@
 # workers run the trace callbacks on snapshots; 3 dumps per block, so most
 # blocks start from a primed snapshot) and reports how many tests fell back
 # to in-process tracing.
+# -p runs the Super-VCD side on the stock runtime with the preload
+# (build/libsvcd-vlt-preload.so in LD_PRELOAD, `make preload`): the same
+# checks, for models that were not rebuilt.  -p and -d combine.
 #
 # Environment: VLT_STOCK (built Verilator tree, default
 # /usr/local/src/verilator), SVCD_TEST_WORK (default ~/build/svcd-vlt),
@@ -28,11 +31,13 @@ lib=$(cd "$here/.." && pwd)
 jobs=$(nproc)
 keep=0
 defer=0
+preload=0
 while [ $# -gt 0 ]; do
     case $1 in
     -j) jobs=$2; shift 2 ;;
     -k) keep=1; shift ;;
     -d) defer=1; shift ;;
+    -p) preload=1; shift ;;
     *) break ;;
     esac
 done
@@ -42,12 +47,27 @@ export PATH="$HOME/.local/bin:$PATH"
 command -v wavediff >/dev/null || { echo "run-verilator: wavediff not found (Verilator's golden VCD check needs it)" >&2; exit 2; }
 svcd=$lib/build/svcd
 [ -x "$svcd" ] || { echo "run-verilator: build libsvcd first" >&2; exit 2; }
+# The Super-VCD side: the drop-in runtime, or the stock one with the preload
+side=svcd
+preenv=
+if [ "$preload" = 1 ]; then
+    side=preload
+    so=$lib/build/libsvcd-vlt-preload.so
+    [ -f "$so" ] || { echo "run-verilator: make preload first" >&2; exit 2; }
+    # A model built with -fsanitize=address wants libasan first; it runs
+    # fine with the preload ahead of it once told not to check
+    preenv="LD_PRELOAD=$so ASAN_OPTIONS=verify_asan_link_order=0"
+fi
 
 if [ "$keep" = 0 ]; then
-    rm -rf "$work/stock/test_regress/obj_"* "$work/svcd/test_regress/obj_"*
+    rm -rf "$work/stock/test_regress/obj_"* "$work/$side/test_regress/obj_"*
 fi
 "$lib/verilator/mkroot.sh" "$stock" "$work/stock" stock >/dev/null
-"$lib/verilator/mkroot.sh" "$stock" "$work/svcd" svcd >/dev/null
+if [ "$side" = preload ]; then
+    "$lib/verilator/mkroot.sh" "$stock" "$work/preload" stock >/dev/null
+else
+    "$lib/verilator/mkroot.sh" "$stock" "$work/svcd" svcd >/dev/null
+fi
 
 if [ $# -gt 0 ]; then
     tests="$*"
@@ -58,30 +78,30 @@ ntests=$(echo $tests | wc -w)
 echo "run-verilator: $ntests tests, $jobs jobs, work $work"
 
 run_side() { # side env...
-    side=$1; shift
-    ( cd "$work/$side/test_regress" && env VERILATOR_ROOT="$work/$side" "$@" \
-        python3 ./driver.py --vlt --vltmt --jobs "$jobs" $tests > "$work/$side.log" 2>&1 ) || true
-    grep -E "^==TESTS DONE" "$work/$side.log" | tail -1 | sed "s/^/  $side: /"
+    s=$1; shift
+    ( cd "$work/$s/test_regress" && env VERILATOR_ROOT="$work/$s" "$@" \
+        python3 ./driver.py --vlt --vltmt --jobs "$jobs" $tests > "$work/$s.log" 2>&1 ) || true
+    grep -E "^==TESTS DONE" "$work/$s.log" | tail -1 | sed "s/^/  $s: /"
 }
 run_side stock SVCD=0
 if [ "$defer" = 1 ]; then
-    run_side svcd SVCD_VCD=1 SVCD_SEGMENT=4096 SVCD_DEFER=1 SVCD_WORKERS=2 SVCD_BLOCK=3
+    run_side $side $preenv SVCD_VCD=1 SVCD_SEGMENT=4096 SVCD_DEFER=1 SVCD_WORKERS=2 SVCD_BLOCK=3
 else
-    run_side svcd SVCD_VCD=1 SVCD_SEGMENT=4096
+    run_side $side $preenv SVCD_VCD=1 SVCD_SEGMENT=4096
 fi
 
 # Per-test outcome: the driver's final list names failures as "#scenario/test: ..."
 failed() { grep -E "^#?[a-z]+/t_[A-Za-z0-9_]+: %Error" "$work/$1.log" | sed -E 's/^#?([a-z]+\/t_[A-Za-z0-9_]+):.*/\1/' | sort -u; }
 failed stock > "$work/stock.failed"
-failed svcd > "$work/svcd.failed"
-newfail=$(comm -13 "$work/stock.failed" "$work/svcd.failed")
+failed $side > "$work/$side.failed"
+newfail=$(comm -13 "$work/stock.failed" "$work/$side.failed")
 
 same=0; equiv=0; differ=0; missing=0; stores=0; badstore=0; parallel=0
 : > "$work/differ.txt"
 # profile_exec.vcd is verilator_gantt's rendering of wall-clock profiling,
 # not trace output; it differs between any two runs.
 for f in $(cd "$work/stock/test_regress" && find obj_* -name "*.vcd" ! -name profile_exec.vcd | sort); do
-    b="$work/svcd/test_regress/$f"
+    b="$work/$side/test_regress/$f"
     if [ ! -f "$b" ]; then
         missing=$((missing + 1)); echo "missing $f" >> "$work/differ.txt"
     elif cmp -s "$work/stock/test_regress/$f" "$b"; then
@@ -92,25 +112,32 @@ for f in $(cd "$work/stock/test_regress" && find obj_* -name "*.vcd" ! -name pro
         differ=$((differ + 1)); echo "differ  $f" >> "$work/differ.txt"
     fi
 done
-for d in $(cd "$work/svcd/test_regress" && find obj_* -type d -name "*.svcd" | sort); do
+for d in $(cd "$work/$side/test_regress" && find obj_* -type d -name "*.svcd" | sort); do
     stores=$((stores + 1))
-    if ! "$svcd" check "$work/svcd/test_regress/$d" > /dev/null 2>> "$work/badstore.txt"; then
+    if ! "$svcd" check "$work/$side/test_regress/$d" > /dev/null 2>> "$work/badstore.txt"; then
         badstore=$((badstore + 1)); echo "  bad store $d" >> "$work/differ.txt"
     fi
-    if "$svcd" info "$work/svcd/test_regress/$d" 2>/dev/null | grep -q "^parallel"; then
+    if "$svcd" info "$work/$side/test_regress/$d" 2>/dev/null | grep -q "^parallel"; then
         parallel=$((parallel + 1))
     fi
 done
 echo "  VCD files: $same identical, $equiv equivalent, $differ differ, $missing missing (list: $work/differ.txt)"
 echo "  stores: $stores ($parallel traced in parallel), $badstore failed svcd check"
 if [ "$defer" = 1 ]; then
-    fellback=$(cd "$work/svcd/test_regress" && grep -l "svcd: deferred tracing off" obj_*/*/*.log 2>/dev/null | sort -u)
+    fellback=$(cd "$work/$side/test_regress" && grep -l "svcd: deferred tracing off" obj_*/*/*.log 2>/dev/null | sort -u)
     echo "  deferred: fell back to in-process tracing in $(echo "$fellback" | grep -c . || true) runs"
-    echo "$fellback" | grep . | while read -r l; do echo "    $l: $(grep -ho "deferred tracing off ([^)]*)" "$work/svcd/test_regress/$l" | head -1)"; done
-    grep -l "svcd: \(a replay worker\|replay\) failed\|cannot fork replay" "$work/svcd/test_regress"/obj_*/*/*.log 2>/dev/null | sed 's/^/  replay failure: /' || true
+    echo "$fellback" | grep . | while read -r l; do echo "    $l: $(grep -ho "deferred tracing off ([^)]*)" "$work/$side/test_regress/$l" | head -1)"; done
+    grep -l "svcd: \(a replay worker\|replay\) failed\|cannot fork replay" "$work/$side/test_regress"/obj_*/*/*.log 2>/dev/null | sed 's/^/  replay failure: /' || true
 fi
-echo "  failing on stock: $(wc -l < "$work/stock.failed"), on svcd: $(wc -l < "$work/svcd.failed")"
+echo "  failing on stock: $(wc -l < "$work/stock.failed"), on $side: $(wc -l < "$work/$side.failed")"
 if [ -n "$newfail" ]; then
-    echo "  failing only with svcd:"; echo "$newfail" | sed 's/^/    /'
+    echo "  failing only with $side:"; echo "$newfail" | sed 's/^/    /'
+fi
+if [ "$side" = preload ]; then
+    # Every traced model must have been recorded through the preload: a
+    # missing store would show as a missing VCD above, a refusal is logged
+    refused=$(cd "$work/preload/test_regress" && grep -l "svcd preload:" obj_*/*/*.log 2>/dev/null | sort -u)
+    echo "  preload refused or warned in $(echo "$refused" | grep -c . || true) runs"
+    echo "$refused" | grep . | while read -r l; do echo "    $l: $(grep -h "svcd preload:" "$work/preload/test_regress/$l" | head -1)"; done
 fi
 [ "$differ" = 0 ] && [ "$missing" = 0 ] && [ "$badstore" = 0 ] && [ -z "$newfail" ] && [ "$same" -gt 0 ]

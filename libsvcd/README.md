@@ -12,10 +12,14 @@ footer, hashes) and an append-only `manifest`.  The plan this belongs to is
 Licence: GPL-3.0-or-later (`COPYING`).  The Verilator drop-in in
 `verilator/include` is modified from Verilator's own files (LGPL-3.0-only
 OR Artistic-2.0) and compiles libsvcd in, so a runtime built from it is GPL.
+The preload (`verilator/preload`) compiles in ldx's `ldx_hook_x86.c`
+(`LDX_X86`, default `/usr/local/src/ldx/examples/x86-runtime`), which is
+under ldx's dual licence (PolyForm Noncommercial or commercial), not GPL.
 
 ## Build
 
     smak            # build/libsvcd.a, build/libsvcd.so, build/svcd
+    smak preload    # build/libsvcd-vlt-preload.so (VERILATOR_ROOT, LDX_X86)
     build/svcd info|check|export-vcd STORE
 
 No link dependencies: zstd is loaded with dlopen (raw segments if absent).
@@ -80,6 +84,55 @@ machines: they need the snapshots and the model's trace code, nothing else.
 
 `verilator/mkroot.sh STOCK_ROOT DEST` makes a shadow `VERILATOR_ROOT`
 (links to a built Verilator, with the drop-in swapped in).
+
+### Stock binaries: the preload
+
+`build/libsvcd-vlt-preload.so` (`make preload`) records a model that was
+built against Verilator's own runtime, without rebuilding it:
+
+    LD_PRELOAD=libsvcd-vlt-preload.so ./Vmodel +trace
+
+The result is the same store the drop-in writes, and the environment
+variables are the same, deferred tracing included.  At load time the
+library does the following:
+
+1. It reads the executable's symbol table. A PIE executable's own
+   functions are not in the dynamic table, and calls inside it bypass
+   LD_PRELOAD.
+2. It finds the runtime's functions and patches 16 entry points with ldx's
+   x86-64 entry patching (`ldx/examples/x86-runtime`):
+   - `VerilatedVcd::open`, `openNextImp`, `closePrev`, `closeErr`, `flush`
+     and `declare`;
+   - the nine per-change `full*` functions;
+   - `VerilatedTrace::dump`. The VCD hooks that dump calls are inlined into
+     it in a normal `-Os` runtime build, so it is re-implemented whole.
+3. A `VerilatedVcd` that is not recording calls the originals through
+   their trampolines.
+
+The library reads and writes the runtime's objects directly. It is built
+against the headers of the same Verilator version as the model
+(`VERILATOR_ROOT`, compiled with `-fno-access-control`). At start-up it
+checks the version string and every symbol, and after `open()` it checks
+the object layout. If anything is missing or different, it warns and the
+model writes plain VCD.
+
+| Variable | Effect |
+|---|---|
+| `SVCD_PRELOAD_VERBOSE=1` | report what was patched and recorded |
+| `SVCD_PRELOAD_FORCE=1` | patch even if the model's Verilator version differs |
+
+Limits:
+- Linux x86-64 only.
+- The binary must not be stripped.
+- Up to 16 stores can be open at once; further files are written as plain
+  VCD.
+- A model built with `-fsanitize=address` needs
+  `ASAN_OPTIONS=verify_asan_link_order=0`.
+- Deferred tracing falls back to in-process tracing for force/release only
+  when the model's symbol table shows a `VlForce` function. The drop-in
+  knows this from its header instead.
+- Programs started by the model inherit `LD_PRELOAD`. A program without
+  `VerilatedVcd` is left alone, at a cost of about 1.5 ms at start-up.
 
 ## nvc
 
@@ -182,7 +235,9 @@ picture.
 4 KiB segments, then requires every VCD to match the one exported from the
 store, every store to pass `svcd check` (hashes plus keyframe replay), and
 no test to fail only with the drop-in.  `-d` does the same with deferred
-tracing (3 dumps per block, so most blocks start from a primed snapshot).  Needs `wavediff` (Verilator's VCD
+tracing (3 dumps per block, so most blocks start from a primed snapshot).
+`-p` runs the same checks with the stock runtime and the preload instead of
+the drop-in, and combines with `-d`.  Needs `wavediff` (Verilator's VCD
 comparison tool, hudson-trading/wavetools).
 
 `tests/run-nvc.sh NVC_SRC NVC_BUILD` runs nvc's own waveform tests
@@ -198,10 +253,12 @@ writer with no index (one warning, store whole) and nvc scopes; skipped
 when no server is installed.
 
 `tests/bench-vortex.sh [THREADS...]` times RTLMeter's Vortex (2 clusters x
-4 cores, saxpy) with no trace, stock VCD, Super-VCD and deferred Super-VCD
-(simulation pinned to P-cores, workers on the rest).
+4 cores, saxpy) with no trace, Verilator's VCD and FST writers, the drop-in
+(in-process and deferred) and the preload on the stock binary (in-process
+and deferred), simulation pinned to P-cores, workers on the rest.  Every
+store's export is compared with the stock VCD.
 
-## Results (2026-12-06, i9-12900H, Verilator 5.051 devel)
+## Results (i9-12900H, Verilator 5.051 devel)
 
 nvc waveform tests: 28 of 28 equal (wavediff), every store passes
 `svcd check` (up to 22 segments each).
@@ -230,18 +287,53 @@ in-process; deferred: 118 by replay workers, 17 fell back: 16 use
 force/release, 1 has two models); the same 9 tests fail on both runtimes
 (debug and coverage binaries missing from the Verilator tree).
 
+Verilator suite through the preload (stock runtime, `-p`), in-process and
+deferred: the same 143 VCD files byte-identical, 133 stores pass `svcd
+check`, the same 9 failures as stock.  Two runs are refused: the test
+built with `--runtime-debug` (`_GLIBCXX_DEBUG` containers, a different
+layout), which writes plain VCD as it should.
+
+Benchmarks (2026-12-07, `tests/bench-vortex.sh 1 4` and
+`tests/bench-rtlmeter.sh`, best of 2, simulation pinned to P-cores,
+deferred workers (10) on the other cores, every export byte-identical to
+the stock VCD).  "stock" is Verilator's own runtime; "pre" is the same
+stock binary run with the preload.
+
 Vortex sane, saxpy run to completion (~20,000 cycles, 40,000 dumps of a
-628 KB / 994 KB model state), best of 2, every export byte-identical to the
-stock VCD.  Simulation pinned to P-cores; deferred workers (10) on the
-other cores:
+628 KB / 994 KB model state):
 
-| threads | no trace | stock VCD | Super-VCD | deferred | VCD | store |
-|---|---|---|---|---|---|---|
-| 1 | 64.3 s | 234.8 s | 225.0 s | 92.9 s | 14,981 MB | 584 MB |
-| 4 | 18.9 s | 105.7 s | 90.3 s | 38.7 s | 15,012 MB | 613 MB |
+| threads | no trace | VCD | FST | drop-in | drop-in deferred | pre | pre deferred | VCD | FST | store |
+|---|---|---|---|---|---|---|---|---|---|---|
+| 1 | 63.4 s | 227.1 s | 233.6 s | 220.5 s | 92.7 s | 224.1 s | 97.4 s | 14,981 MB | 436 MB | 584 MB |
+| 4 | 21.1 s | 104.2 s | 242.0 s | 95.9 s | 40.1 s | 93.9 s | 41.6 s | 15,012 MB | 436 MB | 613 MB |
 
-In-process, 65% of a traced run is Verilator's per-dump change detection in
-the generated model (`trace_chg_*`); the output format is under 1%.
-Deferred tracing moves that work to the workers: what is left on the
-simulation threads is the state copy (about 1 s at 4 threads, ~40 GB/s)
-and memory-bandwidth contention with the workers.
+VeeR-EH1 default, cmark, first 500,000 cycles (1,000,000 dumps of a
+1.2 MB model state), 1 thread:
+
+| no trace | VCD | FST | drop-in | drop-in deferred | pre | pre deferred | VCD | FST | store |
+|---|---|---|---|---|---|---|---|---|---|
+| 2.0 s | 25.5 s | 27.2 s | 24.7 s | 42.0 s | 22.0 s | 42.1 s | 5,881 MB | 134 MB | 397 MB |
+
+In-process, most of a traced run is Verilator's per-dump change detection
+in the generated model (`trace_chg_*`, 65% on Vortex); the output format
+is under 1%, so the in-process store is only a little faster than VCD.
+Deferred tracing moves the change detection to the workers.  What is left
+on the simulation threads is the state copy (about 1 s at 4 threads on
+Vortex, ~35-40 GB/s) and memory-bandwidth contention with the workers.
+
+Deferred tracing pays when copying the state costs less than the change
+detection it replaces.  On Vortex (3 ms of simulation per cycle) it is
+2.4 times faster than VCD at 1 thread and 2.6 times at 4.  On EH1 the
+state is 1.2 MB, mostly memories the trace never reads, and a dump comes
+every 2 us of simulation.  Copying it (35 us per dump) costs more than
+change detection does, so deferred is slower there.  Next step: copy only
+the byte ranges the trace callbacks read.
+
+FST has one writer thread, so at 4 threads it is slower than VCD.
+
+The 2026-12-06 numbers for "stock VCD" (234.8 s and 105.7 s) were in fact
+the drop-in's SVCD=0 path.  The old bench passed VERILATOR_ROOT in the
+environment, and the generated Vsim.mk overrides that, so both builds got
+the drop-in.  The bench now passes it on the make command line and checks
+each binary for the drop-in.  The true stock numbers are close to the old
+ones (227.1 s and 104.2 s).
