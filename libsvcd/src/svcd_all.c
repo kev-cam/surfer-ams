@@ -9,4 +9,5 @@
 #include "svcd_writer.c"
 #include "svcd_reader.c"
 #include "svcd_vlt.c"
+#include "svcd_nvc.c"
 #include "svcd_ring.c"

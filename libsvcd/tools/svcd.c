@@ -5,6 +5,7 @@
  */
 #include "svcd.h"
 #include "svcd_vlt.h"
+#include "svcd_nvc.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -15,7 +16,7 @@ static int usage(void)
     fprintf(stderr,
             "usage: svcd info STORE\n"
             "       svcd check STORE       (files, hashes, keyframe replay)\n"
-            "       svcd export-vcd STORE [-o FILE]\n"
+            "       svcd export-vcd STORE [-o FILE]  (-o needed for an nvc store)\n"
             "       svcd version\n");
     return 2;
 }
@@ -67,10 +68,21 @@ int main(int argc, char **argv)
                     printf("parallel  %llu trace buffers\n", (unsigned long long)c.parallel_buffers);
             }
         }
+        if (!strcmp(svcd_store_dialect(s), SVCD_NVC_DIALECT)) {
+            svcd_nvc_counts c;
+            if (svcd_nvc_count(s, &c, err, sizeof err) == 0)
+                printf("changes   %llu of %llu variables in %llu time steps, %llu delta cycles\n",
+                       (unsigned long long)c.values, (unsigned long long)c.vars,
+                       (unsigned long long)c.steps, (unsigned long long)c.deltas);
+            else
+                fprintf(stderr, "%s\n", err);
+        }
     } else if (!strcmp(cmd, "check")) {
         rc = svcd_store_check(s, err, sizeof err);
         if (!rc && !strcmp(svcd_store_dialect(s), SVCD_VLT_DIALECT))
             rc = svcd_vlt_verify(s, err, sizeof err);
+        else if (!rc && !strcmp(svcd_store_dialect(s), SVCD_NVC_DIALECT))
+            rc = svcd_nvc_verify(s, err, sizeof err);
         if (rc) fprintf(stderr, "%s\n", err);
         else printf("ok: %zu segments\n", svcd_store_nsegs(s));
     } else if (!strcmp(cmd, "export-vcd")) {
@@ -78,7 +90,12 @@ int main(int argc, char **argv)
         for (int i = 3; i < argc; ++i)
             if (!strcmp(argv[i], "-o") && i + 1 < argc) out = argv[++i];
             else { svcd_store_close(s); return usage(); }
-        if (strcmp(svcd_store_dialect(s), SVCD_VLT_DIALECT)) {
+        if (!strcmp(svcd_store_dialect(s), SVCD_NVC_DIALECT)) {
+            if (svcd_nvc_export_vcd(s, out, err, sizeof err)) {
+                fprintf(stderr, "%s\n", err);
+                rc = 1;
+            }
+        } else if (strcmp(svcd_store_dialect(s), SVCD_VLT_DIALECT)) {
             fprintf(stderr, "svcd: no VCD exporter for dialect '%s' yet\n", svcd_store_dialect(s));
             rc = 1;
         } else if (svcd_vlt_export_vcd(s, out, err, sizeof err)) {

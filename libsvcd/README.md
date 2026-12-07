@@ -81,6 +81,24 @@ machines: they need the snapshots and the model's trace code, nothing else.
 `verilator/mkroot.sh STOCK_ROOT DEST` makes a shadow `VERILATOR_ROOT`
 (links to a built Verilator, with the drop-in swapped in).
 
+## nvc
+
+`nvc --wave=x.svcd --format=svcd` (nvc master, `src/rt/wave.c`, with
+this library's writer vendored in `thirdparty/svcd`) writes a store in
+the `nvc` dialect (`include/svcd_nvc.h`).  Each dumped signal has a net
+tap on it, an in-line receiver called at the event in every delta cycle,
+which appends the signal's raw bytes to the log: no formatting, no
+postponed callbacks.  The declarations are nvc's FST ones; the schema
+keeps the VCD header FST gives them and, per variable, how nvc formats
+its values.  At the end of a time step past the segment size the log is
+sealed, with the signals' values as the keyframe.
+
+`svcd export-vcd x.svcd -o x.vcd` writes a VCD equal (wavediff) to what
+`nvc --format=vcd` writes for the same run: values formatted as nvc's
+FST writer formats them, a handle written when its value is not the one
+written last (FST drops repeats), delta cycles folded into their time
+step.  `svcd check` replays each segment from the previous keyframe.
+
 ## Tests
 
 `tests/run-verilator.sh` runs Verilator's own tests that write VCD
@@ -91,11 +109,37 @@ no test to fail only with the drop-in.  `-d` does the same with deferred
 tracing (3 dumps per block, so most blocks start from a primed snapshot).  Needs `wavediff` (Verilator's VCD
 comparison tool, hudson-trading/wavetools).
 
+`tests/run-nvc.sh NVC_SRC NVC_BUILD` runs nvc's own waveform tests
+(`test/regress`, option `wave`) with `--format=vcd` and with
+`--format=svcd` (256-byte segments), then requires every store to pass
+`svcd check` and its export to equal nvc's VCD (wavediff).
+
 `tests/bench-vortex.sh [THREADS...]` times RTLMeter's Vortex (2 clusters x
 4 cores, saxpy) with no trace, stock VCD, Super-VCD and deferred Super-VCD
 (simulation pinned to P-cores, workers on the rest).
 
 ## Results (2026-12-06, i9-12900H, Verilator 5.051 devel)
+
+nvc waveform tests: 28 of 28 equal (wavediff), every store passes
+`svcd check` (up to 22 segments each).
+
+nvc, 256 cells (LFSR vector, counter, integer, enum, real each), 20,000
+cycles, 32 M value changes over 40,001 time steps, export equal to
+`--format=vcd`:
+
+| dump | time | size |
+|---|---|---|
+| none | 1.2 s | - |
+| svcd (zstd 1, default) | 2.1 s | 185 MB |
+| svcd zstd 3 | 2.2 s | 170 MB |
+| FST | 5.9 s | 63 MB |
+| VCD | 8.1 s | 616 MB |
+
+Tracing costs the simulation 0.9 s with svcd against 4.6 s with FST.  The
+store is raw values (a `std_logic_vector(31 downto 0)` is 32 bytes) under
+fast compression; at zstd 6 and above the two saver processes fall
+behind and the simulation waits.  Recompressing sealed segments elsewhere
+is left for later.
 
 Verilator suite: 143 VCD files from 104 tests, all byte-identical, in-process
 and deferred; 135 stores pass `svcd check` (57 traced in parallel
