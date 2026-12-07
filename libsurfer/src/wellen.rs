@@ -60,6 +60,9 @@ pub enum HeaderResult {
     LocalBytes(Box<wellen::viewers::HeaderResult<std::io::Cursor<Vec<u8>>>>),
     /// Result of querying a remote surfer server (which has used wellen).
     Remote(std::sync::Arc<Hierarchy>, FileFormat, String, usize),
+    /// The hierarchy of a Super-VCD store (libsvcd).
+    #[cfg(all(not(windows), not(target_arch = "wasm32")))]
+    Svcd(Box<svcd::Header>),
 }
 
 pub enum BodyResult {

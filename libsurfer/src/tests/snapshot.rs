@@ -3988,3 +3988,15 @@ snapshot_ui_with_file_and_msgs! {set_bit_indices_translator, "examples/bit_indic
     Message::VariableFormatChange(MessageTarget::Explicit(DisplayedFieldRef{item: DisplayedItemRef(1), field: vec![]}), String::from("Binary")),
     Message::VariableFormatChange(MessageTarget::Explicit(DisplayedFieldRef{item: DisplayedItemRef(2), field: vec![]}), String::from("Set bit indices")),
 ]}
+
+// A Super-VCD store that nvc wrote (--format=svcd) and the VCD nvc wrote
+// (--format=vcd) for the same run: the two pictures must be the same.
+#[cfg(all(not(windows), not(target_arch = "wasm32")))]
+snapshot_ui_with_file_and_msgs! {svcd_store_from_nvc, "examples/svcd/types.svcd", [
+    Message::AddScope(ScopeRef::from_strs(&["t1"]), true),
+]}
+
+#[cfg(all(not(windows), not(target_arch = "wasm32")))]
+snapshot_ui_with_file_and_msgs! {svcd_store_from_nvc_as_vcd, "examples/svcd/types.vcd", [
+    Message::AddScope(ScopeRef::from_strs(&["t1"]), true),
+]}

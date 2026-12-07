@@ -99,6 +99,47 @@ FST writer formats them, a handle written when its value is not the one
 written last (FST drops repeats), delta cycles folded into their time
 step.  `svcd check` replays each segment from the previous keyframe.
 
+## Surfer
+
+Surfer opens a store like a file: `surfer x.svcd` (any directory with a
+`schema` and a `manifest`; native builds other than Windows).  The Rust
+crate `svcd` (`rust/`, built into Surfer) compiles the reading half of
+this library and gives wellen what it needs:
+
+- the hierarchy: the schema's VCD header, parsed by wellen's own VCD
+  reader, so a store shows the same scopes, names and VHDL types as a
+  VCD of the same run;
+- the signals: `svcd_nvc_replay()` passes every time step and each
+  changed handle's VCD value token, which go into wellen's encoder.
+
+The whole store is replayed when it is opened, as wellen reads a whole
+VCD body: segments in parallel, each from the keyframe before it
+(`svcd_nvc_replay_segments()`), fed to the encoder in order.  Loading
+only the signals on screen needs a signal source of our own, and wellen
+0.25 exports neither `SignalSourceImplementation` nor the encoder's
+`append` (which its VCD reader parallelises with); that comes with
+Surfer's own container for stores (plan, step 5).
+
+Opening the 256-cell nvc run above (185 MB store, 32 M changes, 1794
+variables), as Surfer does, then loading every signal
+(`cargo run --release -p svcd --example load_time`):
+
+| file | open | load all | total |
+|---|---|---|---|
+| store | 2.6 s | 0.14 s | 2.7 s |
+| FST (63 MB) | 0.15 s | 2.5 s | 2.6 s |
+| VCD (616 MB) | 0.6 s | 0.1 s | 0.7 s |
+
+Of the store's 2.6 s, decompressing and walking the log is about 1 s of
+CPU and formatting 543 MB of value tokens 1.7 s (both in parallel); the
+rest is wellen's encoder, on one thread.
+
+`cargo test -p svcd` compares, for every variable, the changes wellen
+reads from a store with those it reads from nvc's VCD of the same run
+(one segment and many); Surfer's snapshot tests `svcd_store_from_nvc`
+and `svcd_store_from_nvc_as_vcd` render the two and must be the same
+picture.
+
 ## Tests
 
 `tests/run-verilator.sh` runs Verilator's own tests that write VCD

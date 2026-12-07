@@ -1,0 +1,14 @@
+[package]
+name = "svcd"
+description = "Super-VCD (libsvcd) waveform stores as wellen hierarchies and signal sources"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+links = "svcd"
+
+[dependencies]
+wellen.workspace = true
+
+[build-dependencies]
+cc = "1"

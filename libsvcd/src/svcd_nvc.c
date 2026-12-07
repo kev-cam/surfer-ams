@@ -185,64 +185,74 @@ static void nvc_put_esc(FILE *f, const uint8_t *s, size_t n)
     }
 }
 
-/* Where formatted values go.  FST's writer drops a value that is the
- * handle's last one, so a handle's line is written when it is not the
- * line written for it last; before the first is written, "#time". */
+/* Where formatted values go: a VCD value token per handle ("1", "b0101",
+ * "r0.5", "sabc").  FST's writer drops a value that is the handle's last
+ * one, so a token is passed on when it is not the one passed on last. */
+typedef struct nvc_tok {
+    char *p;
+    uint32_t len, cap;
+} nvc_tok;
+
 typedef struct nvc_sink {
-    FILE *f;
-    FILE *mem;          /* the line being made */
-    char *line;
-    size_t line_len;
-    char ***last;       /* [variable][handle] last line, malloc'ed */
-    uint64_t time;
-    int time_due;       /* "#time" not written yet for this step */
-    int all;            /* keep every handle's line, write none (the
-                           $dumpvars block, written afterwards) */
+    nvc_tok tok;        /* the token being made */
+    nvc_tok **last;     /* [variable][handle] the last token passed on */
+    int all;            /* pass every handle on (the first time step) */
+    int oom;
+    svcd_nvc_value_fn value;
+    void *user;
 } nvc_sink;
 
-static void nvc_emit(nvc_sink *k, uint32_t vi, uint32_t h)
+static int nvc_tok_room(nvc_tok *t, size_t more)
 {
-    fflush(k->mem);
-    const char *line = k->line;
-    size_t n = k->line_len;
-    char **slot = &k->last[vi][h];
-    if (!k->all && *slot && strlen(*slot) == n && !memcmp(*slot, line, n)) {
-        rewind(k->mem);
+    if (t->len + more <= t->cap) return 0;
+    size_t cap = t->cap ? t->cap : 64;
+    while (cap < t->len + more) cap *= 2;
+    char *p = (char *)realloc(t->p, cap);
+    if (!p) return -1;
+    t->p = p;
+    t->cap = (uint32_t)cap;
+    return 0;
+}
+
+static void nvc_tok_put(nvc_sink *k, const void *p, size_t n)
+{
+    if (nvc_tok_room(&k->tok, n)) {
+        k->oom = 1;
         return;
     }
-    if (k->time_due) {
-        fprintf(k->f, "#%" PRIu64 "\n", k->time);
-        k->time_due = 0;
+    memcpy(k->tok.p + k->tok.len, p, n);
+    k->tok.len += (uint32_t)n;
+}
+
+static void nvc_emit(nvc_sink *k, const nvc_var *v, uint32_t vi, uint32_t h)
+{
+    nvc_tok *t = &k->tok, *last = &k->last[vi][h];
+    if (!k->oom && (k->all || last->len != t->len || memcmp(last->p, t->p, t->len))) {
+        last->len = 0;
+        if (nvc_tok_room(last, t->len))
+            k->oom = 1;
+        else {
+            memcpy(last->p, t->p, t->len);
+            last->len = t->len;
+            if (k->value) k->value(k->user, nvc_handle(v, h), t->p, t->len);
+        }
     }
-    if (!k->all) fwrite(line, 1, n, k->f);
-    char *copy = (char *)malloc(n + 1);
-    if (copy) {
-        memcpy(copy, line, n);
-        copy[n] = 0;
-    }
-    free(*slot);
-    *slot = copy;
-    rewind(k->mem);
+    t->len = 0;
 }
 
 /* One FST variable's value, as FST's VCD conversion writes it */
 static void nvc_put(nvc_sink *k, const nvc_var *v, uint32_t vi, uint32_t h, const char *val, size_t n)
 {
-    FILE *f = k->mem;
-    char id[16];
-    nvc_vcd_id(id, nvc_handle(v, h));
     if (v->v.vartype == SVCD_NVC_VT_GEN_STRING) {
-        fputc('s', f);
-        nvc_put_esc(f, (const uint8_t *)val, n);
-        fprintf(f, " %s\n", id);
+        nvc_tok_put(k, "s", 1);
+        nvc_tok_put(k, val, n); /* raw: the VCD writer escapes it */
     } else if (n == 1)
-        fprintf(f, "%c%s\n", val[0], id);
+        nvc_tok_put(k, val, 1);
     else {
-        fputc('b', f);
-        fwrite(val, 1, n, f);
-        fprintf(f, " %s\n", id);
+        nvc_tok_put(k, "b", 1);
+        nvc_tok_put(k, val, n);
     }
-    nvc_emit(k, vi, h);
+    nvc_emit(k, v, vi, h);
 }
 
 /* fst_fmt_*: the variable's FST values from its raw bytes */
@@ -268,8 +278,11 @@ static void nvc_format(nvc_sink *k, const nvc_var *var, uint32_t vi, const uint8
         memcpy(&d, raw, 8);
         char id[16];
         nvc_vcd_id(id, nvc_handle(var, 0));
-        fprintf(k->mem, "r%.16g %s\n", d, id);
-        nvc_emit(k, vi, 0);
+        (void)id;
+        char rb[40];
+        int rn = snprintf(rb, sizeof rb, "r%.16g", d);
+        nvc_tok_put(k, rb, rn > 0 ? (size_t)rn : 0);
+        nvc_emit(k, var, vi, 0);
         break;
     }
     case SVCD_NVC_F_PHYSICAL: {
@@ -390,57 +403,41 @@ static int nvc_run(nvc_replay *r, const uint8_t *p, size_t len, char *err, size_
 }
 
 /*----------------------------------------------------------------------
- * VCD export
+ * Replay with formatting, and VCD export on it
  */
-typedef struct nvc_export {
-    FILE *f;
+typedef struct nvc_play {
+    const nvc_schema *sc;
     nvc_sink sink;
-    uint8_t *out;      /* values last written */
+    uint8_t *out;      /* values last formatted */
+    uint8_t *want;     /* per variable */
     uint32_t *changed; /* variables changed in this time step, in order */
     uint8_t *mark;
     uint32_t nchanged;
-    int started;       /* the first time step was written */
+    int started;       /* the first time step was passed on */
     int have_step;     /* records seen for the current time step */
     uint64_t step;     /* its time */
-    uint64_t written;  /* last #time written */
-    int wrote_time;
-} nvc_export;
+    uint64_t passed;   /* last time passed on */
+    svcd_nvc_time_fn time;
+} nvc_play;
 
 static void nvc_flush_step(nvc_replay *r)
 {
-    nvc_export *x = (nvc_export *)r->user;
+    nvc_play *x = (nvc_play *)r->user;
     const nvc_schema *sc = r->sc;
+    nvc_sink *k = &x->sink;
     if (!x->have_step) return;
 
-    nvc_sink *k = &x->sink;
+    if (x->time) x->time(k->user, x->step, x->started ? SVCD_NVC_STEP : SVCD_NVC_FIRST);
+    x->passed = x->step;
     if (!x->started) {
         /* The values at the end of the first step, every variable */
-        fprintf(x->f, "#%" PRIu64 "\n$dumpvars\n", x->step);
         k->all = 1;
-        k->time_due = 0;
         for (uint32_t i = 0; i < sc->nvars; ++i)
-            nvc_format(k, &sc->vars[i], i, r->state + sc->vars[i].off);
+            if (x->want[i]) nvc_format(k, &sc->vars[i], i, r->state + sc->vars[i].off);
         k->all = 0;
-        /* In FST's order: its first frame has the handles from the last */
-        uint32_t maxh = 0;
-        for (uint32_t i = 0; i < sc->nvars; ++i)
-            for (uint32_t h = 0; h < sc->vars[i].v.count; ++h)
-                if (nvc_handle(&sc->vars[i], h) > maxh) maxh = nvc_handle(&sc->vars[i], h);
-        const char **byh = (const char **)calloc((size_t)maxh + 1, sizeof(char *));
-        for (uint32_t i = 0; byh && i < sc->nvars; ++i)
-            for (uint32_t h = 0; h < sc->vars[i].v.count; ++h)
-                byh[nvc_handle(&sc->vars[i], h)] = k->last[i][h];
-        for (uint32_t h = maxh; byh && h > 0; --h)
-            if (byh[h]) fputs(byh[h], x->f);
-        free(byh);
-        fputs("$end\n", x->f);
         memcpy(x->out, r->state, sc->state_bytes);
         x->started = 1;
-        x->written = x->step;
-        x->wrote_time = 1;
     } else {
-        k->time = x->step;
-        k->time_due = 1;
         for (uint32_t c = 0; c < x->nchanged; ++c) {
             const uint32_t vi = x->changed[c];
             const nvc_var *v = &sc->vars[vi];
@@ -448,7 +445,6 @@ static void nvc_flush_step(nvc_replay *r)
             nvc_format(k, v, vi, r->state + v->off);
             memcpy(x->out + v->off, r->state + v->off, v->v.vsize);
         }
-        if (!k->time_due) x->written = x->step;
     }
     for (uint32_t c = 0; c < x->nchanged; ++c) x->mark[x->changed[c]] = 0;
     x->nchanged = 0;
@@ -457,7 +453,7 @@ static void nvc_flush_step(nvc_replay *r)
 
 static int nvc_x_time(nvc_replay *r, uint64_t t, uint32_t delta)
 {
-    nvc_export *x = (nvc_export *)r->user;
+    nvc_play *x = (nvc_play *)r->user;
     (void)delta;
     if (x->have_step && t != x->step) nvc_flush_step(r);
     x->step = t;
@@ -467,8 +463,8 @@ static int nvc_x_time(nvc_replay *r, uint64_t t, uint32_t delta)
 
 static int nvc_x_value(nvc_replay *r, uint32_t i)
 {
-    nvc_export *x = (nvc_export *)r->user;
-    if (!x->mark[i]) {
+    nvc_play *x = (nvc_play *)r->user;
+    if (x->want[i] && !x->mark[i]) {
         x->mark[i] = 1;
         x->changed[x->nchanged++] = i;
     }
@@ -477,65 +473,98 @@ static int nvc_x_value(nvc_replay *r, uint32_t i)
 
 static int nvc_x_end(nvc_replay *r, uint64_t t)
 {
-    nvc_export *x = (nvc_export *)r->user;
+    nvc_play *x = (nvc_play *)r->user;
     nvc_flush_step(r);
     /* As fst_close: the time the simulation ended */
-    if (!x->started || x->written != t) fprintf(x->f, "#%" PRIu64 "\n", t);
-    x->written = t;
+    if (x->time && (!x->started || x->passed != t)) x->time(x->sink.user, t, SVCD_NVC_END);
+    x->passed = t;
     return 0;
 }
 
-int svcd_nvc_export_vcd(svcd_store *s, const char *out, char *err, size_t errlen)
+int svcd_nvc_replay(svcd_store *s, const uint8_t *want, size_t nwant, svcd_nvc_time_fn time,
+                    svcd_nvc_value_fn value, void *user, char *err, size_t errlen)
+{
+    return svcd_nvc_replay_segments(s, 0, svcd_store_nsegs(s), want, nwant, time, value, user, err,
+                                    errlen);
+}
+
+int svcd_nvc_replay_segments(svcd_store *s, size_t first, size_t count, const uint8_t *want,
+                             size_t nwant, svcd_nvc_time_fn time, svcd_nvc_value_fn value,
+                             void *user, char *err, size_t errlen)
 {
     nvc_schema sc;
     if (nvc_parse(s, &sc, err, errlen)) return -1;
+    const size_t nsegs = svcd_store_nsegs(s);
+    if (first > nsegs || count > nsegs - first) {
+        free(sc.vars);
+        return nvc_fail(err, errlen, "replay: no such segments%s", NULL);
+    }
 
     int rc = -1;
-    FILE *f = NULL;
-    nvc_export x;
+    nvc_play x;
     memset(&x, 0, sizeof x);
     nvc_replay r;
     memset(&r, 0, sizeof r);
 
     r.sc = &sc;
+    x.sc = &sc;
+    x.time = time;
+    x.sink.value = value;
+    x.sink.user = user;
     r.state = (uint8_t *)calloc(sc.state_bytes + 1, 1);
     x.out = (uint8_t *)calloc(sc.state_bytes + 1, 1);
+    x.want = (uint8_t *)calloc(sc.nvars + 1, 1);
     x.changed = (uint32_t *)calloc(sc.nvars + 1, 4);
     x.mark = (uint8_t *)calloc(sc.nvars + 1, 1);
-    if (!r.state || !x.out || !x.changed || !x.mark) {
+    x.sink.last = (nvc_tok **)calloc(sc.nvars + 1, sizeof(nvc_tok *));
+    if (!r.state || !x.out || !x.want || !x.changed || !x.mark || !x.sink.last) {
         nvc_fail(err, errlen, "out of memory%s", NULL);
         goto done;
     }
-    if (!out) {
-        nvc_fail(err, errlen, "export-vcd: an output file is needed for an nvc store (-o FILE)%s", NULL);
-        goto done;
-    }
-    f = fopen(out, "wb");
-    if (!f) {
-        nvc_fail(err, errlen, "cannot write %s", out);
-        goto done;
-    }
-    fwrite(sc.header, 1, sc.header_len, f);
-
-    x.f = f;
-    x.sink.f = f;
-    x.sink.mem = open_memstream(&x.sink.line, &x.sink.line_len);
-    x.sink.last = (char ***)calloc(sc.nvars + 1, sizeof(char **));
-    if (!x.sink.mem || !x.sink.last) {
-        nvc_fail(err, errlen, "out of memory%s", NULL);
-        goto done;
-    }
-    for (uint32_t i = 0; i < sc.nvars; ++i)
-        if (!(x.sink.last[i] = (char **)calloc(sc.vars[i].v.count, sizeof(char *)))) {
+    for (uint32_t i = 0; i < sc.nvars; ++i) {
+        if (!(x.sink.last[i] = (nvc_tok *)calloc(sc.vars[i].v.count, sizeof(nvc_tok)))) {
             nvc_fail(err, errlen, "out of memory%s", NULL);
             goto done;
         }
+        /* A variable is formatted if any of its handles is wanted */
+        for (uint32_t h = 0; h < sc.vars[i].v.count; ++h) {
+            uint32_t hd = nvc_handle(&sc.vars[i], h);
+            if (!want || (hd < nwant && want[hd])) x.want[i] = 1;
+        }
+    }
+
     r.user = &x;
     r.on_time = nvc_x_time;
     r.on_value = nvc_x_value;
     r.on_end = nvc_x_end;
 
-    for (size_t i = 0; i < svcd_store_nsegs(s); ++i) {
+    if (first > 0) {
+        /* Start from the state at the end of the segment before: its
+         * keyframe.  The last values passed on are those, so a value is
+         * passed on where it changes from them, as in a whole replay. */
+        void *kf = NULL;
+        size_t kflen = 0;
+        if (svcd_store_load(s, first - 1, NULL, NULL, &kf, &kflen, err, errlen)) goto done;
+        if (kflen != 8 + sc.state_bytes) {
+            free(kf);
+            nvc_fail(err, errlen, "replay: a keyframe has the wrong size%s", NULL);
+            goto done;
+        }
+        memcpy(&r.now, kf, 8);
+        memcpy(r.state, (const uint8_t *)kf + 8, sc.state_bytes);
+        free(kf);
+        memcpy(x.out, r.state, sc.state_bytes);
+        x.sink.value = NULL;
+        x.sink.all = 1;
+        for (uint32_t i = 0; i < sc.nvars; ++i)
+            if (x.want[i]) nvc_format(&x.sink, &sc.vars[i], i, r.state + sc.vars[i].off);
+        x.sink.all = 0;
+        x.sink.value = value;
+        x.started = 1;
+        x.passed = r.now;
+    }
+
+    for (size_t i = first; i < first + count; ++i) {
         void *log = NULL;
         size_t loglen = 0;
         if (svcd_store_load(s, i, &log, &loglen, NULL, NULL, err, errlen)) goto done;
@@ -544,32 +573,158 @@ int svcd_nvc_export_vcd(svcd_store *s, const char *out, char *err, size_t errlen
         if (bad) goto done;
     }
     nvc_flush_step(&r);
-
-    if (fclose(f) != 0) {
-        f = NULL;
-        nvc_fail(err, errlen, "cannot write %s", out);
-        goto done;
-    }
-    f = NULL;
     rc = 0;
+    if (x.sink.oom) rc = nvc_fail(err, errlen, "out of memory%s", NULL);
 
 done:
-    if (f) fclose(f);
-    if (x.sink.mem) fclose(x.sink.mem);
-    free(x.sink.line);
+    free(x.sink.tok.p);
     if (x.sink.last) {
         for (uint32_t i = 0; i < sc.nvars; ++i) {
             if (x.sink.last[i])
-                for (uint32_t h = 0; h < sc.vars[i].v.count; ++h) free(x.sink.last[i][h]);
+                for (uint32_t h = 0; h < sc.vars[i].v.count; ++h) free(x.sink.last[i][h].p);
             free(x.sink.last[i]);
         }
         free(x.sink.last);
     }
     free(r.state);
     free(x.out);
+    free(x.want);
     free(x.changed);
     free(x.mark);
     free(sc.vars);
+    return rc;
+}
+
+int svcd_nvc_vcd_header(svcd_store *s, const char **text, size_t *len, uint32_t *max_handle,
+                        char *err, size_t errlen)
+{
+    nvc_schema sc;
+    if (nvc_parse(s, &sc, err, errlen)) return -1;
+    *text = sc.header; /* points into the store's schema */
+    *len = sc.header_len;
+    uint32_t m = 0;
+    for (uint32_t i = 0; i < sc.nvars; ++i)
+        for (uint32_t h = 0; h < sc.vars[i].v.count; ++h)
+            if (nvc_handle(&sc.vars[i], h) > m) m = nvc_handle(&sc.vars[i], h);
+    if (max_handle) *max_handle = m;
+    free(sc.vars);
+    return 0;
+}
+
+/* VCD export: the tokens become "token id" lines (FST's syntax: no space
+ * after a one-character scalar), the first step a $dumpvars block in
+ * FST's order (its first frame has the handles from the last). */
+typedef struct nvc_vcd {
+    FILE *f;
+    char **first;      /* [handle] lines of the first step */
+    uint32_t nfirst;
+    int in_first;
+    int time_due;
+    uint64_t time;
+    uint64_t written;
+    int wrote_any;
+} nvc_vcd;
+
+static char *nvc_line(uint32_t handle, const char *tok, size_t n)
+{
+    char id[16];
+    nvc_vcd_id(id, handle);
+    char *line = NULL;
+    size_t len = 0;
+    FILE *f = open_memstream(&line, &len);
+    if (!f) return NULL;
+    if (n >= 1 && tok[0] == 's') {
+        /* a string, escaped as fstUtilityBinToEsc does */
+        fputc('s', f);
+        nvc_put_esc(f, (const uint8_t *)tok + 1, n - 1);
+        fprintf(f, " %s\n", id);
+    } else if (n == 1)
+        fprintf(f, "%c%s\n", tok[0], id); /* scalars: "1!" */
+    else {
+        fwrite(tok, 1, n, f); /* "b01 !", "r0.5 !" */
+        fprintf(f, " %s\n", id);
+    }
+    fclose(f);
+    return line;
+}
+
+static void nvc_vcd_end_first(nvc_vcd *v)
+{
+    if (!v->in_first) return;
+    for (uint32_t h = v->nfirst; h > 0; --h)
+        if (v->first[h - 1]) {
+            fputs(v->first[h - 1], v->f);
+            free(v->first[h - 1]);
+            v->first[h - 1] = NULL;
+        }
+    fputs("$end\n", v->f);
+    v->in_first = 0;
+}
+
+static void nvc_vcd_time(void *user, uint64_t t, int kind)
+{
+    nvc_vcd *v = (nvc_vcd *)user;
+    nvc_vcd_end_first(v);
+    if (kind == SVCD_NVC_FIRST) {
+        fprintf(v->f, "#%" PRIu64 "\n$dumpvars\n", t);
+        v->in_first = 1;
+        v->written = t;
+        v->wrote_any = 1;
+    } else if (kind == SVCD_NVC_END) {
+        if (!v->wrote_any || v->written != t) fprintf(v->f, "#%" PRIu64 "\n", t);
+        v->written = t;
+        v->wrote_any = 1;
+    } else {
+        v->time = t;
+        v->time_due = 1;
+    }
+}
+
+static void nvc_vcd_value(void *user, uint32_t handle, const char *tok, size_t n)
+{
+    nvc_vcd *v = (nvc_vcd *)user;
+    char *line = nvc_line(handle, tok, n);
+    if (!line) return;
+    if (v->in_first) {
+        if (handle >= 1 && handle <= v->nfirst) {
+            free(v->first[handle - 1]);
+            v->first[handle - 1] = line;
+            return;
+        }
+    } else if (v->time_due) {
+        fprintf(v->f, "#%" PRIu64 "\n", v->time);
+        v->written = v->time;
+        v->time_due = 0;
+    }
+    fputs(line, v->f);
+    free(line);
+}
+
+int svcd_nvc_export_vcd(svcd_store *s, const char *out, char *err, size_t errlen)
+{
+    const char *header;
+    size_t hlen;
+    uint32_t maxh;
+    if (svcd_nvc_vcd_header(s, &header, &hlen, &maxh, err, errlen)) return -1;
+    if (!out) return nvc_fail(err, errlen, "export-vcd: an output file is needed for an nvc store (-o FILE)%s", NULL);
+
+    nvc_vcd v;
+    memset(&v, 0, sizeof v);
+    v.nfirst = maxh;
+    v.first = (char **)calloc((size_t)maxh + 1, sizeof(char *));
+    if (!v.first) return nvc_fail(err, errlen, "out of memory%s", NULL);
+    v.f = fopen(out, "wb");
+    if (!v.f) {
+        free(v.first);
+        return nvc_fail(err, errlen, "cannot write %s", out);
+    }
+    fwrite(header, 1, hlen, v.f);
+
+    int rc = svcd_nvc_replay(s, NULL, 0, nvc_vcd_time, nvc_vcd_value, &v, err, errlen);
+    nvc_vcd_end_first(&v);
+    for (uint32_t h = 0; h < v.nfirst; ++h) free(v.first[h]);
+    free(v.first);
+    if (fclose(v.f) != 0 && rc == 0) rc = nvc_fail(err, errlen, "cannot write %s", out);
     return rc;
 }
 

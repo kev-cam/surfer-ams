@@ -3,6 +3,7 @@ resolver = "2"
 
 members = [
     "surfer",
+    "libsvcd/rust",
     "surfer-translation-types",
     "surfer-wcp",
     "surver",
@@ -10,7 +11,7 @@ members = [
     "wasm_example_translator",
 ]
 exclude = [".cache"]
-default-members = ["surfer", "surver", "libsurfer"]
+default-members = ["surfer", "surver", "libsurfer", "libsvcd/rust"]
 
 [workspace.package]
 version = "0.7.0"

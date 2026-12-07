@@ -200,6 +200,8 @@ pub enum WaveFormat {
     Ghw,
     CxxRtl,
     Ftr,
+    /// A Super-VCD store (libsvcd), a directory
+    Svcd,
 }
 
 impl Display for WaveFormat {
@@ -210,6 +212,7 @@ impl Display for WaveFormat {
             WaveFormat::Ghw => write!(f, "GHW"),
             WaveFormat::CxxRtl => write!(f, "CXXRTL"),
             WaveFormat::Ftr => write!(f, "FTR"),
+            WaveFormat::Svcd => write!(f, "Super-VCD"),
         }
     }
 }
@@ -300,6 +303,27 @@ impl SystemState {
         let sender = self.channels.msg_sender.clone();
         if !filename.exists() {
             error!("Waveform file is missing: {filename}");
+            return Ok(());
+        }
+        #[cfg(all(not(windows), not(target_arch = "wasm32")))]
+        if svcd::is_store(filename.as_std_path()) {
+            perform_work(move || {
+                match svcd::read_header(filename.as_std_path(), &WELLEN_SURFER_DEFAULT_OPTIONS) {
+                    Ok(header) => checked_send(
+                        &sender,
+                        Message::WaveHeaderLoaded(
+                            start,
+                            source,
+                            load_options,
+                            HeaderResult::Svcd(Box::new(header)),
+                        ),
+                    ),
+                    Err(e) => error!("Failed to open the Super-VCD store {source}: {e}"),
+                }
+            });
+            self.progress_tracker = Some(LoadProgress::new(LoadProgressStatus::ReadingHeader(
+                source_copy,
+            )));
             return Ok(());
         }
         perform_work(move || {
@@ -716,6 +740,41 @@ impl SystemState {
                 None
             }
         }
+    }
+
+    /// The body of a Super-VCD store: its whole log replayed into wellen's
+    /// encoder, off the UI thread.
+    #[cfg(all(not(windows), not(target_arch = "wasm32")))]
+    pub fn load_svcd_body(
+        &mut self,
+        source: WaveSource,
+        path: std::path::PathBuf,
+        hierarchy: Arc<wellen::Hierarchy>,
+    ) {
+        let start = web_time::Instant::now();
+        let sender = self.channels.msg_sender.clone();
+        // (a spinner: the store is replayed by segments, not read by bytes)
+        self.progress_tracker = Some(LoadProgress::new(LoadProgressStatus::ReadingBody(
+            source.clone(),
+            0,
+            Arc::new(AtomicU64::new(0)),
+        )));
+        perform_work(move || {
+            match svcd::read_body(&path, &hierarchy, None) {
+                Ok((source_signals, time_table)) => checked_send(
+                    &sender,
+                    Message::WaveBodyLoaded(
+                        start,
+                        source,
+                        BodyResult::Local(wellen::viewers::BodyResult {
+                            source: source_signals,
+                            time_table,
+                        }),
+                    ),
+                ),
+                Err(e) => error!("Failed to read the Super-VCD store {source}: {e}"),
+            }
+        });
     }
 
     pub fn load_wave_body<R: std::io::BufRead + std::io::Seek + Sync + Send + 'static>(

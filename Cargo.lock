@@ -3057,6 +3057,7 @@ dependencies = [
  "surfer-translation-types",
  "surfer-wcp",
  "surver",
+ "svcd",
  "sys-locale",
  "tempfile",
  "test-log",
@@ -5159,6 +5160,14 @@ dependencies = [
  "vergen-gitcl",
  "wellen",
  "whoami",
+]
+
+[[package]]
+name = "svcd"
+version = "0.1.0"
+dependencies = [
+ "cc",
+ "wellen",
 ]
 
 [[package]]

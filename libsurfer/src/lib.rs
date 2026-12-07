@@ -1345,6 +1345,19 @@ impl SystemState {
                         // start parsing of the body
                         self.load_wave_body(source, header.body, header.body_len, shared_hierarchy);
                     }
+                    #[cfg(all(not(windows), not(target_arch = "wasm32")))]
+                    HeaderResult::Svcd(header) => {
+                        let shared_hierarchy = Arc::new(header.hierarchy);
+                        let new_waves =
+                            Box::new(WaveContainer::new_waveform(shared_hierarchy.clone()));
+                        self.on_waves_loaded(
+                            source.clone(),
+                            crate::WaveFormat::Svcd,
+                            new_waves,
+                            load_options,
+                        );
+                        self.load_svcd_body(source, header.path, shared_hierarchy);
+                    }
                     HeaderResult::Remote(hierarchy, file_format, server, file_index) => {
                         // register waveform as loaded (but with no variable info yet!)
                         let new_waves = Box::new(WaveContainer::new_remote_waveform(
