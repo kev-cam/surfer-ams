@@ -13,7 +13,9 @@
 #   defer    drop-in, deferred tracing (SVCD_DEFER=1): the simulation thread
 #            only copies the model state; replay workers on the other cores
 #            run the trace callbacks (no change detection on sim threads)
-#   pre      the stock VCD binary with build/libsvcd-vlt-preload.so
+#   pre      the stock VCD binary with $PRELOAD in LD_PRELOAD (a preload
+#            that records stock binaries, such as ldx's
+#            simulators/verilator/svcd-preload)
 #   predef   the same, deferred
 # COMPILE_DIR is an RTLMeter compile directory (WORK/DESIGN/CONFIG/compile-0,
 # from `rtlmeter run --cases ... --compileArgs=--trace-vcd`; only its
@@ -30,8 +32,9 @@
 # 0 = whole test), REPEAT (default 3; the minimum is reported), CPUS
 # (taskset list, default: the first THREADS+1 performance cores, one per
 # physical core), WORKER_CPUS (replay workers; default: every core the run
-# doesn't use), WORKERS (default: one per worker CPU, at most 10), MODES
-# (default: all).
+# doesn't use), WORKERS (default: one per worker CPU, at most 10), PRELOAD
+# (the .so for pre and predef), MODES (default: all; pre and predef only
+# when PRELOAD is set).
 set -euo pipefail
 export PATH="$HOME/.local/bin:$PATH"
 here=$(cd "$(dirname "$0")" && pwd)
@@ -116,7 +119,7 @@ run() { # T binary mode -> seconds
     [ "$maxc" != 0 ] && sargs+=(+max_cycles="$maxc")
     [ "$mode" != none ] && sargs+=(+trace)
     local envs=(SVCD=1)
-    case $mode in pre|predef) envs+=(LD_PRELOAD="$lib/build/libsvcd-vlt-preload.so") ;; esac
+    case $mode in pre|predef) envs+=(LD_PRELOAD="$PRELOAD") ;; esac
     local cpus=${CPUS:-$(pcpus $((t + 1)))}
     if [ "$mode" = defer ] || [ "$mode" = predef ]; then
         local wc=${WORKER_CPUS:-$(others "$cpus")} nw
@@ -133,8 +136,14 @@ run() { # T binary mode -> seconds
     echo "$t1 - $t0" | bc
 }
 
-[ -f "$lib/build/libsvcd-vlt-preload.so" ] || { echo "bench: make preload first" >&2; exit 1; }
-modes=(${MODES:-none vcd fst svcd defer pre predef})
+if [ -n "${PRELOAD:-}" ]; then
+    [ -f "$PRELOAD" ] || { echo "bench: no preload $PRELOAD" >&2; exit 1; }
+    PRELOAD=$(cd "$(dirname "$PRELOAD")" && pwd)/$(basename "$PRELOAD")
+    modes=(${MODES:-none vcd fst svcd defer pre predef})
+else
+    modes=(${MODES:-none vcd fst svcd defer})
+    case " ${modes[*]} " in *" pre "*|*" predef "*) echo "bench: pre and predef need PRELOAD" >&2; exit 1 ;; esac
+fi
 printf "%-8s" threads; for m in "${modes[@]}"; do printf " %8s" "$m"; done
 printf " %9s %8s %8s  %s\n" "vcd MB" "fst MB" "svcd MB" "exports"
 for t in "${threads[@]}"; do

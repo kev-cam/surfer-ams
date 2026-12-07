@@ -18,9 +18,10 @@
 # workers run the trace callbacks on snapshots; 3 dumps per block, so most
 # blocks start from a primed snapshot) and reports how many tests fell back
 # to in-process tracing.
-# -p runs the Super-VCD side on the stock runtime with the preload
-# (build/libsvcd-vlt-preload.so in LD_PRELOAD, `make preload`): the same
-# checks, for models that were not rebuilt.  -p and -d combine.
+# -p SO runs the Super-VCD side on the stock runtime with SO in LD_PRELOAD
+# (a preload that records stock binaries, such as ldx's
+# simulators/verilator/svcd-preload): the same checks, for models that
+# were not rebuilt.  -p and -d combine.
 #
 # Environment: VLT_STOCK (built Verilator tree, default
 # /usr/local/src/verilator), SVCD_TEST_WORK (default ~/build/svcd-vlt),
@@ -37,7 +38,7 @@ while [ $# -gt 0 ]; do
     -j) jobs=$2; shift 2 ;;
     -k) keep=1; shift ;;
     -d) defer=1; shift ;;
-    -p) preload=1; shift ;;
+    -p) preload=1; so=$2; shift 2 ;;
     *) break ;;
     esac
 done
@@ -52,8 +53,8 @@ side=svcd
 preenv=
 if [ "$preload" = 1 ]; then
     side=preload
-    so=$lib/build/libsvcd-vlt-preload.so
-    [ -f "$so" ] || { echo "run-verilator: make preload first" >&2; exit 2; }
+    [ -f "$so" ] || { echo "run-verilator: no preload $so" >&2; exit 2; }
+    so=$(cd "$(dirname "$so")" && pwd)/$(basename "$so")
     # A model built with -fsanitize=address wants libasan first; it runs
     # fine with the preload ahead of it once told not to check
     preenv="LD_PRELOAD=$so ASAN_OPTIONS=verify_asan_link_order=0"

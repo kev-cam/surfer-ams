@@ -308,6 +308,10 @@ void VerilatedTrace<VL_SUB_T, VL_BUF_T>::runCallbacks(const std::vector<Callback
         for (ParallelWorkerData& item : workerData) {
             // Wait until ready
             item.wait();
+            // wait() can return on its spin path while the worker still
+            // holds m_mutex (it reads m_waiting after setting m_ready):
+            // take the mutex once so workerData is not freed under it
+            { const VerilatedLockGuard lock{item.m_mutex}; }
             // Commit the buffer
             commitTraceBuffer(item.m_bufp);
         }

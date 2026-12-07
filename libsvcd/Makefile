@@ -22,29 +22,6 @@ build/libsvcd.so: $(OBJS)
 build/svcd: tools/svcd.c build/libsvcd.a
 	$(CC) $(CFLAGS) -o $@ $< build/libsvcd.a
 
-# Preload for stock Verilator model binaries (no rebuild): needs the
-# headers of the Verilator the models were built with, and ldx's x86-64
-# entry patching.
-CXX ?= c++
-VERILATOR_ROOT ?= /usr/local/src/verilator
-LDX_X86 ?= /usr/local/src/ldx/examples/x86-runtime
-PRELOAD_CXXFLAGS = -std=gnu++17 -O2 -g -fPIC -fno-access-control -fvisibility=hidden \
-	-Wall -Wno-unused-parameter -Iinclude -I$(VERILATOR_ROOT)/include -I$(VERILATOR_ROOT)/include/vltstd -I$(LDX_X86)
-
-preload: build/libsvcd-vlt-preload.so
-
-build/ldx_hook_x86.o: $(LDX_X86)/ldx_hook_x86.c $(LDX_X86)/ldx_hook_x86.h
-	@mkdir -p build
-	$(CC) -O2 -g -fPIC -fvisibility=hidden -c -o $@ $<
-
-build/svcd_preload.o: verilator/preload/svcd_preload.cpp include/svcd.h include/svcd_vlt.h include/svcd_ring.h $(VERILATOR_ROOT)/include/verilated_vcd_c.h $(VERILATOR_ROOT)/include/verilated_config.h
-	@mkdir -p build
-	$(CXX) $(PRELOAD_CXXFLAGS) -c -o $@ $<
-
-build/libsvcd-vlt-preload.so: build/svcd_preload.o build/ldx_hook_x86.o $(OBJS)
-	$(CXX) -shared -Wl,--exclude-libs,ALL -o $@ $^ -ldl
-	@if nm -u -C $@ | grep -E 'Verilat|Vl[A-Z]' ; then echo "preload: references the runtime by name (above); it must find them through the symbol table" >&2; rm -f $@; exit 1; fi
-
 test: all
 	tests/run-index.sh
 	tests/run-verilator.sh
@@ -55,4 +32,4 @@ bench: all
 clean:
 	rm -rf build
 
-.PHONY: all test bench clean preload
+.PHONY: all test bench clean
