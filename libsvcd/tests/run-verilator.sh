@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # SPDX-FileCopyrightText: 2026 D. Kevin Cameron
 #
-# run-verilator.sh [-j N] [-k] [TEST.py ...]
+# run-verilator.sh [-j N] [-k] [-d] [TEST.py ...]
 #
 # Runs Verilator's own regression tests that write VCD twice: once on the
 # stock runtime, once on the Super-VCD drop-in (tiny segments, so every
@@ -14,6 +14,10 @@
 #     significant; it changes in parallel runs),
 #   - every store must pass `svcd check` (hashes and keyframe replay),
 #   - a test may fail on the Super-VCD side only if it fails on stock too.
+# -d runs the Super-VCD side with deferred tracing (SVCD_DEFER=1: replay
+# workers run the trace callbacks on snapshots; 3 dumps per block, so most
+# blocks start from a primed snapshot) and reports how many tests fell back
+# to in-process tracing.
 #
 # Environment: VLT_STOCK (built Verilator tree, default
 # /usr/local/src/verilator), SVCD_TEST_WORK (default ~/build/svcd-vlt),
@@ -23,10 +27,12 @@ here=$(cd "$(dirname "$0")" && pwd)
 lib=$(cd "$here/.." && pwd)
 jobs=$(nproc)
 keep=0
+defer=0
 while [ $# -gt 0 ]; do
     case $1 in
     -j) jobs=$2; shift 2 ;;
     -k) keep=1; shift ;;
+    -d) defer=1; shift ;;
     *) break ;;
     esac
 done
@@ -58,7 +64,11 @@ run_side() { # side env...
     grep -E "^==TESTS DONE" "$work/$side.log" | tail -1 | sed "s/^/  $side: /"
 }
 run_side stock SVCD=0
-run_side svcd SVCD_VCD=1 SVCD_SEGMENT=4096
+if [ "$defer" = 1 ]; then
+    run_side svcd SVCD_VCD=1 SVCD_SEGMENT=4096 SVCD_DEFER=1 SVCD_WORKERS=2 SVCD_BLOCK=3
+else
+    run_side svcd SVCD_VCD=1 SVCD_SEGMENT=4096
+fi
 
 # Per-test outcome: the driver's final list names failures as "#scenario/test: ..."
 failed() { grep -E "^#?[a-z]+/t_[A-Za-z0-9_]+: %Error" "$work/$1.log" | sed -E 's/^#?([a-z]+\/t_[A-Za-z0-9_]+):.*/\1/' | sort -u; }
@@ -93,6 +103,12 @@ for d in $(cd "$work/svcd/test_regress" && find obj_* -type d -name "*.svcd" | s
 done
 echo "  VCD files: $same identical, $equiv equivalent, $differ differ, $missing missing (list: $work/differ.txt)"
 echo "  stores: $stores ($parallel traced in parallel), $badstore failed svcd check"
+if [ "$defer" = 1 ]; then
+    fellback=$(cd "$work/svcd/test_regress" && grep -l "svcd: deferred tracing off" obj_*/*/*.log 2>/dev/null | sort -u)
+    echo "  deferred: fell back to in-process tracing in $(echo "$fellback" | grep -c . || true) runs"
+    echo "$fellback" | grep . | while read -r l; do echo "    $l: $(grep -ho "deferred tracing off ([^)]*)" "$work/svcd/test_regress/$l" | head -1)"; done
+    grep -l "svcd: \(a replay worker\|replay\) failed\|cannot fork replay" "$work/svcd/test_regress"/obj_*/*/*.log 2>/dev/null | sed 's/^/  replay failure: /' || true
+fi
 echo "  failing on stock: $(wc -l < "$work/stock.failed"), on svcd: $(wc -l < "$work/svcd.failed")"
 if [ -n "$newfail" ]; then
     echo "  failing only with svcd:"; echo "$newfail" | sed 's/^/    /'

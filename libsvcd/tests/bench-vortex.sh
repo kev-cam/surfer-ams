@@ -9,6 +9,9 @@
 #   none   no tracing (+trace not given)
 #   vcd    stock VerilatedVcd text output              (SVCD=0)
 #   svcd   Super-VCD store, segments saved by forked children
+#   defer  Super-VCD deferred tracing (SVCD_DEFER=1): the simulation thread
+#          only copies the model state; replay workers on the other cores
+#          run the trace callbacks (no change detection on sim threads)
 # Each model is verilated once and compiled against both runtimes; "stock"
 # is Verilator's own verilated_vcd_c.cpp, so the drop-in's SVCD=0 path can
 # be checked against it too.  The VCD exported from the store is compared
@@ -17,7 +20,9 @@
 # Environment: RTLMETER (default /usr/local/src/rtlmeter), VLT_STOCK,
 # BENCH_WORK (default ~/build/svcd-bench), MAX_CYCLES (default 0 = whole
 # test), REPEAT (default 3; the minimum is reported), CPUS (taskset list,
-# default: the first THREADS+1 performance cores, one per physical core).
+# default: the first THREADS+1 performance cores, one per physical core),
+# WORKER_CPUS (replay workers; default: every core the run doesn't use),
+# WORKERS (default: one per worker CPU, at most 10).
 set -euo pipefail
 export PATH="$HOME/.local/bin:$PATH"
 here=$(cd "$(dirname "$0")" && pwd)
@@ -51,6 +56,13 @@ pcpus() {
         | awk -F, '!seen[$2]++ {print $1}' | head -n "$1" | paste -sd,
 }
 
+others() { # cpu-list -> CPUs on physical cores the list doesn't touch
+    lscpu -p=CPU,CORE | grep -v '^#' | awk -F, -v used="$1" '
+        BEGIN { n = split(used, u, ","); for (i = 1; i <= n; i++) busy[u[i]] = 1 }
+        { cpu[NR] = $1; core[NR] = $2; if ($1 in busy) bcore[$2] = 1 }
+        END { for (i = 1; i <= NR; i++) if (!(core[i] in bcore)) print cpu[i] }' | paste -sd,
+}
+
 build() { # T root
     local t=$1 r=$2 d="$work/T$1"
     if [ ! -f "$d/obj/Vsim.mk" ]; then
@@ -81,6 +93,11 @@ run() { # T binary mode -> seconds
     local envs=(SVCD=1)
     [ "$mode" = vcd ] && envs=(SVCD=0)
     local cpus=${CPUS:-$(pcpus $((t + 1)))}
+    if [ "$mode" = defer ]; then
+        local wc=${WORKER_CPUS:-$(others "$cpus")} nw
+        nw=$(echo "$wc" | tr , '\n' | awk -F- '{ n += NF == 2 ? $2 - $1 + 1 : 1 } END { print (n > 10 ? 10 : n) }')
+        envs=(SVCD=1 SVCD_DEFER=1 SVCD_WORKERS="${WORKERS:-$nw}" SVCD_WORKER_CPUS="$wc")
+    fi
     local t0 t1
     t0=$(date +%s.%N)
     ( cd "$rd" && env "${envs[@]}" taskset -c "$cpus" "$bin" "${args[@]}" +iterations=1 > stdout.log 2>&1 )
@@ -89,7 +106,7 @@ run() { # T binary mode -> seconds
     echo "$t1 - $t0" | bc
 }
 
-printf "%-8s %-6s %9s %9s %9s %10s %10s  %s\n" threads build none vcd svcd "vcd MB" "svcd MB" "export"
+printf "%-8s %-6s %9s %9s %9s %9s %10s %10s  %s\n" threads build none vcd svcd defer "vcd MB" "svcd MB" "export"
 for t in "${threads[@]}"; do
     build "$t" svcd
     build "$t" stock
@@ -100,18 +117,24 @@ for t in "${threads[@]}"; do
         vcd=$(best vcd); cp "$work/T$t/run/trace.vcd" "$work/T$t/ref.vcd"
         vmb=$(( $(stat -c %s "$work/T$t/ref.vcd") / 1048576 ))
         if [ "$r" = svcd ]; then
-            sv=$(best svcd)
-            smb=$(( $(du -sb "$work/T$t/run/trace.svcd" | cut -f1) / 1048576 ))
-            "$lib/build/svcd" export-vcd "$work/T$t/run/trace.svcd" -o "$work/T$t/exp.vcd"
             # Order within a time step is not significant (it changes in
             # parallel runs): byte-identical is best, equivalent is required.
-            if cmp -s "$work/T$t/ref.vcd" "$work/T$t/exp.vcd"; then ex=identical
-            elif wavediff "$work/T$t/ref.vcd" "$work/T$t/exp.vcd" >/dev/null 2>&1; then ex=equivalent
-            else ex=DIFFERS; fi
-            rm -f "$work/T$t/exp.vcd"
+            check() {
+                "$lib/build/svcd" export-vcd "$work/T$t/run/trace.svcd" -o "$work/T$t/exp.vcd"
+                if cmp -s "$work/T$t/ref.vcd" "$work/T$t/exp.vcd"; then echo identical
+                elif wavediff "$work/T$t/ref.vcd" "$work/T$t/exp.vcd" >/dev/null 2>&1; then echo equivalent
+                else echo DIFFERS; fi
+                rm -f "$work/T$t/exp.vcd"
+            }
+            sv=$(best svcd)
+            smb=$(( $(du -sb "$work/T$t/run/trace.svcd" | cut -f1) / 1048576 ))
+            ex=$(check)
+            df=$(best defer)
+            ex="$ex/$(check)"
         else
-            sv=-; smb=-; ex=-
+            sv=-; df=-; smb=-; ex=-
         fi
-        printf "%-8s %-6s %9.2f %9.2f %9s %10s %10s  %s\n" "$t" "$r" "$none" "$vcd" "$sv" "$vmb" "$smb" "$ex"
+        f2() { case $1 in -) echo -;; *) printf "%.2f" "$1";; esac; }
+        printf "%-8s %-6s %9.2f %9.2f %9s %9s %10s %10s  %s\n" "$t" "$r" "$none" "$vcd" "$(f2 "$sv")" "$(f2 "$df")" "$vmb" "$smb" "$ex"
     done
 done

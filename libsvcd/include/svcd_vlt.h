@@ -55,7 +55,10 @@ enum {
     SVCD_VLT_M_COMMIT = 4,
     SVCD_VLT_M_FLUSH = 5,
     SVCD_VLT_M_OPENNEXT = 6,
-    SVCD_VLT_M_CLOSE = 7
+    SVCD_VLT_M_CLOSE = 7,
+    /* Dumps are missing before this point (deferred tracing lost blocks);
+     * what follows starts from a full dump.  Writes nothing to the VCD. */
+    SVCD_VLT_M_GAP = 8
 };
 
 /* Schema blob: a sequence of {u32 type, u32 0, u64 len, bytes[len]}. */

@@ -37,7 +37,7 @@ for e in "$stock"/include/*; do
     ln -sfn "$e" "$dest/include/$n"
 done
 if [ "$mode" = svcd ]; then
-    for f in verilated_vcd_c.h verilated_vcd_c.cpp; do ln -sfn "$here/include/$f" "$dest/include/$f"; done
+    for f in verilated_vcd_c.h verilated_vcd_c.cpp svcd_trace_imp.h verilated_force.h; do ln -sfn "$here/include/$f" "$dest/include/$f"; done
     for f in "$lib"/include/*.h "$lib"/src/*.h "$lib"/src/*.c; do ln -sfn "$f" "$dest/include/$(basename "$f")"; done
 fi
 for e in "$stock"/test_regress/*; do

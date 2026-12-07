@@ -67,6 +67,16 @@ char *svcd_writer_grow(svcd_writer *w, char *writep, size_t need);
 int svcd_writer_seal(svcd_writer *w, char *writep, uint64_t t_first,
                      uint64_t t_last, const void *kf, size_t kflen);
 
+/* Write segment `seq` directly (no buffers, no fork).  For processes that
+ * produce segments themselves, e.g. replay workers forked from the writer's
+ * owner; they share the store but not the log buffers. */
+int svcd_writer_save_segment(svcd_writer *w, uint64_t seq, const void *log, size_t loglen,
+                             const void *kf, size_t kflen, uint64_t t_first, uint64_t t_last);
+
+/* Number the next sealed segment `seq` (e.g. after segments written with
+ * svcd_writer_save_segment); must be above every number used so far. */
+void svcd_writer_set_seq(svcd_writer *w, uint64_t seq);
+
 /* Wait for all saver children, free everything.  Returns 0, or -1 if any
  * segment failed to save (message in err). */
 int svcd_writer_close(svcd_writer *w, char *err, size_t errlen);

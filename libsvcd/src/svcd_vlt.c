@@ -108,7 +108,8 @@ static long svcd_vlt_msize(uint32_t id)
     case SVCD_VLT_M_GET:
     case SVCD_VLT_M_COMMIT:
     case SVCD_VLT_M_FLUSH:
-    case SVCD_VLT_M_CLOSE: return 0;
+    case SVCD_VLT_M_CLOSE:
+    case SVCD_VLT_M_GAP: return 0;
     default: return -1;
     }
 }
@@ -497,6 +498,7 @@ int svcd_vlt_verify(svcd_store *s, char *err, size_t errlen)
                 rc = -1;
                 break;
             }
+            if (kind == SVCD_VLT_K_MARK && code == SVCD_VLT_M_GAP) memset(seen, 0, nw);
             if (kind != SVCD_VLT_K_MARK && kind != SVCD_VLT_K_EV) {
                 size_t words = kind == SVCD_VLT_K_Q || kind == SVCD_VLT_K_D ? 2
                                : kind == SVCD_VLT_K_W ? (size_t)sz / 4 : 1;

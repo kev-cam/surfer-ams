@@ -37,11 +37,28 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <cinttypes>
 #include <cstdlib>
 #include <fcntl.h>
+#include <malloc.h>
+#include <sched.h>
+#include <signal.h>
+#if defined(__SSE2__)
+# include <emmintrin.h>
+#endif
+#include <sys/wait.h>
 
 // Super-VCD: the whole library, so models need no extra sources or flags
 #include "svcd_all.c"
+
+// Super-VCD deferred tracing: ring entry kinds
+// A DUMP entry holds the model state; CLOSE holds none and ends the stream.
+// Flush/openNext markers raised since the previous entry ride in the next
+// entry's header (flags bits 8..31, 4 bits each, in order; arg = openNext's
+// increment), so no entry ever needs a state the model has moved past.
+enum : uint32_t { SVCD_DEFER_DUMP = 1, SVCD_DEFER_CLOSE = 4, SVCD_DEFER_FLUSH = 1 << 8,
+                  SVCD_DEFER_OPENNEXT = 2 << 8 };
+static constexpr int SVCD_DEFER_MAX_MARKS = 6;
 
 #if defined(_WIN32) && !defined(__MINGW32__) && !defined(__CYGWIN__)
 # include <io.h>
@@ -78,7 +95,8 @@ constexpr unsigned VL_TRACE_SUFFIX_ENTRY_SIZE = 8;  // Size of a suffix entry
 
 #define VL_SUB_T VerilatedVcd
 #define VL_BUF_T VerilatedVcdBuffer
-#include "verilated_trace_imp.h"
+#include "verilated_force.h"  // Super-VCD: svcd_model_heap_state
+#include "svcd_trace_imp.h"  // Super-VCD: verilated_trace_imp.h + deferred dump
 #undef VL_SUB_T
 #undef VL_BUF_T
 
@@ -199,7 +217,11 @@ void VerilatedVcd::openNextImp(bool incFilename) {
     if (m_sv) {
         // The exporter re-does the file switch and the _catNNNN naming
         const uint32_t inc = incFilename;
-        svMark(SVCD_VLT_M_OPENNEXT, &inc, sizeof(inc));
+        if (m_svDeferWanted) {
+            svDeferMark(SVCD_DEFER_OPENNEXT, inc);
+        } else {
+            svMark(SVCD_VLT_M_OPENNEXT, &inc, sizeof(inc));
+        }
         constDump(true);
         fullDump(true);
         m_wroteBytes = 0;
@@ -337,7 +359,11 @@ void VerilatedVcd::flush() VL_MT_SAFE_EXCLUDES(m_mutex) {
     const VerilatedLockGuard lock{m_mutex};
     Super::flushBase();
     if (m_sv) {
-        svMark(SVCD_VLT_M_FLUSH);
+        if (m_svDeferWanted) {
+            svDeferMark(SVCD_DEFER_FLUSH, 0);
+        } else {
+            svMark(SVCD_VLT_M_FLUSH);
+        }
         return;
     }
     bufferFlush();
@@ -591,7 +617,8 @@ void VerilatedVcd::declDoubleArray(uint32_t code, const char* name, int arraynum
 
 VerilatedVcd::Buffer* VerilatedVcd::getTraceBuffer(uint32_t /*fidx*/) {
     VerilatedVcd::Buffer* const bufp = new Buffer{*this};
-    if (parallel() && m_sv) {
+    if (m_sv && !svParallel()) return bufp;
+    if (m_sv) {
         // The exporter replays the stock buffer sizes from these markers
         svMark(SVCD_VLT_M_GET);
         if (m_svFreeBuffers.empty()) {
@@ -631,7 +658,7 @@ VerilatedVcd::Buffer* VerilatedVcd::getTraceBuffer(uint32_t /*fidx*/) {
 
 void VerilatedVcd::commitTraceBuffer(VerilatedVcd::Buffer* bufp) {
     if (m_sv) {
-        if (parallel()) {
+        if (svParallel()) {
             const size_t usedSize = bufp->m_writep - bufp->m_bufp;
             svReserve(usedSize + 8);
             std::memcpy(m_svWritep, bufp->m_bufp, usedSize);
@@ -665,6 +692,480 @@ void VerilatedVcd::commitTraceBuffer(VerilatedVcd::Buffer* bufp) {
         m_writep = bufp->m_writep;
     }
     delete bufp;
+}
+
+//=============================================================================
+// Super-VCD deferred tracing
+//
+// The model's state is one object, the Syms (it holds the root module and
+// everything the trace callbacks read).  At each dump the simulation thread
+// copies it into the next slot of a shared ring and runs only the cleanup
+// callbacks.  Replay workers, forked at the first dump so they share the
+// generated trace code and this object's set-up, take blocks of
+// consecutive ring entries.  For block b a worker primes the old-value
+// store with a full trace of the entry before the block (output thrown
+// away), then runs the same chg/full/const callbacks on its own copy of
+// each snapshot, with pointers into the Syms rebased to the copy.  Its
+// records go to segment b, so the store is the one in-process tracing
+// would have made (less the parallel-buffer markers: workers trace
+// sequentially).
+
+
+struct VerilatedSvcdDefer final {
+    svcd_ring* ringp = nullptr;
+    char* symsp = nullptr;  // The live Syms object
+    size_t symsBytes = 0;
+    std::vector<size_t> relocs;  // Offsets of words that point into the Syms
+    std::vector<VerilatedVcd::SvCb> chg, full, cnst;
+    std::vector<pid_t> workers;
+    uint64_t entry = 0;  // Next entry to publish
+    unsigned nworkers = 0;
+    uint64_t block = 0;  // Entries per block (= per segment)
+    bool warned = false;
+    bool streaming = true;
+    VlThreadPool* poolp = nullptr;  // The model's threads, idle during dump()
+    unsigned copiers = 1;  // Threads sharing each snapshot copy
+    bool stats = false;  // SVCD_STATS=1: report where the dump time went
+    uint64_t waitNs = 0, copyNs = 0, dumps = 0;
+};
+
+static uint64_t svcdNowNs() {
+    timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return static_cast<uint64_t>(ts.tv_sec) * 1000000000ULL + ts.tv_nsec;
+}
+
+// One share of a snapshot copy, run on a thread of the model's pool
+struct VerilatedSvcdCopyTask final {
+    void* dstp;
+    const void* srcp;
+    size_t bytes;
+    bool streaming;
+    std::atomic<int>* pendingp;
+};
+
+static size_t svcdEnvSize(const char* namep, size_t dflt) {
+    const char* const envp = std::getenv(namep);
+    if (!envp || !*envp) return dflt;
+    const long long v = std::atoll(envp);
+    return v > 0 ? static_cast<size_t>(v) : dflt;
+}
+
+static void svcdPinFromEnv() {
+    const char* envp = std::getenv("SVCD_WORKER_CPUS");
+    if (!envp || !*envp) return;
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    while (*envp) {
+        char* endp;
+        long a = std::strtol(envp, &endp, 10);
+        long b = a;
+        if (*endp == '-') b = std::strtol(endp + 1, &endp, 10);
+        for (long c = a; c <= b && c < CPU_SETSIZE; ++c) CPU_SET(c, &set);
+        envp = *endp == ',' ? endp + 1 : endp;
+        if (endp == envp && *envp) break;
+    }
+    sched_setaffinity(0, sizeof(set), &set);
+}
+
+void VerilatedVcd::svDeferStart(const VerilatedModel* modelp, const std::vector<SvCb>& chg,
+                                const std::vector<SvCb>& full, const std::vector<SvCb>& cnst,
+                                VerilatedVirtualBase* poolp) {
+    const char* whyp = nullptr;
+    VerilatedSvcdDefer* const dp = new VerilatedSvcdDefer;
+    dp->chg = chg;
+    dp->full = full;
+    dp->cnst = cnst;
+    if (!modelp) {
+        whyp = "needs exactly one model";
+    } else if (svcd_model_heap_state) {
+        whyp = "the model uses force/release, whose state is outside the model object";
+    } else {
+        // Generated models start with 'Vxxx__Syms* const vlSymsp' right after
+        // the VerilatedModel base; check it against the allocation it names
+        // and against every callback's user pointer.
+        const size_t off = (sizeof(VerilatedModel) + alignof(void*) - 1) & ~(alignof(void*) - 1);
+        char* const symsp
+            = *reinterpret_cast<char* const*>(reinterpret_cast<const char*>(modelp) + off);
+        const size_t bytes = symsp ? malloc_usable_size(symsp) : 0;
+        dp->symsp = symsp;
+        dp->symsBytes = bytes & ~static_cast<size_t>(7);
+        for (const auto* listp : {&chg, &full, &cnst}) {
+            for (const SvCb& cb : *listp) {
+                const char* const up = static_cast<const char*>(cb.userp);
+                if (!bytes || up < symsp || up >= symsp + dp->symsBytes) whyp = "model state not found";
+            }
+        }
+    }
+    if (!whyp) {
+        for (size_t o = 0; o + 8 <= dp->symsBytes; o += 8) {
+            uintptr_t v;
+            std::memcpy(&v, dp->symsp + o, 8);
+            if (v >= reinterpret_cast<uintptr_t>(dp->symsp)
+                && v < reinterpret_cast<uintptr_t>(dp->symsp) + dp->symsBytes)
+                dp->relocs.push_back(o);
+        }
+        const long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+        dp->nworkers = static_cast<unsigned>(svcdEnvSize("SVCD_WORKERS", ncpu > 2 ? ncpu / 2 : 1));
+        const size_t budget = svcdEnvSize("SVCD_RING_MB", 512) << 20;
+        const size_t perBlock = dp->symsBytes * (dp->nworkers + 1);
+        dp->block = svcdEnvSize("SVCD_BLOCK", std::max<size_t>(4, std::min<size_t>(1024, budget / perBlock)));
+        {
+            const char* const envp = std::getenv("SVCD_STREAM");
+            dp->streaming = !(envp && std::strcmp(envp, "0") == 0);
+            const char* const statsp = std::getenv("SVCD_STATS");
+            dp->stats = statsp && *statsp && std::strcmp(statsp, "0") != 0;
+        }
+        dp->poolp = static_cast<VlThreadPool*>(poolp);
+        if (dp->poolp && dp->symsBytes >= (256 << 10)) {
+            const size_t maxc = std::min<size_t>(64, dp->poolp->numThreads() + 1);
+            dp->copiers = static_cast<unsigned>(std::min(maxc, svcdEnvSize("SVCD_COPY_THREADS", maxc)));
+        }
+        dp->ringp = svcd_ring_create((dp->nworkers + 1) * dp->block + 2, dp->symsBytes);
+        if (!dp->ringp) whyp = "cannot map the snapshot ring";
+    }
+    if (whyp) {
+        VL_PRINTF_MT("%%Warning: svcd: deferred tracing off (%s); tracing in-process\n", whyp);
+        delete dp;
+        m_svDeferWanted = false;
+        svFlushPreMarks();
+        return;
+    }
+    m_svDefer = dp;
+    // Workers fork now: they inherit the callbacks, the old-value store and
+    // the store writer (used only to write their own segments)
+    const pid_t parent = getpid();
+    for (unsigned w = 0; w < dp->nworkers; ++w) {
+        std::fflush(nullptr);
+        const pid_t pid = fork();
+        if (pid == 0) {
+            // No PR_SET_PDEATHSIG: it fires when the forking thread exits,
+            // and models may be traced from threads that end before close.
+            // Workers see a dead producer through the ring instead.
+            if (getppid() != parent) _exit(1);
+            svWorkerMain(w);
+        }
+        if (pid > 0) {
+            dp->workers.push_back(pid);
+            svcd_ring_watch(dp->ringp, pid);
+        }
+    }
+    if (dp->workers.size() != dp->nworkers) {
+        // Fewer workers than blocks assume would stall; give up on all
+        VL_PRINTF_MT("%%Warning: svcd: cannot fork replay workers; tracing in-process\n");
+        svcd_ring_fail(dp->ringp);
+        svcd_ring_reap(dp->ringp);
+        svcd_ring_destroy(dp->ringp);
+        delete dp;
+        m_svDefer = nullptr;
+        m_svDeferWanted = false;
+        svFlushPreMarks();
+        return;
+    }
+}
+
+// The snapshot goes to another core: non-temporal stores keep it out of
+// this core's cache (SVCD_STREAM=0 to use memcpy)
+static void svcdCopySnapshot(void* dstp, const void* srcp, size_t bytes, bool streaming) {
+#if defined(__SSE2__)
+    if (streaming && !((reinterpret_cast<uintptr_t>(dstp) | reinterpret_cast<uintptr_t>(srcp)) & 15)) {
+        __m128i* dp = static_cast<__m128i*>(dstp);
+        const __m128i* sp = static_cast<const __m128i*>(srcp);
+        size_t n = bytes / 16;
+        for (; n >= 4; n -= 4, dp += 4, sp += 4) {
+            const __m128i a = _mm_load_si128(sp), b = _mm_load_si128(sp + 1);
+            const __m128i c = _mm_load_si128(sp + 2), d = _mm_load_si128(sp + 3);
+            _mm_stream_si128(dp, a);
+            _mm_stream_si128(dp + 1, b);
+            _mm_stream_si128(dp + 2, c);
+            _mm_stream_si128(dp + 3, d);
+        }
+        for (; n; --n, ++dp, ++sp) _mm_stream_si128(dp, _mm_load_si128(sp));
+        if (bytes & 15) std::memcpy(reinterpret_cast<char*>(dp), sp, bytes & 15);
+        _mm_sfence();
+        return;
+    }
+#endif
+    (void)streaming;
+    std::memcpy(dstp, srcp, bytes);
+}
+
+static void svcdCopyTask(void* datap, bool) {
+    const VerilatedSvcdCopyTask* const tp = static_cast<const VerilatedSvcdCopyTask*>(datap);
+    svcdCopySnapshot(tp->dstp, tp->srcp, tp->bytes, tp->streaming);
+    tp->pendingp->fetch_sub(1, std::memory_order_release);
+}
+
+// Copy the live state into a slot, split over the pool's threads (they sit
+// idle while dump() runs; the copy is memory-bound, one core can't drive it)
+static void svcdCopyState(VerilatedSvcdDefer* dp, void* slotp) {
+    if (dp->copiers <= 1) {
+        svcdCopySnapshot(slotp, dp->symsp, dp->symsBytes, dp->streaming);
+        return;
+    }
+    VerilatedSvcdCopyTask tasks[64];
+    std::atomic<int> pending{static_cast<int>(dp->copiers - 1)};
+    const size_t share = ((dp->symsBytes / dp->copiers) + 63) & ~size_t{63};
+    for (unsigned i = 0; i < dp->copiers; ++i) {
+        const size_t off = std::min(dp->symsBytes, i * share);
+        const size_t n = i + 1 == dp->copiers ? dp->symsBytes - off : std::min(share, dp->symsBytes - off);
+        tasks[i] = {static_cast<char*>(slotp) + off, dp->symsp + off, n, dp->streaming, &pending};
+        if (i) dp->poolp->workerp(static_cast<int>(i - 1))->addTask(svcdCopyTask, &tasks[i]);
+    }
+    svcdCopySnapshot(tasks[0].dstp, tasks[0].srcp, tasks[0].bytes, tasks[0].streaming);
+    while (pending.load(std::memory_order_acquire) > 0) VL_CPU_RELAX();
+}
+
+static bool svcdDeferPublish(VerilatedSvcdDefer* dp, uint32_t kind, uint32_t flags, uint64_t time,
+                             uint64_t arg) {
+    const uint64_t e = dp->entry++;
+    const uint64_t t0 = dp->stats ? svcdNowNs() : 0;
+    void* const slotp = svcd_ring_acquire(dp->ringp, e);
+    const uint64_t t1 = dp->stats ? svcdNowNs() : 0;
+    if (VL_UNLIKELY(!slotp)) return false;
+    if (kind == SVCD_DEFER_DUMP) svcdCopyState(dp, slotp);
+    if (dp->stats) {
+        const uint64_t t2 = svcdNowNs();
+        dp->waitNs += t1 - t0;
+        dp->copyNs += t2 - t1;
+        dp->dumps += kind == SVCD_DEFER_DUMP;
+    }
+    svcd_ring_entry hdr;
+    hdr.kind = kind;
+    hdr.flags = flags;
+    hdr.time = time;
+    hdr.arg = arg;
+    // The last entry of a block is also the next block's starting state
+    svcd_ring_publish(dp->ringp, e, &hdr, (e % dp->block == dp->block - 1) ? 2 : 1);
+    return true;
+}
+
+// Pending markers -> header bits (and openNext's argument)
+static uint32_t svcdPackMarks(std::vector<std::pair<uint32_t, uint64_t>>& marks, uint64_t& arg) {
+    uint32_t bits = 0;
+    int n = 0;
+    for (const auto& mark : marks) {
+        if (n == SVCD_DEFER_MAX_MARKS) {
+            VL_PRINTF_MT("%%Warning: svcd: more than %d flush/openNext calls between dumps;"
+                         " later ones dropped from the trace layout\n", SVCD_DEFER_MAX_MARKS);
+            break;
+        }
+        bits |= (mark.first >> 8) << (8 + 4 * n++);
+        if (mark.first == SVCD_DEFER_OPENNEXT) arg = mark.second;
+    }
+    marks.clear();
+    return bits;
+}
+
+bool VerilatedVcd::svDeferDump(uint64_t timeui, bool full, bool cnst) {
+    uint64_t arg = 0;
+    const uint32_t marks = svcdPackMarks(m_svPreMarks, arg);
+    if (svcdDeferPublish(m_svDefer, SVCD_DEFER_DUMP, (full ? 1 : 0) | (cnst ? 2 : 0) | marks, timeui,
+                         arg)) {
+        m_svTLast = timeui;
+        return true;
+    }
+    svDeferAbort("a replay worker failed");
+    return false;
+}
+
+// Stop deferred tracing mid-run.  Blocks the workers did not finish are
+// lost; tracing goes on in-process (from a full dump) in later segments.
+void VerilatedVcd::svDeferAbort(const char* whyp) {
+    VerilatedSvcdDefer* const dp = m_svDefer;
+    svcd_ring_fail(dp->ringp);
+    svcd_ring_reap(dp->ringp);
+    VL_PRINTF_MT("%%Warning: svcd: %s; dumps up to time %" PRIu64 " may be missing from %s,"
+                 " tracing in-process from here\n",
+                 whyp, m_svTLast, m_svDir.c_str());
+    // The first block without a segment becomes a gap marker.  Later blocks
+    // the workers did save are removed: each starts from the lost state.
+    const uint64_t nblocks = (dp->entry + dp->block - 1) / dp->block;
+    const auto segPath = [&](uint64_t seq) {
+        char name[32];
+        std::snprintf(name, sizeof(name), "/%06llu.seg", static_cast<unsigned long long>(seq));
+        return m_svDir + name;
+    };
+    uint64_t gap = 0;
+    while (gap < nblocks && access(segPath(gap).c_str(), F_OK) == 0) ++gap;
+    for (uint64_t b = gap + 1; b < nblocks; ++b) unlink(segPath(b).c_str());
+    const uint32_t tag = (static_cast<uint32_t>(SVCD_VLT_K_MARK) << 28) | SVCD_VLT_M_GAP;
+    const std::vector<uint32_t> kf(nextCode(), 0);
+    if (svcd_writer_save_segment(m_sv, gap, &tag, sizeof(tag), kf.data(), kf.size() * sizeof(uint32_t),
+                                 m_svTLast, m_svTLast)
+        != 0)
+        VL_PRINTF_MT("%%Warning: svcd: cannot write the gap marker to %s\n", m_svDir.c_str());
+    svcd_writer_set_seq(m_sv, gap + 1);
+    svcd_ring_destroy(dp->ringp);
+    delete dp;
+    m_svDefer = nullptr;
+    m_svDeferWanted = false;
+}
+
+// Queue a marker for the next entry (CLOSE publishes the final entry)
+void VerilatedVcd::svDeferMark(uint32_t kind, uint64_t arg) {
+    if (kind != SVCD_DEFER_CLOSE) {
+        // A flush right after a flush writes nothing
+        if (kind == SVCD_DEFER_FLUSH && !m_svPreMarks.empty()
+            && m_svPreMarks.back().first == SVCD_DEFER_FLUSH)
+            return;
+        m_svPreMarks.emplace_back(kind, arg);
+        return;
+    }
+    uint64_t parg = 0;
+    const uint32_t marks = svcdPackMarks(m_svPreMarks, parg);
+    if (svcdDeferPublish(m_svDefer, SVCD_DEFER_CLOSE, marks, m_svTLast, parg)) return;
+    // Workers failed: the pending markers are lost with their blocks
+    svDeferAbort("a replay worker failed");
+    svMark(SVCD_VLT_M_CLOSE);
+}
+
+void VerilatedVcd::svFlushPreMarks() {
+    for (const auto& mark : m_svPreMarks) {
+        if (mark.first == SVCD_DEFER_FLUSH) svMark(SVCD_VLT_M_FLUSH);
+        if (mark.first == SVCD_DEFER_OPENNEXT) {
+            const uint32_t inc = static_cast<uint32_t>(mark.second);
+            svMark(SVCD_VLT_M_OPENNEXT, &inc, sizeof(inc));
+        }
+    }
+    m_svPreMarks.clear();
+}
+
+bool VerilatedVcd::svDeferFinish() {
+    VerilatedSvcdDefer* const dp = m_svDefer;
+    svcd_ring_close(dp->ringp, dp->entry);
+    const uint64_t t0 = svcdNowNs();
+    bool ok = !svcd_ring_failed(dp->ringp);
+    if (svcd_ring_reap(dp->ringp) != 0) ok = false;
+    if (dp->stats) {
+        VL_PRINTF_MT("svcd: %" PRIu64 " dumps of %zu bytes, %u workers, %" PRIu64 " per block, %u copiers;"
+                     " waiting for slots %.3f s, copying %.3f s (%.2f GB/s), waiting for workers at close %.3f s\n",
+                     dp->dumps, dp->symsBytes, dp->nworkers, dp->block, dp->copiers, dp->waitNs * 1e-9,
+                     dp->copyNs * 1e-9, dp->copyNs ? double(dp->dumps) * dp->symsBytes / dp->copyNs : 0.0,
+                     (svcdNowNs() - t0) * 1e-9);
+    }
+    svcd_ring_destroy(dp->ringp);
+    delete dp;
+    m_svDefer = nullptr;
+    return ok;
+}
+
+void VerilatedVcd::svWorkerMain(unsigned worker) {
+    svcdPinFromEnv();
+    VerilatedSvcdDefer* const dp = m_svDefer;
+    m_svWorker = true;
+    m_svPrivCap = std::max<size_t>(1 << 20, 4 * m_svMaxRec);
+    m_svPrivBufp = static_cast<char*>(std::malloc(m_svPrivCap));
+    char* const curp = static_cast<char*>(std::aligned_alloc(64, (dp->symsBytes + 63) & ~size_t{63}));
+    if (!m_svPrivBufp || !curp) {
+        svcd_ring_fail(dp->ringp);
+        _exit(1);
+    }
+    // Entry e's state, with its internal pointers rebased.  An entry only
+    // this worker reads is used in place in the ring (released when done);
+    // the last entry of a block is also read by the next block's worker, so
+    // that one is copied out first.
+    char* basep = nullptr;
+    uint64_t held = ~uint64_t{0};
+    const auto done = [&]() {
+        if (held != ~uint64_t{0}) svcd_ring_release(dp->ringp, held);
+        held = ~uint64_t{0};
+    };
+    const auto take = [&](uint64_t e, svcd_ring_entry& hdr, bool prime = false) -> bool {
+        done();
+        const void* const p = svcd_ring_wait(dp->ringp, e, &hdr);
+        if (!p) _exit(1);
+        if (hdr.kind == SVCD_RING_END) return false;
+        if (hdr.kind != SVCD_DEFER_DUMP) {  // CLOSE: no state; nothing follows it
+            svcd_ring_release(dp->ringp, e);
+            return !prime;
+        }
+        if (e % dp->block == dp->block - 1) {
+            std::memcpy(curp, p, dp->symsBytes);
+            svcd_ring_release(dp->ringp, e);
+            basep = curp;
+        } else {
+            basep = static_cast<char*>(const_cast<void*>(p));
+            held = e;
+        }
+        const uintptr_t delta = reinterpret_cast<uintptr_t>(basep) - reinterpret_cast<uintptr_t>(dp->symsp);
+        for (const size_t o : dp->relocs) {
+            uintptr_t v;
+            std::memcpy(&v, basep + o, 8);
+            v += delta;
+            std::memcpy(basep + o, &v, 8);
+        }
+        return true;
+    };
+    const auto run = [&](const std::vector<SvCb>& cbs) {
+        for (const SvCb& cb : cbs) {
+            Buffer* const bufp = getTraceBuffer(cb.fidx);
+            cb.fn(basep + (static_cast<char*>(cb.userp) - dp->symsp), bufp);
+            commitTraceBuffer(bufp);
+        }
+    };
+    // Test hook: the worker for block N dies (checks the fallback path)
+    const char* const failp = std::getenv("SVCD_TEST_WORKER_FAIL");
+    const long long failAt = failp && *failp ? std::atoll(failp) : -1;
+    for (uint64_t b = worker;; b += dp->nworkers) {
+        if (VL_UNLIKELY(failAt >= 0 && b == static_cast<uint64_t>(failAt))) _exit(3);
+        const uint64_t e0 = b * dp->block;
+        svcd_ring_entry hdr;
+        m_svWritep = m_svPrivBufp;
+        m_svGrowp = m_svPrivBufp + m_svPrivCap - m_svMaxRec;
+        if (b > 0) {
+            if (!take(e0 - 1, hdr, true)) break;
+            // Prime the old values (the records are dropped): constants are
+            // written only by the const callbacks, at the first dump
+            run(dp->cnst);
+            run(dp->full);
+            m_svWritep = m_svPrivBufp;
+        }
+        uint64_t t0 = 0, t1 = 0;
+        bool any = false, ended = false;
+        for (uint64_t e = e0; e < e0 + dp->block; ++e) {
+            if (!take(e, hdr)) {
+                ended = true;
+                break;
+            }
+            for (int m = 0; m < SVCD_DEFER_MAX_MARKS; ++m) {
+                const uint32_t mark = ((hdr.flags >> (8 + 4 * m)) & 15) << 8;
+                if (mark == SVCD_DEFER_FLUSH) svMark(SVCD_VLT_M_FLUSH);
+                if (mark == SVCD_DEFER_OPENNEXT) {
+                    const uint32_t inc = static_cast<uint32_t>(hdr.arg);
+                    svMark(SVCD_VLT_M_OPENNEXT, &inc, sizeof(inc));
+                }
+                if (!mark) break;
+            }
+            switch (hdr.kind) {
+            case SVCD_DEFER_DUMP: {
+                const bool full = hdr.flags & 1;
+                svMark(full ? SVCD_VLT_M_TIME_FULL : SVCD_VLT_M_TIME_CHG, &hdr.time, sizeof(hdr.time));
+                if (!any) t0 = hdr.time;
+                any = true;
+                t1 = hdr.time;
+                run(full ? dp->full : dp->chg);
+                if (hdr.flags & 2) run(dp->cnst);
+                break;
+            }
+            case SVCD_DEFER_CLOSE:
+                svMark(SVCD_VLT_M_CLOSE);
+                if (!any) t0 = t1 = hdr.time;  // A segment holding only the close
+                break;
+            default: break;
+            }
+        }
+        done();
+        if (m_svWritep != m_svPrivBufp
+            && svcd_writer_save_segment(m_sv, b, m_svPrivBufp, m_svWritep - m_svPrivBufp,
+                                        m_sigs_oldvalp, nextCode() * sizeof(uint32_t), t0, t1)
+                   != 0) {
+            svcd_ring_fail(dp->ringp);
+            _exit(1);
+        }
+        if (ended) break;
+    }
+    _exit(0);
 }
 
 //=============================================================================
@@ -726,6 +1227,12 @@ bool VerilatedVcd::svStart(const std::string& flushed) {
         return false;
     }
     m_sv = writerp;
+    {
+        const char* const deferp = std::getenv("SVCD_DEFER");
+        m_svDeferWanted = deferp && *deferp && std::strcmp(deferp, "0") != 0;
+    }
+    m_svWorker = false;
+    m_svPreMarks.clear();
     m_svSegBytes = svcd_writer_segment_bytes(writerp);
     m_svMaxRec = 32 + m_maxSignalBytes / 8 + sizeof(EData);
     m_svWritep = svcd_writer_log_begin(writerp);
@@ -739,6 +1246,16 @@ bool VerilatedVcd::svStart(const std::string& flushed) {
 }
 
 char* VerilatedVcd::svGrowLog(char* writep, size_t need) {
+    if (m_svWorker) {
+        const size_t used = writep - m_svPrivBufp;
+        const size_t cap = std::max(m_svPrivCap * 2, used + need + 2 * m_svMaxRec);
+        char* const newp = static_cast<char*>(std::realloc(m_svPrivBufp, cap));
+        if (!newp) std::abort();
+        m_svPrivBufp = newp;
+        m_svPrivCap = cap;
+        m_svGrowp = newp + cap - m_svMaxRec;
+        return newp + used;
+    }
     char* const wp = svcd_writer_grow(m_sv, writep, need + m_svMaxRec);
     m_svGrowp = svcd_writer_log_limit(m_sv) - m_svMaxRec;
     return wp;
@@ -771,9 +1288,20 @@ void VerilatedVcd::svSeal() {
 }
 
 void VerilatedVcd::svFinish() {
-    svMark(SVCD_VLT_M_CLOSE);
-    svSeal();
     char err[512] = "";
+    if (m_svDefer) {
+        svDeferMark(SVCD_DEFER_CLOSE, 0);  // On failure this aborts and logs CLOSE in-process
+        if (m_svDefer) {
+            if (!svDeferFinish()) VL_PRINTF_MT("%%Warning: svcd: replay failed; %s is incomplete\n", m_svDir.c_str());
+        } else {
+            svSeal();
+        }
+    } else {
+        svFlushPreMarks();
+        svMark(SVCD_VLT_M_CLOSE);
+        svSeal();
+    }
+    m_svDeferWanted = false;
     if (svcd_writer_close(m_sv, err, sizeof(err)) != 0) VL_PRINTF_MT("%%Warning: %s\n", err);
     m_sv = nullptr;
     m_isOpen = false;
@@ -788,7 +1316,7 @@ void VerilatedVcd::svFinish() {
 }
 
 void VerilatedVcdBuffer::svGrow() {
-    if (m_owner.parallel()) {
+    if (m_owner.svParallel()) {
         const size_t usedSize = m_writep - m_bufp;
         m_size *= 2;
         char* const newBufp = new char[m_size];

@@ -45,8 +45,18 @@ class VerilatedVcd VL_NOT_FINAL : public VerilatedTrace<VerilatedVcd, VerilatedV
 public:
     using Super = VerilatedTrace<VerilatedVcd, VerilatedVcdBuffer>;
 
+public:
+    // Super-VCD deferred tracing: one trace callback, as captured from the
+    // trace base (whose callback records are private)
+    struct SvCb {
+        Super::dumpCb_t fn;
+        void* userp;
+        uint32_t fidx;
+    };
+
 private:
     friend VerilatedVcdBuffer;  // Give the buffer access to the private bits
+    friend Super;  // Super-VCD: the trace base calls the svDefer* hooks
 
     //=========================================================================
     // VCD-specific internals
@@ -91,6 +101,31 @@ private:
     std::string m_svDir;  // Store directory
     std::vector<uint32_t> m_svBits;  // Declared width per code
     std::vector<std::pair<char*, size_t>> m_svFreeBuffers;  // Parallel buffers
+
+    // Deferred tracing (SVCD_DEFER=1): at each dump the simulation thread
+    // copies the model state into a shared ring; replay processes forked at
+    // the first dump run the trace callbacks on the copies and write the
+    // segments.  No change detection on the simulation threads.
+    bool m_svDeferWanted = false;  // Asked for, and not ruled out yet
+    struct VerilatedSvcdDefer* m_svDefer = nullptr;  // Active session
+    std::vector<std::pair<uint32_t, uint64_t>> m_svPreMarks;  // Markers before the first dump
+    bool m_svWorker = false;  // This process is a replay worker
+    char* m_svPrivBufp = nullptr;  // Worker: private log buffer
+    size_t m_svPrivCap = 0;
+    const VerilatedModel* m_svModelp = nullptr;
+
+    bool svParallel() const { return parallel() && !m_svWorker; }
+    bool svDeferWanted() const { return m_svDeferWanted; }
+    bool svDeferActive() const { return m_svDefer != nullptr; }
+    void svDeferStart(const VerilatedModel* modelp, const std::vector<SvCb>& chg,
+                      const std::vector<SvCb>& full, const std::vector<SvCb>& cnst,
+                      VerilatedVirtualBase* poolp);
+    bool svDeferDump(uint64_t timeui, bool full, bool cnst);  // false: deferred tracing stopped
+    void svDeferAbort(const char* whyp);
+    void svDeferMark(uint32_t kind, uint64_t arg);
+    bool svDeferFinish();
+    void svFlushPreMarks();
+    [[noreturn]] void svWorkerMain(unsigned worker);
 
     bool svWanted() const;
     bool svStart(const std::string& flushed);
@@ -252,8 +287,9 @@ class VerilatedVcdBuffer VL_NOT_FINAL {
     // Super-VCD: write raw records instead of text
     const bool m_sv = m_owner.m_sv != nullptr;
     // Write pointer into output buffer (in parallel mode, this is set up in 'getTraceBuffer')
-    char* m_writep
-        = m_owner.parallel() ? nullptr : (m_owner.m_sv ? m_owner.m_svWritep : m_owner.m_writep);
+    char* m_writep = (m_owner.m_sv ? m_owner.svParallel() : m_owner.parallel())
+                         ? nullptr
+                         : (m_owner.m_sv ? m_owner.m_svWritep : m_owner.m_writep);
     // Output buffer flush trigger location (only used when not parallel)
     char* const m_wrFlushp = m_owner.parallel() ? nullptr : m_owner.m_wrFlushp;
 
@@ -265,8 +301,8 @@ class VerilatedVcdBuffer VL_NOT_FINAL {
     // Additional data for parallel tracing only
     char* m_bufp = nullptr;  // The beginning of the trace buffer
     size_t m_size = 0;  // The size of the buffer at m_bufp
-    char* m_growp = (!m_owner.parallel() && m_owner.m_sv) ? m_owner.m_svGrowp
-                                                          : nullptr;  // Resize limit pointer
+    char* m_growp = (m_owner.m_sv && !m_owner.svParallel()) ? m_owner.m_svGrowp
+                                                            : nullptr;  // Resize limit pointer
 
     void adjustGrowp() {
         m_growp = (m_bufp + m_size) - (2 * m_maxSignalBytes);

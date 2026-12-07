@@ -311,6 +311,17 @@ static int svcd_save_segment(svcd_writer *w, uint64_t seq, const char *log, size
     return 0;
 }
 
+void svcd_writer_set_seq(svcd_writer *w, uint64_t seq)
+{
+    if (seq > w->seq) w->seq = seq;
+}
+
+int svcd_writer_save_segment(svcd_writer *w, uint64_t seq, const void *log, size_t loglen,
+                             const void *kf, size_t kflen, uint64_t t_first, uint64_t t_last)
+{
+    return svcd_save_segment(w, seq, (const char *)log, loglen, kf, kflen, t_first, t_last);
+}
+
 /* Collect finished savers; returns how many buffers are still saving. */
 static int svcd_reap(svcd_writer *w)
 {
