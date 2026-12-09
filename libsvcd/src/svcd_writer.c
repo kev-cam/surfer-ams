@@ -53,7 +53,19 @@ struct svcd_writer {
     int have_schema;
     svcd_ident id;
     svcd_index *ix; /* NULL: no index */
+    uint64_t last_seal_ms; /* CLOCK_MONOTONIC_COARSE, for interval_ms */
 };
+
+static uint64_t svcd_now_ms(void)
+{
+    struct timespec ts;
+#ifdef CLOCK_MONOTONIC_COARSE
+    clock_gettime(CLOCK_MONOTONIC_COARSE, &ts);
+#else
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+#endif
+    return (uint64_t)ts.tv_sec * 1000 + (uint64_t)ts.tv_nsec / 1000000;
+}
 
 /* Index trouble is reported once per process and never fails the run */
 static void svcd_ix_warn(svcd_writer *w, const char *err)
@@ -93,6 +105,11 @@ void svcd_writer_opts_default(svcd_writer_opts *o)
     if ((e = getenv("SVCD_SAVERS")) && *e && atoi(e) > 0) o->max_savers = atoi(e);
     if ((e = getenv("SVCD_SYNC")) && *e) o->sync = atoi(e);
     if ((e = getenv("SVCD_NOFORK")) && *e) o->no_fork = atoi(e);
+    if ((e = getenv("SVCD_INTERVAL")) && *e) {
+        char *end;
+        double v = strtod(e, &end);
+        if (v > 0) o->interval_ms = (unsigned)(strncmp(end, "ms", 2) == 0 ? v : v * 1000.0);
+    }
 }
 
 /* Remove what a previous run left: only names this library writes. */
@@ -157,6 +174,7 @@ svcd_writer *svcd_writer_open(const char *dir, const svcd_writer_opts *opts, cha
     if (w->o.zstd_level < 0) w->o.zstd_level = 1;
     w->zstd_ok = w->o.zstd_level > 0 && svcd_zstd_load() == 0;
     w->dirfd = -1;
+    w->last_seal_ms = svcd_now_ms();
 
     if (svcd_mkdirs(dir) != 0) {
         svcd_seterr(err, errlen, "svcd: cannot create %s: %s", dir, strerror(errno));
@@ -258,6 +276,13 @@ int svcd_writer_put_schema(svcd_writer *w, const char *dialect, const void *blob
 char *svcd_writer_log_begin(svcd_writer *w) { return w->bufs[w->cur].base; }
 char *svcd_writer_log_limit(svcd_writer *w) { return w->bufs[w->cur].base + w->bufs[w->cur].cap; }
 size_t svcd_writer_segment_bytes(const svcd_writer *w) { return w->o.segment_bytes; }
+
+int svcd_writer_due(svcd_writer *w, size_t used)
+{
+    if (used >= w->o.segment_bytes) return 1;
+    if (!w->o.interval_ms || !used) return 0;
+    return svcd_now_ms() - w->last_seal_ms >= w->o.interval_ms;
+}
 
 char *svcd_writer_grow(svcd_writer *w, char *writep, size_t need)
 {
@@ -421,6 +446,7 @@ int svcd_writer_seal(svcd_writer *w, char *writep, uint64_t t_first, uint64_t t_
     svcd_buf *b = &w->bufs[i];
     size_t len = (size_t)(writep - b->base);
     if (len == 0) return 0;
+    if (w->o.interval_ms) w->last_seal_ms = svcd_now_ms();
     uint64_t seq = w->seq++;
     svcd_reap(w);
 

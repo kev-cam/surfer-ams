@@ -199,6 +199,14 @@ mod main_impl {
         let _watcher = match waves {
             Some(WaveSource::File(path)) => {
                 let sender = state.channels.msg_sender.clone();
+                // A Super-VCD store is a directory; its manifest gets a line
+                // for every sealed segment, so a running simulation shows up
+                // as changes to that file.
+                let path = if path.is_dir() && path.join("manifest").is_file() {
+                    path.join("manifest")
+                } else {
+                    path
+                };
                 FileWatcher::new(&path, move || {
                     if let Err(e) = sender.send(Message::SuggestReloadWaveform) {
                         error!("Message ReloadWaveform did not send:\n{e}");

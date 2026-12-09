@@ -23,6 +23,7 @@ build/svcd: tools/svcd.c build/libsvcd.a
 	$(CC) $(CFLAGS) -o $@ $< build/libsvcd.a
 
 test: all
+	tests/run-live.sh
 	tests/run-index.sh
 	tests/run-verilator.sh
 

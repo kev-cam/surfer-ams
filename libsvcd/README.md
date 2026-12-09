@@ -36,6 +36,7 @@ its parallel trace buffers).  Environment:
 | `SVCD_SEGMENT` | segment size, e.g. `64M` |
 | `SVCD_ZSTD` | zstd level, 0 = raw |
 | `SVCD_SAVERS` | saver children alive at once (default 2) |
+| `SVCD_INTERVAL` | also save a segment when this long has passed since the last, e.g. `2` (seconds) or `500ms`; for following a run live |
 | `SVCD_DIR` | store directory instead of `x.svcd` |
 | `SVCD_DEFER=1` | deferred tracing (below) |
 | `SVCD_WORKERS` | deferred: replay workers (default half the CPUs) |
@@ -162,6 +163,26 @@ only the signals on screen needs a signal source of our own, and wellen
 0.25 exports neither `SignalSourceImplementation` nor the encoder's
 `append` (which its VCD reader parallelises with); that comes with
 Surfer's own container for stores (plan, step 5).
+
+### Following a running simulation
+
+With `SVCD_INTERVAL` set, a writer also seals its log when that much
+wall-clock time has passed since the last segment (`svcd_writer_due()`;
+nvc and the Verilator runtime both ask it at the end of a time step), so
+a slow run puts a segment on disk at least that often.  Each sealed
+segment adds a line to the store's `manifest`, and Surfer watches that
+file: with `autoreload_files = "Always"` in `.surfer/config.toml` it
+reloads the store as segments land (otherwise it asks), keeping the
+signals on screen.
+
+    SVCD_INTERVAL=1 nvc -r --stop-time=3ms --wave=live.svcd --format=svcd top &
+    surfer live.svcd
+
+A reload replays the whole store again (see above), so this suits runs
+whose stores stay small; following only the new segments, and the open
+one, comes with Surfer's own container for stores (plan, phase 5).
+Deferred Verilator tracing (`SVCD_DEFER=1`) seals by block and ignores
+the interval.  `tests/run-live.sh` checks the interval.
 
 Opening the 256-cell nvc run above (185 MB store, 32 M changes, 1794
 variables), as Surfer does, then loading every signal

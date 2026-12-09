@@ -282,7 +282,7 @@ bool VerilatedVcd::preChangeDump() {
 void VerilatedVcd::emitTimeChange(uint64_t timeui) {
     if (m_sv) {
         // Segments end between dumps, so each keyframe is a whole state
-        if (m_svAny && static_cast<size_t>(m_svWritep - svcd_writer_log_begin(m_sv)) >= m_svSegBytes)
+        if (m_svAny && svcd_writer_due(m_sv, static_cast<size_t>(m_svWritep - svcd_writer_log_begin(m_sv))))
             svSeal();
         svMark(m_svFull ? SVCD_VLT_M_TIME_FULL : SVCD_VLT_M_TIME_CHG, &timeui, sizeof(timeui));
         if (!m_svAny) m_svTFirst = timeui;

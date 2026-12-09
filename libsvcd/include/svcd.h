@@ -40,10 +40,15 @@ typedef struct svcd_writer_opts {
     const char *index;
     const char *run;
     const char *slice;
+    /* Also seal when this many milliseconds have passed since the last
+     * seal and the log is not empty (svcd_writer_due), so a viewer
+     * following the store is never further behind; 0 = size only */
+    unsigned interval_ms;
 } svcd_writer_opts;
 
 /* Defaults, then the environment: SVCD_SEGMENT (bytes, k/M/G suffix),
- * SVCD_ZSTD (level, 0 = raw), SVCD_SAVERS, SVCD_SYNC, SVCD_NOFORK. */
+ * SVCD_ZSTD (level, 0 = raw), SVCD_SAVERS, SVCD_SYNC, SVCD_NOFORK,
+ * SVCD_INTERVAL (seconds, or with an `ms` suffix milliseconds). */
 void svcd_writer_opts_default(svcd_writer_opts *o);
 
 /* Create (or empty) the store directory.  NULL opts = defaults + env.
@@ -64,6 +69,13 @@ int svcd_writer_put_schema(svcd_writer *w, const char *dialect,
 char *svcd_writer_log_begin(svcd_writer *w);
 char *svcd_writer_log_limit(svcd_writer *w);
 size_t svcd_writer_segment_bytes(const svcd_writer *w);
+
+/* Should a log of `used` bytes be sealed now?  True when it has reached the
+ * segment size, or when interval_ms is set, used > 0 and the interval has
+ * passed since the last seal (or open).  Cheap: one coarse clock read, and
+ * none unless an interval is set.  Call at a point where sealing is safe
+ * (the end of a time step). */
+int svcd_writer_due(svcd_writer *w, size_t used);
 
 /* Make room for at least `need` more bytes after writep.  The buffer may
  * move; returns the new write pointer (same offset). */
