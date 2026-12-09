@@ -21,6 +21,7 @@ static int usage(void)
     fprintf(stderr,
             "usage: svcd info STORE\n"
             "       svcd check STORE       (files, hashes, keyframe replay)\n"
+            "       svcd cache STORE       (map every segment through the cache; the open one)\n"
             "       svcd export-vcd STORE [-o FILE]  (-o needed for an nvc store)\n"
             "       svcd reindex [--clear] PATH...  (every store under the paths)\n"
             "       svcd find                 (runs, newest first; -n N, default 50)\n"
@@ -506,6 +507,38 @@ int main(int argc, char **argv)
                        (unsigned long long)c.steps, (unsigned long long)c.deltas);
             else
                 fprintf(stderr, "%s\n", err);
+        }
+    } else if (!strcmp(cmd, "cache")) {
+        size_t n = svcd_store_nsegs(s);
+        uint64_t bytes = 0;
+        for (size_t i = 0; i < n && !rc; ++i) {
+            const void *log, *kf;
+            size_t loglen, kflen;
+            svcd_view *v;
+            if (svcd_store_map(s, i, &log, &loglen, &kf, &kflen, &v, err, sizeof err)) {
+                fprintf(stderr, "%s\n", err);
+                rc = 1;
+                break;
+            }
+            bytes += loglen + kflen;
+            svcd_view_release(v);
+        }
+        uint64_t st[3];
+        svcd_store_map_stats(s, st);
+        printf("segments  %zu, %llu bytes: %llu from the cache, %llu decompressed into it, "
+               "%llu read into memory\n",
+               n, (unsigned long long)bytes, (unsigned long long)st[0],
+               (unsigned long long)st[1], (unsigned long long)st[2]);
+        uint64_t seq;
+        const void *log;
+        size_t cap;
+        const volatile uint64_t *committed;
+        const volatile uint32_t *state;
+        svcd_view *v;
+        if (svcd_store_map_open(s, &seq, &log, &cap, &committed, &state, &v) == 0) {
+            printf("open      segment %llu, %llu bytes committed (%s)\n", (unsigned long long)seq,
+                   (unsigned long long)*committed, *state == 1 ? "open" : "saving");
+            svcd_view_release(v);
         }
     } else if (!strcmp(cmd, "check")) {
         rc = svcd_store_check(s, err, sizeof err);

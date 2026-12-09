@@ -4,7 +4,8 @@
  * A slow writer for the live tests: `live_writer DIR MS` appends a small
  * record every 10 ms for MS milliseconds, sealing whenever
  * svcd_writer_due() says so (SVCD_INTERVAL), and prints how many seals
- * that made before close.
+ * that made before close.  Each step is committed, so a reader can follow
+ * the open segment.
  */
 #include "svcd.h"
 
@@ -33,6 +34,8 @@ int main(int argc, char **argv)
             p = svcd_writer_log_begin(w);
             t0 = (uint64_t)t + 1;
             ++seals;
+        } else {
+            svcd_writer_commit(w, (size_t)(p - svcd_writer_log_begin(w)), (uint64_t)t);
         }
         struct timespec ts = {0, 10 * 1000 * 1000};
         nanosleep(&ts, NULL);

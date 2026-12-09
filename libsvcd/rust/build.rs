@@ -2,14 +2,14 @@
 // The reading half of libsvcd (no writer: it needs fork, mremap).
 fn main() {
     let c = "..";
-    for f in ["src/svcd_util.c", "src/svcd_reader.c", "src/svcd_nvc.c"] {
+    for f in ["src/svcd_util.c", "src/svcd_cache.c", "src/svcd_reader.c", "src/svcd_nvc.c"] {
         println!("cargo:rerun-if-changed={c}/{f}");
     }
     for f in ["include/svcd.h", "include/svcd_nvc.h", "src/svcd_internal.h"] {
         println!("cargo:rerun-if-changed={c}/{f}");
     }
     cc::Build::new()
-        .files(["src/svcd_util.c", "src/svcd_reader.c", "src/svcd_nvc.c"].map(|f| format!("{c}/{f}")))
+        .files(["src/svcd_util.c", "src/svcd_cache.c", "src/svcd_reader.c", "src/svcd_nvc.c"].map(|f| format!("{c}/{f}")))
         .include(format!("{c}/include"))
         .include(format!("{c}/src"))
         .define("_GNU_SOURCE", None)

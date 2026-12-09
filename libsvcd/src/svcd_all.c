@@ -6,6 +6,7 @@
  * sources or link flags).  Compiles as C or C++.
  */
 #include "svcd_util.c"
+#include "svcd_cache.c"
 #include "svcd_writer.c"
 #include "svcd_reader.c"
 #include "svcd_vlt.c"

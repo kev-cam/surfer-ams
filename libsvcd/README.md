@@ -36,6 +36,8 @@ its parallel trace buffers).  Environment:
 | `SVCD_SEGMENT` | segment size, e.g. `64M` |
 | `SVCD_ZSTD` | zstd level, 0 = raw |
 | `SVCD_SAVERS` | saver children alive at once (default 2) |
+| `SVCD_CACHE` | size limit of the cache of decompressed segments over all of a user's stores (default a quarter of RAM); `0` = no cache |
+| `SVCD_CACHE_DIR` | where the cache is (default `/dev/shm/svcd-UID`) |
 | `SVCD_INTERVAL` | also save a segment when this long has passed since the last, e.g. `2` (seconds) or `500ms`; for following a run live |
 | `SVCD_DIR` | store directory instead of `x.svcd` |
 | `SVCD_DEFER=1` | deferred tracing (below) |
@@ -163,6 +165,41 @@ only the signals on screen needs a signal source of our own, and wellen
 0.25 exports neither `SignalSourceImplementation` nor the encoder's
 `append` (which its VCD reader parallelises with); that comes with
 Surfer's own container for stores (plan, step 5).
+
+### The cache of decompressed segments
+
+Segments are stored compressed.  Beside the store, on tmpfs
+(`/dev/shm/svcd-UID/KEY/`, named in the store's `cache` file), each
+segment can also be a file `SEQ.raw`: a page of header, the raw log, the
+keyframe, each page aligned, so a reader maps it and uses it in place
+(`svcd_store_map()`, released with `svcd_view_release()`).
+
+- A writer's log buffers are these files: the simulator appends into the
+  mapping, the forked saver compresses it into the store, marks it saved,
+  and the file stays as the segment's cached copy.  Nothing is copied.
+- A reader that finds a segment missing decompresses it into a new cache
+  file and maps that.  A store written without a cache gets a reader's
+  own.  Readers that cannot write the cache (another user's) read into
+  memory.
+- The newest segments are the ones a running simulation has just
+  written; they stay until the cache is full.  Then the least recently
+  mapped saved segments are unlinked (`SVCD_CACHE`, default a quarter of
+  RAM, over all of a user's stores); a reader with one mapped keeps it
+  until it lets go.  A segment that failed to save is the only copy and
+  is never evicted; the buffers of a writer that died are.
+- The segment still being written is visible too
+  (`svcd_store_map_open()`): writers publish how much of it is complete
+  with `svcd_writer_commit()` once per time step (nvc and the Verilator
+  runtime do), so a reader on the same host follows the run without
+  waiting for a seal.
+- Each run of a writer has a new nonce in `cache`, so files an earlier run
+  of the same store left are never taken for the new run's.
+
+`svcd cache STORE` maps every segment and says how many came from the
+cache, were decompressed into it, or were read into memory, and shows the
+open segment.  Deferred Verilator tracing (`SVCD_DEFER=1`) saves segments
+from its workers without buffers, so its segments enter the cache when a
+reader first maps them.  `tests/run-cache.sh` checks all of this.
 
 ### Following a running simulation
 
