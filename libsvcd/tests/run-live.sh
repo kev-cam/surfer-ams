@@ -17,8 +17,16 @@ check() { # name condition-result
     if [ "$2" = 0 ]; then pass=$((pass+1)); else fail=$((fail+1)); echo "FAIL: $1"; fi
 }
 
-# No interval: a 1 s run of tiny records is sealed once, at the end.
-n=$("$W/live_writer" "$W/none.svcd" 1000)
+# No interval: a 1 s run of tiny records is sealed once, at the end.  The
+# store has an empty manifest from the start (viewers know it for one).
+"$W/live_writer" "$W/none.svcd" 1000 > "$W/none.out" &
+wp=$!
+k=0; while [ ! -f "$W/none.svcd/schema" ] && [ $k -lt 50 ]; do k=$((k+1)); sleep 0.01; done
+sleep 0.05  # (the manifest follows the schema)
+early=$([ -f "$W/none.svcd/manifest" ] && [ ! -s "$W/none.svcd/manifest" ]; echo $?)
+wait $wp
+n=$(cat "$W/none.out")
+check "no interval: an empty manifest while the first segment is open" $early
 check "no interval: no seal during the run (got $n)" $([ "$n" = 0 ]; echo $?)
 check "no interval: one segment" $([ "$(wc -l < "$W/none.svcd/manifest")" = 1 ]; echo $?)
 
@@ -27,7 +35,8 @@ SVCD_INTERVAL=200ms "$W/live_writer" "$W/int.svcd" 1200 > "$W/int.out" &
 wp=$!
 mid=0; k=0
 while [ $k -lt 80 ]; do   # up to 0.8 s for the first segment to land
-    [ -f "$W/int.svcd/manifest" ] && { mid=$(wc -l < "$W/int.svcd/manifest"); break; }
+    # (the manifest is there, empty, from the start)
+    [ -s "$W/int.svcd/manifest" ] && { mid=$(wc -l < "$W/int.svcd/manifest"); break; }
     k=$((k+1)); sleep 0.01
 done
 wait $wp; rc=$?
@@ -36,7 +45,8 @@ n=$(cat "$W/int.out")
 check "interval: 4..6 seals during the run (got $n)" $([ "$n" -ge 4 ] && [ "$n" -le 6 ]; echo $?)
 check "interval: a segment on disk while running (got $mid)" $([ "$mid" -ge 1 ]; echo $?)
 lines=$(wc -l < "$W/int.svcd/manifest")
-check "interval: manifest has seals + 1 lines (got $lines)" $([ "$lines" = $((n+1)) ]; echo $?)
+# (seals + 1, or seals if the last step happened to seal: nothing is left)
+check "interval: manifest has seals + 1 lines (got $lines for $n seals)" $([ "$lines" = $((n+1)) ] || [ "$lines" = "$n" ]; echo $?)
 check "interval: store reads back" $("$B/svcd" info "$W/int.svcd" >/dev/null 2>&1; echo $?)
 
 # Seconds without a suffix

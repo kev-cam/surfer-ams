@@ -727,6 +727,18 @@ impl WaveContainer {
     }
 
     /// Called for `wellen` container, when the body of the waveform file has been parsed.
+    /// See [`WellenContainer::svcd_refresh`]
+    #[cfg(all(not(windows), not(target_arch = "wasm32")))]
+    pub fn svcd_refresh(
+        &mut self,
+        snap: svcd::Snapshot,
+    ) -> std::result::Result<Option<LoadSignalsCmd>, svcd::Snapshot> {
+        match self {
+            WaveContainer::Wellen(inner) => inner.svcd_refresh(snap),
+            _ => Err(snap),
+        }
+    }
+
     pub fn wellen_add_body(&mut self, body: BodyResult) -> Result<Option<LoadSignalsCmd>> {
         match self {
             WaveContainer::Wellen(inner) => inner.add_body(body),

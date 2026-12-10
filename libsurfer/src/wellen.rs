@@ -40,7 +40,7 @@ pub struct WellenContainer {
     signals_to_be_loaded: HashSet<SignalRef>,
     pub(crate) time_table: Arc<TimeTable>,
     #[debug(skip)]
-    source: Option<SignalSource>,
+    source: Option<Source>,
     unique_id: u64,
     body_loaded: bool,
 }
@@ -65,15 +65,46 @@ pub enum HeaderResult {
     Svcd(Box<svcd::Header>),
 }
 
+/// Where a local waveform's signals come from.
+pub enum Source {
+    /// wellen's own, from parsing the body
+    Wellen(SignalSource),
+    /// A Super-VCD store as far as it had got: signals are read from its
+    /// segments when they are asked for
+    #[cfg(all(not(windows), not(target_arch = "wasm32")))]
+    Svcd(svcd::Snapshot),
+}
+
+impl Source {
+    pub fn load_signals(
+        &mut self,
+        ids: &[SignalRef],
+        hierarchy: &Hierarchy,
+        multi_threaded: bool,
+    ) -> Vec<Signal> {
+        match self {
+            Source::Wellen(s) => s.load_signals(ids, hierarchy, multi_threaded),
+            #[cfg(all(not(windows), not(target_arch = "wasm32")))]
+            Source::Svcd(snap) => snap.load_signals(ids).unwrap_or_else(|e| {
+                tracing::error!("{e}");
+                Vec::new()
+            }),
+        }
+    }
+}
+
 pub enum BodyResult {
     /// Result of locally parsing the body of a waveform file with wellen.
     Local(wellen::viewers::BodyResult),
+    /// A Super-VCD store: its time table now, signals on demand.
+    #[cfg(all(not(windows), not(target_arch = "wasm32")))]
+    Svcd(svcd::Snapshot),
     /// Result of querying a remote surfer server (which has used wellen).
     Remote(Vec<wellen::Time>, String),
 }
 
 pub enum LoadSignalPayload {
-    Local(SignalSource, std::sync::Arc<Hierarchy>),
+    Local(Source, std::sync::Arc<Hierarchy>),
     Remote(String, usize),
 }
 
@@ -85,7 +116,7 @@ impl LoadSignalsCmd {
 }
 
 pub struct LoadSignalsResult {
-    source: Option<SignalSource>,
+    source: Option<Source>,
     server: Option<String>,
     signals: Vec<Signal>,
     from_unique_id: u64,
@@ -93,7 +124,7 @@ pub struct LoadSignalsResult {
 
 impl LoadSignalsResult {
     #[must_use]
-    pub fn local(source: SignalSource, signals: Vec<Signal>, from_unique_id: u64) -> Self {
+    pub fn local(source: Source, signals: Vec<Signal>, from_unique_id: u64) -> Self {
         Self {
             source: Some(source),
             server: None,
@@ -210,7 +241,12 @@ impl WellenContainer {
                     );
                 }
                 self.time_table = Arc::new(body.time_table);
-                self.source = Some(body.source);
+                self.source = Some(Source::Wellen(body.source));
+            }
+            #[cfg(all(not(windows), not(target_arch = "wasm32")))]
+            BodyResult::Svcd(snap) => {
+                self.time_table = Arc::new(snap.time_table());
+                self.source = Some(Source::Svcd(snap));
             }
             BodyResult::Remote(time_table, server) => {
                 if let Some(old) = &self.server {
@@ -227,6 +263,26 @@ impl WellenContainer {
 
         // we might have to load some signals that the user has already added while the
         // body of the waveform file was being parser
+        Ok(self.load_signals(&[]))
+    }
+
+    /// Takes in a newer snapshot of the Super-VCD store this container
+    /// shows: its time table, and the signals already loaded are loaded
+    /// again from it.  Until they are, the old ones stay (an older time
+    /// table is the start of a newer one).  Gives the snapshot back if
+    /// this is not such a container, or a load is under way.
+    #[cfg(all(not(windows), not(target_arch = "wasm32")))]
+    pub fn svcd_refresh(
+        &mut self,
+        snap: svcd::Snapshot,
+    ) -> std::result::Result<Option<LoadSignalsCmd>, svcd::Snapshot> {
+        if !self.body_loaded || !matches!(self.source, Some(Source::Svcd(_))) {
+            return Err(snap);
+        }
+        self.time_table = Arc::new(snap.time_table());
+        self.source = Some(Source::Svcd(snap));
+        let loaded: Vec<SignalRef> = self.signals.keys().copied().collect();
+        self.signals_to_be_loaded.extend(loaded);
         Ok(self.load_signals(&[]))
     }
 

@@ -43,6 +43,14 @@ pub struct SystemState {
     /// Tracks progress of file/variable loading operations.
     pub(crate) progress_tracker: Option<LoadProgress>,
 
+    /// The Super-VCD store last loaded, as far as it had got: a reload
+    /// reads only what has been added since
+    #[cfg(all(not(windows), not(target_arch = "wasm32")))]
+    pub(crate) svcd_snapshot: Arc<std::sync::Mutex<Option<svcd::Snapshot>>>,
+    /// An update of it is under way
+    #[cfg(all(not(windows), not(target_arch = "wasm32")))]
+    pub(crate) svcd_updating: Arc<AtomicBool>,
+
     /// Buffer for the command input
     pub(crate) command_prompt: command_prompt::CommandPrompt,
 
@@ -166,6 +174,10 @@ impl SystemState {
             translators,
             channels,
             progress_tracker: None,
+            #[cfg(all(not(windows), not(target_arch = "wasm32")))]
+            svcd_snapshot: Arc::default(),
+            #[cfg(all(not(windows), not(target_arch = "wasm32")))]
+            svcd_updating: Arc::default(),
             command_prompt: Default::default(),
             context: None,
             wcp_server_thread: None,

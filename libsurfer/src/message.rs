@@ -246,6 +246,16 @@ pub enum Message {
     /// However, there is a configuration setting that the user can overwrite.
     #[serde(skip)]
     SuggestReloadWaveform,
+    /// The segment a running simulation is still writing into the
+    /// Super-VCD store on screen has grown: reloaded if files are reloaded
+    /// without asking (a new segment asks with `SuggestReloadWaveform`).
+    #[serde(skip)]
+    SvcdTailGrew,
+    /// A newer snapshot of the Super-VCD store on screen, taken in place;
+    /// `None` if a new run has replaced the store (it is loaded again).
+    #[cfg(all(not(windows), not(target_arch = "wasm32")))]
+    #[serde(skip)]
+    SvcdUpdated(Option<svcd::Snapshot>),
     /// Close the '`reload_waveform`' dialog.
     /// The `reload_file` boolean is the return value of the dialog.
     /// If `do_not_show_again` is true, the `reload_file` setting will be persisted.

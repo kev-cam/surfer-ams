@@ -3,7 +3,7 @@ use std::fs;
 use std::io::Cursor;
 use std::sync::Arc;
 use std::sync::Mutex;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::async_util::{perform_async_work, perform_work};
 use crate::channels::checked_send;
@@ -742,8 +742,9 @@ impl SystemState {
         }
     }
 
-    /// The body of a Super-VCD store: its whole log replayed into wellen's
-    /// encoder, off the UI thread.
+    /// The body of a Super-VCD store: its time table, off the UI thread.
+    /// Signals are read from its segments when they are shown.  A reload
+    /// of the store last loaded reads only what it has gained since.
     #[cfg(all(not(windows), not(target_arch = "wasm32")))]
     pub fn load_svcd_body(
         &mut self,
@@ -753,28 +754,85 @@ impl SystemState {
     ) {
         let start = web_time::Instant::now();
         let sender = self.channels.msg_sender.clone();
-        // (a spinner: the store is replayed by segments, not read by bytes)
+        let last = self.svcd_snapshot.clone();
+        // (a spinner: the store is read by segments, not by bytes)
         self.progress_tracker = Some(LoadProgress::new(LoadProgressStatus::ReadingBody(
             source.clone(),
             0,
             Arc::new(AtomicU64::new(0)),
         )));
         perform_work(move || {
-            match svcd::read_body(&path, &hierarchy, None) {
-                Ok((source_signals, time_table)) => checked_send(
-                    &sender,
-                    Message::WaveBodyLoaded(
-                        start,
-                        source,
-                        BodyResult::Local(wellen::viewers::BodyResult {
-                            source: source_signals,
-                            time_table,
-                        }),
-                    ),
-                ),
+            let prev = last.lock().unwrap().clone().filter(|s| {
+                s.path() == path
+                    || std::fs::canonicalize(s.path()).ok() == std::fs::canonicalize(&path).ok()
+            });
+            let snap = match prev.map(|p| (p.update(), p)) {
+                Some((Ok(svcd::Update::Same), p)) => Ok(p),
+                Some((Ok(svcd::Update::Grew(s)), _)) => Ok(s),
+                Some((Ok(svcd::Update::Replaced) | Err(_), _)) | None => {
+                    svcd::Snapshot::open(&path, hierarchy)
+                }
+            };
+            match snap {
+                Ok(snap) => {
+                    let (segs, tail) = snap.extent();
+                    info!(
+                        "Super-VCD store {source}: {segs} segments{}",
+                        tail.map_or(String::new(), |b| format!(
+                            " and {b} bytes of the open one"
+                        ))
+                    );
+                    *last.lock().unwrap() = Some(snap.clone());
+                    checked_send(
+                        &sender,
+                        Message::WaveBodyLoaded(start, source, BodyResult::Svcd(snap)),
+                    );
+                }
                 Err(e) => error!("Failed to read the Super-VCD store {source}: {e}"),
             }
         });
+    }
+
+    /// Follows the Super-VCD store on screen in place: reads what it has
+    /// gained since the last snapshot (off the UI thread) and sends
+    /// `SvcdUpdated`.  False if what is on screen is not that store.
+    #[cfg(all(not(windows), not(target_arch = "wasm32")))]
+    pub(crate) fn svcd_follow(&mut self) -> bool {
+        let Some(snap) = self.svcd_snapshot.lock().unwrap().clone() else {
+            return false;
+        };
+        let Some(WaveSource::File(path)) = self.user.waves.as_ref().map(|w| &w.source) else {
+            return false;
+        };
+        if snap.path() != path.as_std_path()
+            && std::fs::canonicalize(snap.path()).ok() != std::fs::canonicalize(path).ok()
+        {
+            return false;
+        }
+        if self.svcd_updating.swap(true, Ordering::SeqCst) {
+            return true; // (one at a time)
+        }
+        let updating = self.svcd_updating.clone();
+        let sender = self.channels.msg_sender.clone();
+        perform_work(move || {
+            let msg = match snap.update() {
+                Ok(svcd::Update::Same) => None,
+                Ok(svcd::Update::Grew(s)) => Some(Message::SvcdUpdated(Some(s))),
+                Ok(svcd::Update::Replaced) => Some(Message::SvcdUpdated(None)),
+                Err(e) => {
+                    error!("Failed to follow the Super-VCD store {}: {e}", snap.path().display());
+                    None
+                }
+            };
+            updating.store(false, Ordering::SeqCst);
+            if let Some(msg) = msg {
+                checked_send(&sender, msg);
+                if let Some(ctx) = crate::EGUI_CONTEXT.read().unwrap().as_ref() {
+                    ctx.request_repaint();
+                }
+            }
+        });
+        true
     }
 
     pub fn load_wave_body<R: std::io::BufRead + std::io::Seek + Sync + Send + 'static>(

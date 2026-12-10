@@ -202,7 +202,16 @@ mod main_impl {
                 // A Super-VCD store is a directory; its manifest gets a line
                 // for every sealed segment, so a running simulation shows up
                 // as changes to that file.
-                let path = if path.is_dir() && path.join("manifest").is_file() {
+                let path = if path.is_dir() && path.join("schema").is_file() {
+                    // and the segment it is still writing grows in between
+                    let sender = sender.clone();
+                    libsurfer::file_watcher::follow_svcd_tail(path.clone().into(), move || {
+                        let ok = sender.send(Message::SvcdTailGrew).is_ok();
+                        if let Some(ctx) = EGUI_CONTEXT.read().unwrap().as_ref() {
+                            ctx.request_repaint();
+                        }
+                        ok
+                    });
                     path.join("manifest")
                 } else {
                     path

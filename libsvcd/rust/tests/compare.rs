@@ -68,6 +68,25 @@ fn compare(store: &str) {
         assert!(!b.is_empty(), "{name}: no values from the store");
         assert_eq!(a, b, "{name}");
     }
+
+    // A snapshot gives the same time table, and the same signals whether
+    // they are asked for together or one at a time
+    let snap = svcd::Snapshot::open(data.join(store), h.clone()).unwrap();
+    assert_eq!(snap.time_table(), table, "the snapshot's time table");
+    let together = snap.load_signals(&srefs).unwrap();
+    let mut distinct = srefs.clone();
+    distinct.sort();
+    distinct.dedup();
+    assert_eq!(together.len(), distinct.len(), "one per signal (aliases share one)");
+    for (i, (name, _)) in vn.iter().enumerate() {
+        let full = loaded.iter().find(|s| s.signal_ref() == srefs[i]).unwrap();
+        let a = together.iter().find(|s| s.signal_ref() == srefs[i]).unwrap();
+        let b = snap.load_signals(&[srefs[i]]).unwrap();
+        assert_eq!(b.len(), 1);
+        assert_eq!(changes(full, &table), changes(a, &table), "{name}, together");
+        assert_eq!(changes(full, &table), changes(&b[0], &table), "{name}, alone");
+    }
+    assert!(matches!(snap.update().unwrap(), svcd::Update::Same));
 }
 
 #[test]

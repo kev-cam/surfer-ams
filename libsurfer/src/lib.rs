@@ -1624,12 +1624,45 @@ impl SystemState {
                 }
             }
             Message::SuggestReloadWaveform => match self.autoreload_files() {
-                AutoLoad::Always => self.update(Message::ReloadWaveform(true))?,
+                AutoLoad::Always => {
+                    if !self.svcd_follow() {
+                        self.update(Message::ReloadWaveform(true))?;
+                    }
+                }
                 AutoLoad::Never => (),
                 AutoLoad::Ask => {
                     self.user.show_reload_suggestion = Some(ReloadWaveformDialog::default());
                 }
             },
+            Message::SvcdTailGrew => {
+                // (not while a load is still going)
+                if self.autoreload_files() == AutoLoad::Always
+                    && self.progress_tracker.is_none()
+                    && !self.svcd_follow()
+                {
+                    self.update(Message::ReloadWaveform(true))?;
+                }
+            }
+            #[cfg(all(not(windows), not(target_arch = "wasm32")))]
+            Message::SvcdUpdated(None) => self.update(Message::ReloadWaveform(true))?,
+            #[cfg(all(not(windows), not(target_arch = "wasm32")))]
+            Message::SvcdUpdated(Some(snap)) => {
+                let enable_time_offset = self.enable_time_offset();
+                let waves = self.user.waves.as_mut()?;
+                let old_max = waves.max_timestamp();
+                // (if a load is under way, the next update tries again)
+                if let Ok(cmd) = waves.inner.as_waves_mut()?.svcd_refresh(snap.clone()) {
+                    info!("Following the Super-VCD store: {snap:?}");
+                    *self.svcd_snapshot.lock().unwrap() = Some(snap);
+                    waves.old_max_timestamp = old_max;
+                    waves.refresh_time_range(enable_time_offset);
+                    waves.update_viewports();
+                    self.invalidate_draw_commands();
+                    if let Some(cmd) = cmd {
+                        self.load_variables(cmd);
+                    }
+                }
+            }
             Message::CloseReloadWaveformDialog {
                 reload_file,
                 do_not_show_again,

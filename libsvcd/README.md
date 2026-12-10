@@ -148,23 +148,27 @@ No server is needed to build or use libsvcd.  For the tests,
 ## Surfer
 
 Surfer opens a store like a file: `surfer x.svcd` (any directory with a
-`schema` and a `manifest`; native builds other than Windows).  The Rust
-crate `svcd` (`rust/`, built into Surfer) compiles the reading half of
-this library and gives wellen what it needs:
+`schema` and a `manifest` or `cache` file; native builds other than
+Windows).  The Rust crate `svcd` (`rust/`, built into Surfer) compiles
+the reading half of this library and gives Surfer what it needs:
 
 - the hierarchy: the schema's VCD header, parsed by wellen's own VCD
   reader, so a store shows the same scopes, names and VHDL types as a
   VCD of the same run;
-- the signals: `svcd_nvc_replay()` passes every time step and each
-  changed handle's VCD value token, which go into wellen's encoder.
+- the time table: every segment's time steps, read without formatting
+  any value (`svcd::Snapshot::open`);
+- the signals, when they are shown: the segments are replayed in
+  parallel, each from the keyframe before it, passing only the handles
+  asked for (`svcd_nvc_replay_segments()` with a `want` list), and their
+  VCD value tokens go into a wellen encoder that builds just those
+  signals (`Snapshot::load_signals`).
 
-The whole store is replayed when it is opened, as wellen reads a whole
-VCD body: segments in parallel, each from the keyframe before it
-(`svcd_nvc_replay_segments()`), fed to the encoder in order.  Loading
-only the signals on screen needs a signal source of our own, and wellen
-0.25 exports neither `SignalSourceImplementation` nor the encoder's
-`append` (which its VCD reader parallelises with); that comes with
-Surfer's own container for stores (plan, step 5).
+The segments are mapped from the cache of decompressed segments (below),
+so a replay walks memory that is already there.  wellen 0.25 does not
+export `SignalSourceImplementation`, so Surfer's wellen container takes
+its signals either from wellen or from a snapshot (`Source` in
+`libsurfer/src/wellen.rs`).  `svcd::read_body` still replays a whole
+store into one encoder, for tools that want everything.
 
 ### The cache of decompressed segments
 
@@ -203,37 +207,56 @@ reader first maps them.  `tests/run-cache.sh` checks all of this.
 
 ### Following a running simulation
 
+A snapshot is the store as far as it had got, including the part of the
+segment still being written that the writer has committed
+(`svcd_store_tail()`, `svcd_nvc_replay_tail()`; same host only).
+`Snapshot::update` reads only what has been added since: new segments,
+and the open one again.  An older snapshot's time table is the start of
+a newer one's.
+
+Surfer follows a store it has open, with `autoreload_files = "Always"` in
+`.surfer/config.toml` (otherwise it asks, and reloads the store):
+
+- a writer's `manifest` gets a line for every segment saved, and Surfer
+  watches that file;
+- every second it also checks how much of the open segment is committed;
+- either way it takes a new snapshot and updates the view in place: the
+  new time table, and the signals on screen loaded again, the old ones
+  shown until they are;
+- if a new run has started over the store, it loads it again.
+
 With `SVCD_INTERVAL` set, a writer also seals its log when that much
 wall-clock time has passed since the last segment (`svcd_writer_due()`;
 nvc and the Verilator runtime both ask it at the end of a time step), so
-a slow run puts a segment on disk at least that often.  Each sealed
-segment adds a line to the store's `manifest`, and Surfer watches that
-file: with `autoreload_files = "Always"` in `.surfer/config.toml` it
-reloads the store as segments land (otherwise it asks), keeping the
-signals on screen.
+a slow run puts a segment on disk at least that often, for readers on
+other hosts.  Writers create an empty `manifest` with the schema, so a
+store is one before its first segment is saved.
 
     SVCD_INTERVAL=1 nvc -r --stop-time=3ms --wave=live.svcd --format=svcd top &
     surfer live.svcd
 
-A reload replays the whole store again (see above), so this suits runs
-whose stores stay small; following only the new segments, and the open
-one, comes with Surfer's own container for stores (plan, phase 5).
 Deferred Verilator tracing (`SVCD_DEFER=1`) seals by block and ignores
-the interval.  `tests/run-live.sh` checks the interval.
+the interval.  `tests/run-live.sh` checks the interval;
+`cargo run --release -p svcd --example follow STORE SECONDS` follows a
+store while a simulation writes it and checks every snapshot it took
+against the finished store.
 
 Opening the 256-cell nvc run above (185 MB store, 32 M changes, 1794
-variables), as Surfer does, then loading every signal
-(`cargo run --release -p svcd --example load_time`):
+variables, 40001 time steps), then loading signals
+(`cargo run --release -p svcd --example load_time`; the store's segments
+in the cache):
 
-| file | open | load all | total |
+| file | open | one signal | all signals |
 |---|---|---|---|
-| store | 2.6 s | 0.14 s | 2.7 s |
-| FST (63 MB) | 0.15 s | 2.5 s | 2.6 s |
-| VCD (616 MB) | 0.6 s | 0.1 s | 0.7 s |
+| store, as Surfer reads it | 0.08 s | 0.08 s | 1.4 s |
+| store, whole replay (`read_body`) | 1.4 s | - | 0.1 s |
+| FST (63 MB) | 0.15 s | - | 2.5 s |
+| VCD (616 MB) | 0.6 s | - | 0.1 s |
 
-Of the store's 2.6 s, decompressing and walking the log is about 1 s of
-CPU and formatting 543 MB of value tokens 1.7 s (both in parallel); the
-rest is wellen's encoder, on one thread.
+Loading all signals from the store at once costs what a whole replay
+does: formatting 543 MB of value tokens and wellen's encoder (on one
+thread) are most of it.  Following a run held in its open segment,
+Surfer takes a new snapshot in about 10 ms.
 
 `cargo test -p svcd` compares, for every variable, the changes wellen
 reads from a store with those it reads from nvc's VCD of the same run

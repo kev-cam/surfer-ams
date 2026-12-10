@@ -14,7 +14,9 @@ use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use wellen::{Encoder, Hierarchy, LoadOptions, SignalRef, SignalSource, TimeTable, WellenError};
+use wellen::{
+    Encoder, Hierarchy, LoadOptions, Signal, SignalRef, SignalSource, TimeTable, WellenError,
+};
 
 #[repr(C)]
 struct RawStore {
@@ -29,6 +31,19 @@ unsafe extern "C" {
     fn svcd_store_close(s: *mut RawStore);
     fn svcd_store_dialect(s: *const RawStore) -> *const c_char;
     fn svcd_store_nsegs(s: *const RawStore) -> usize;
+    fn svcd_store_tail(s: *mut RawStore, seq: *mut u64, committed: *mut u64) -> c_int;
+    fn svcd_nvc_replay_tail(
+        s: *mut RawStore,
+        seg: usize,
+        len: usize,
+        want: *const u8,
+        nwant: usize,
+        time: TimeFn,
+        value: ValueFn,
+        user: *mut c_void,
+        err: *mut c_char,
+        errlen: usize,
+    ) -> c_int;
     fn svcd_nvc_vcd_header(
         s: *mut RawStore,
         text: *mut *const c_char,
@@ -52,6 +67,14 @@ unsafe extern "C" {
 }
 
 const DIALECT_NVC: &str = "nvc";
+
+/// What one replay covers: saved segments (first, count), or the first
+/// bytes of the segment still being written (index, length).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Job {
+    Sealed(usize, usize),
+    Tail(usize, usize),
+}
 
 #[derive(Debug)]
 pub struct Error(pub String);
@@ -157,6 +180,26 @@ impl Store {
         first: usize,
         count: usize,
         want: Option<&[bool]>,
+        time: impl FnMut(u64),
+        value: impl FnMut(u32, &[u8]),
+    ) -> Result<()> {
+        self.replay_job(Job::Sealed(first, count), want, time, value)
+    }
+
+    /// The segment a writer on this host is still filling, after the last
+    /// one saved: its index and the bytes committed in it so far.
+    pub fn tail(&self) -> Option<(usize, usize)> {
+        let (mut seq, mut committed) = (0u64, 0u64);
+        if unsafe { svcd_store_tail(self.raw, &mut seq, &mut committed) } != 0 {
+            return None;
+        }
+        Some((seq as usize, committed as usize))
+    }
+
+    fn replay_job(
+        &self,
+        job: Job,
+        want: Option<&[bool]>,
         mut time: impl FnMut(u64),
         mut value: impl FnMut(u32, &[u8]),
     ) -> Result<()> {
@@ -180,23 +223,22 @@ impl Store {
             value: &mut value,
         };
         let mut err = [0u8; 512];
+        // (an empty want list is a valid pointer with no handles: times only)
         let (wp, wn) = match &want_bytes {
             Some(v) => (v.as_ptr(), v.len()),
             None => (std::ptr::null(), 0),
         };
+        let user = (&mut ctx as *mut Ctx).cast();
+        let (ep, el) = (err.as_mut_ptr().cast(), err.len());
         let rc = unsafe {
-            svcd_nvc_replay_segments(
-                self.raw,
-                first,
-                count,
-                wp,
-                wn,
-                on_time,
-                on_value,
-                (&mut ctx as *mut Ctx).cast(),
-                err.as_mut_ptr().cast(),
-                err.len(),
-            )
+            match job {
+                Job::Sealed(first, count) => svcd_nvc_replay_segments(
+                    self.raw, first, count, wp, wn, on_time, on_value, user, ep, el,
+                ),
+                Job::Tail(seg, len) => {
+                    svcd_nvc_replay_tail(self.raw, seg, len, wp, wn, on_time, on_value, user, ep, el)
+                }
+            }
         };
         if rc != 0 {
             return Err(Error(err_string(&err)));
@@ -218,10 +260,13 @@ impl Store {
 }
 
 /// True if `path` looks like a store: a directory with a schema and a
-/// manifest.
+/// manifest (or, from writers that only write the manifest with the first
+/// segment, a cache file).
 pub fn is_store(path: impl AsRef<Path>) -> bool {
     let p = path.as_ref();
-    p.is_dir() && p.join("schema").is_file() && p.join("manifest").is_file()
+    p.is_dir()
+        && p.join("schema").is_file()
+        && (p.join("manifest").is_file() || p.join("cache").is_file())
 }
 
 /// The store's FST handle of each wellen signal, from wellen's VCD
@@ -245,6 +290,11 @@ impl HandleMap {
             offset: if min == 0 { 1 } else { 0 },
             max_handle,
         }
+    }
+
+    fn handle(&self, s: SignalRef) -> Option<u32> {
+        let h = u32::try_from(s.index() + self.offset).ok()?;
+        (h != 0 && h <= self.max_handle).then_some(h)
     }
 
     fn signal(&self, handle: u32) -> Option<SignalRef> {
@@ -315,59 +365,48 @@ impl Events {
     }
 }
 
-/// The time table of a store and its signals.
-///
-/// The whole store is replayed into wellen's encoder, as wellen's VCD
-/// reader does with a VCD body.  (wellen 0.25 does not export
-/// `SignalSourceImplementation`, so a source cannot load signals on
-/// demand from outside the crate.)  Segments are replayed in parallel,
-/// each from the keyframe before it, and fed to the encoder in order.
-/// `progress` counts segments.
-pub fn read_body(
-    dir: impl AsRef<Path>,
-    hierarchy: &Hierarchy,
-    progress: Option<Arc<std::sync::atomic::AtomicU64>>,
-) -> Result<(SignalSource, TimeTable)> {
-    let dir = dir.as_ref();
-    let store = Store::open(dir)?;
-    let (_, max_handle) = store.vcd_header()?;
-    let nsegs = store.segments();
-    let map = HandleMap::new(hierarchy, max_handle);
-    let mut enc = Encoder::new(hierarchy);
-    let mut bad = 0u64;
-
-    // Workers replay segments in order, each from the keyframe before it,
-    // at most `window` segments ahead of the encoder; this thread feeds
-    // each to the encoder as soon as it is there
+/// Replays `jobs` on worker threads, each from the keyframe before it,
+/// at most a window of jobs ahead of `sink`, which gets each job's events
+/// in order on this thread.  `want` as in [`Store::replay`].
+fn replay_parallel(
+    dir: &Path,
+    jobs: &[Job],
+    want: Option<&[bool]>,
+    mut sink: impl FnMut(usize, Events) -> Result<()>,
+) -> Result<()> {
+    let n = jobs.len();
+    if n == 0 {
+        return Ok(());
+    }
     let threads = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(1)
         .clamp(1, 8);
     let window = threads * 2;
     struct Shared {
-        next: usize,                            // next segment to take
-        fed: usize,                             // segments fed so far
-        ready: Vec<Option<Result<Events>>>,     // by segment
+        next: usize,                        // next job to take
+        fed: usize,                         // jobs passed to the sink so far
+        ready: Vec<Option<Result<Events>>>, // by job
         stop: bool,
     }
     let shared = std::sync::Mutex::new(Shared {
         next: 0,
         fed: 0,
-        ready: (0..nsegs).map(|_| None).collect(),
+        ready: (0..n).map(|_| None).collect(),
         stop: false,
     });
     let cv = std::sync::Condvar::new();
 
-    let fed: Result<()> = std::thread::scope(|scope| {
-        for _ in 0..threads.min(nsegs) {
+    std::thread::scope(|scope| {
+        for _ in 0..threads.min(n) {
             scope.spawn(|| {
                 loop {
-                    let seg = {
+                    let k = {
                         let mut g = shared.lock().unwrap();
-                        while !g.stop && g.next < nsegs && g.next >= g.fed + window {
+                        while !g.stop && g.next < n && g.next >= g.fed + window {
                             g = cv.wait(g).unwrap();
                         }
-                        if g.stop || g.next >= nsegs {
+                        if g.stop || g.next >= n {
                             return;
                         }
                         g.next += 1;
@@ -376,53 +415,75 @@ pub fn read_body(
                     let res = (|| -> Result<Events> {
                         let st = Store::open(dir)?;
                         let ev = std::cell::RefCell::new(Events::default());
-                        st.replay_segments(
-                            seg,
-                            1,
-                            None,
+                        st.replay_job(
+                            jobs[k],
+                            want,
                             |t| ev.borrow_mut().time(t),
                             |h, tok| ev.borrow_mut().value(h, tok),
                         )?;
                         Ok(ev.into_inner())
                     })();
-                    shared.lock().unwrap().ready[seg] = Some(res);
+                    shared.lock().unwrap().ready[k] = Some(res);
                     cv.notify_all();
                 }
             });
         }
 
         let result = (|| -> Result<()> {
-            for seg in 0..nsegs {
+            for k in 0..n {
                 let ev = {
                     let mut g = shared.lock().unwrap();
-                    while g.ready[seg].is_none() {
+                    while g.ready[k].is_none() {
                         g = cv.wait(g).unwrap();
                     }
-                    g.ready[seg].take().unwrap()?
+                    g.ready[k].take().unwrap()?
                 };
-                let e = std::cell::RefCell::new(&mut enc);
-                ev.feed(
-                    |t| e.borrow_mut().time_change(t),
-                    |h, tok| match map.signal(h) {
-                        Some(s) if hierarchy.get_signal_tpe(s).is_some() => {
-                            e.borrow_mut().vcd_value_change(s, tok)
-                        }
-                        _ => bad += 1,
-                    },
-                );
-                shared.lock().unwrap().fed = seg + 1;
+                sink(k, ev)?;
+                shared.lock().unwrap().fed = k + 1;
                 cv.notify_all();
-                if let Some(p) = &progress {
-                    p.store(seg as u64 + 1, std::sync::atomic::Ordering::Relaxed);
-                }
             }
             Ok(())
         })();
         shared.lock().unwrap().stop = true;
         cv.notify_all();
         result
-    });
-    fed?;
+    })
+}
+
+/// The time table of a store and its signals.
+///
+/// The whole store is replayed into wellen's encoder, as wellen's VCD
+/// reader does with a VCD body: segments in parallel, each from the
+/// keyframe before it, fed to the encoder in order.  `progress` counts
+/// segments.  [`Snapshot`] loads signals on demand instead.
+pub fn read_body(
+    dir: impl AsRef<Path>,
+    hierarchy: &Hierarchy,
+    progress: Option<Arc<std::sync::atomic::AtomicU64>>,
+) -> Result<(SignalSource, TimeTable)> {
+    let dir = dir.as_ref();
+    let store = Store::open(dir)?;
+    let (_, max_handle) = store.vcd_header()?;
+    let map = HandleMap::new(hierarchy, max_handle);
+    let mut enc = Encoder::new(hierarchy);
+    let mut bad = 0u64;
+    let jobs: Vec<Job> = (0..store.segments()).map(|i| Job::Sealed(i, 1)).collect();
+    replay_parallel(dir, &jobs, None, |k, ev| {
+        let e = std::cell::RefCell::new(&mut enc);
+        ev.feed(
+            |t| e.borrow_mut().time_change(t),
+            |h, tok| match map.signal(h) {
+                Some(s) if hierarchy.get_signal_tpe(s).is_some() => {
+                    e.borrow_mut().vcd_value_change(s, tok)
+                }
+                _ => bad += 1,
+            },
+        );
+        if let Some(p) = &progress {
+            p.store(k as u64 + 1, std::sync::atomic::Ordering::Relaxed);
+        }
+        Ok(())
+    })?;
     if bad > 0 {
         return Err(Error(format!(
             "{}: {bad} values for handles that are not in the hierarchy",
@@ -430,4 +491,251 @@ pub fn read_body(
         )));
     }
     Ok(enc.finish())
+}
+
+/// What identifies one run's store: a writer that starts again in the
+/// same directory writes a new schema.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Ident {
+    dev: u64,
+    ino: u64,
+    mtime: i64,
+    mtime_ns: i64,
+    size: u64,
+}
+
+impl Ident {
+    fn of(dir: &Path) -> Result<Self> {
+        use std::os::unix::fs::MetadataExt;
+        let m = std::fs::metadata(dir.join("schema"))
+            .map_err(|e| Error(format!("{}: {e}", dir.display())))?;
+        Ok(Self {
+            dev: m.dev(),
+            ino: m.ino(),
+            mtime: m.mtime(),
+            mtime_ns: m.mtime_nsec(),
+            size: m.size(),
+        })
+    }
+}
+
+struct Lazy {
+    path: PathBuf,
+    hierarchy: Arc<Hierarchy>,
+    map: HandleMap,
+    ident: Ident,
+}
+
+/// The times of what one snapshot covers.
+struct Covered {
+    /// The time steps of each saved segment
+    segs: Vec<Arc<Vec<u64>>>,
+    /// The segment still being written: index, bytes, time steps
+    tail: Option<(usize, usize, Arc<Vec<u64>>)>,
+}
+
+/// A store as far as it had got when it was looked at: its time table
+/// and, on demand, its signals.  Signals are read from the segments
+/// (mapped from the cache of decompressed segments) for the handles
+/// asked for only.  [`Snapshot::update`] takes in what a running
+/// simulation has added since, reading only that, including the segment
+/// it is still writing (if the writer is on this host).
+#[derive(Clone)]
+pub struct Snapshot {
+    lazy: Arc<Lazy>,
+    covered: Arc<Covered>,
+}
+
+impl std::fmt::Debug for Snapshot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (segs, tail) = self.extent();
+        f.debug_struct("Snapshot")
+            .field("path", &self.lazy.path)
+            .field("segments", &segs)
+            .field("open_bytes", &tail)
+            .finish()
+    }
+}
+
+/// What [`Snapshot::update`] found.
+pub enum Update {
+    /// Nothing new
+    Same,
+    /// The store has grown: a snapshot with the new part
+    Grew(Snapshot),
+    /// A new run has started over the store: open it again
+    Replaced,
+}
+
+impl Snapshot {
+    /// Opens a store for `hierarchy` (from [`read_header`]) and reads its
+    /// time steps: every segment saved and the open one, values skipped.
+    pub fn open(dir: impl AsRef<Path>, hierarchy: Arc<Hierarchy>) -> Result<Self> {
+        let path = dir.as_ref().to_path_buf();
+        let ident = Ident::of(&path)?;
+        let store = Store::open(&path)?;
+        let (_, max_handle) = store.vcd_header()?;
+        let map = HandleMap::new(&hierarchy, max_handle);
+        drop(store);
+        let empty = Snapshot {
+            lazy: Arc::new(Lazy {
+                path,
+                hierarchy,
+                map,
+                ident,
+            }),
+            covered: Arc::new(Covered {
+                segs: Vec::new(),
+                tail: None,
+            }),
+        };
+        match empty.update()? {
+            Update::Same => Ok(empty),
+            Update::Grew(s) => Ok(s),
+            Update::Replaced => Err(Error(format!(
+                "{}: replaced while it was being opened",
+                empty.path().display()
+            ))),
+        }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.lazy.path
+    }
+
+    pub fn hierarchy(&self) -> &Arc<Hierarchy> {
+        &self.lazy.hierarchy
+    }
+
+    /// Saved segments covered, and whether part of an open one is
+    pub fn extent(&self) -> (usize, Option<usize>) {
+        (
+            self.covered.segs.len(),
+            self.covered.tail.as_ref().map(|t| t.1),
+        )
+    }
+
+    /// Takes in what the store has gained since this snapshot.
+    pub fn update(&self) -> Result<Update> {
+        let lazy = &self.lazy;
+        if Ident::of(&lazy.path)? != lazy.ident {
+            return Ok(Update::Replaced);
+        }
+        let store = Store::open(&lazy.path)?;
+        let have = self.covered.segs.len();
+        let nsegs = store.segments();
+        if nsegs < have {
+            return Ok(Update::Replaced);
+        }
+        // The open segment counts if it follows the last saved one (a
+        // writer can have saved more since the store was opened: those
+        // come with the next update)
+        let tail = store.tail().filter(|&(seg, len)| seg == nsegs && len > 0);
+        drop(store);
+        if nsegs == have && tail.map(|t| (t.0, t.1)) == self.covered.tail.as_ref().map(|t| (t.0, t.1))
+        {
+            return Ok(Update::Same);
+        }
+        let mut jobs: Vec<Job> = (have..nsegs).map(|i| Job::Sealed(i, 1)).collect();
+        if let Some((seg, len)) = tail {
+            jobs.push(Job::Tail(seg, len));
+        }
+        let mut times: Vec<Arc<Vec<u64>>> = Vec::with_capacity(jobs.len());
+        replay_parallel(&lazy.path, &jobs, Some(&[]), |_, ev| {
+            let mut t = Vec::new();
+            ev.feed(|x| t.push(x), |_, _| {});
+            times.push(Arc::new(t));
+            Ok(())
+        })?;
+        if Ident::of(&lazy.path)? != lazy.ident {
+            return Ok(Update::Replaced);
+        }
+        let tail_times = tail.map(|_| times.pop().unwrap());
+        let mut segs = self.covered.segs.clone();
+        segs.extend(times);
+        Ok(Update::Grew(Snapshot {
+            lazy: lazy.clone(),
+            covered: Arc::new(Covered {
+                segs,
+                tail: tail.map(|(seg, len)| (seg, len, tail_times.unwrap())),
+            }),
+        }))
+    }
+
+    fn jobs(&self) -> Vec<Job> {
+        let c = &self.covered;
+        let mut jobs: Vec<Job> = (0..c.segs.len()).map(|i| Job::Sealed(i, 1)).collect();
+        if let Some((seg, len, _)) = &c.tail {
+            jobs.push(Job::Tail(*seg, *len));
+        }
+        jobs
+    }
+
+    fn job_times(&self, k: usize) -> &[u64] {
+        let c = &self.covered;
+        match c.segs.get(k) {
+            Some(t) => t,
+            None => &c.tail.as_ref().unwrap().2,
+        }
+    }
+
+    /// The time table, as wellen's encoder makes it from these time steps
+    pub fn time_table(&self) -> TimeTable {
+        let mut table: TimeTable = Vec::new();
+        for k in 0..self.jobs().len() {
+            for &t in self.job_times(k) {
+                if table.last().is_none_or(|&l| t > l) {
+                    table.push(t);
+                }
+            }
+        }
+        table
+    }
+
+    /// The signals `ids`, over this snapshot's time table.
+    pub fn load_signals(&self, ids: &[SignalRef]) -> Result<Vec<Signal>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let lazy = &self.lazy;
+        let h = &*lazy.hierarchy;
+        let mut want = vec![false; lazy.map.max_handle as usize + 1];
+        for id in ids {
+            if let Some(hd) = lazy.map.handle(*id) {
+                want[hd as usize] = true;
+            }
+        }
+        let jobs = self.jobs();
+        let mut enc = Encoder::new(h);
+        replay_parallel(&lazy.path, &jobs, Some(&want), |k, ev| {
+            let expect = self.job_times(k);
+            let mut i = 0usize;
+            let mut same = true;
+            let e = std::cell::RefCell::new(&mut enc);
+            ev.feed(
+                |t| {
+                    same &= expect.get(i) == Some(&t);
+                    i += 1;
+                    e.borrow_mut().time_change(t)
+                },
+                |hd, tok| {
+                    if let Some(s) = lazy.map.signal(hd)
+                        && h.get_signal_tpe(s).is_some()
+                    {
+                        e.borrow_mut().vcd_value_change(s, tok)
+                    }
+                },
+            );
+            if !same || i != expect.len() {
+                return Err(Error(format!(
+                    "{}: {:?} has changed since it was read",
+                    lazy.path.display(),
+                    jobs[k]
+                )));
+            }
+            Ok(())
+        })?;
+        let (mut source, _) = enc.finish();
+        Ok(source.load_signals(ids, h, true))
+    }
 }

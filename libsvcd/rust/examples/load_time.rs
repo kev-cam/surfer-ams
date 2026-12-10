@@ -29,5 +29,29 @@ fn main() {
             (t2 - t1).as_secs_f64(),
             table.len()
         );
+        if svcd::is_store(&path) {
+            // On demand: the time steps, then one signal, ten, all
+            let t0 = Instant::now();
+            let snap = svcd::Snapshot::open(&path, h.clone()).unwrap();
+            let tt = snap.time_table();
+            let t1 = Instant::now();
+            assert_eq!(tt, table);
+            let one = snap.load_signals(&ids[..1]).unwrap();
+            let t2 = Instant::now();
+            let ten = snap.load_signals(&ids[..ids.len().min(10)]).unwrap();
+            let t3 = Instant::now();
+            let all = snap.load_signals(&ids).unwrap();
+            let t4 = Instant::now();
+            println!(
+                "{path}: snapshot {:.2} s, 1 signal {:.2} s, {} signals {:.2} s, {} signals {:.2} s",
+                (t1 - t0).as_secs_f64(),
+                (t2 - t1).as_secs_f64(),
+                ten.len(),
+                (t3 - t2).as_secs_f64(),
+                all.len(),
+                (t4 - t3).as_secs_f64(),
+            );
+            assert_eq!(one.len(), 1);
+        }
     }
 }

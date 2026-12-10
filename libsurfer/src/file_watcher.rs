@@ -71,6 +71,35 @@ impl FileWatcher {
     }
 }
 
+/// Follows the segment a running simulation on this host is still writing
+/// into the Super-VCD store `dir`: every second, calls `on_grow` if more of
+/// it has been committed since (a new segment changes the store's manifest,
+/// which a [`FileWatcher`] sees).  Stops when `on_grow` returns false.
+#[cfg(all(not(windows), not(target_arch = "wasm32")))]
+pub fn follow_svcd_tail<F>(dir: std::path::PathBuf, on_grow: F)
+where
+    F: Fn() -> bool + Send + 'static,
+{
+    std::thread::spawn(move || {
+        let mut last = None;
+        loop {
+            std::thread::sleep(Duration::from_secs(1));
+            let now = svcd::Store::open(&dir)
+                .ok()
+                .map(|s| (s.segments(), s.tail()));
+            if let (Some((n0, t0)), Some((n1, t1))) = (last, now)
+                && n0 == n1
+                && t1.is_some()
+                && t0 != t1
+                && !on_grow()
+            {
+                return;
+            }
+            last = now;
+        }
+    });
+}
+
 // Currently, the windows tests fail with `exit code: 0xc000001d, STATUS_ILLEGAL_INSTRUCTION`.
 // It is not quite clear whether this issue originates with the `tempfile` crate or `notify`
 // (see https://github.com/notify-rs/notify/issues/624). Therefore, the FileWatcher is a noop
