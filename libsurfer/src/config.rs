@@ -125,6 +125,21 @@ impl AutoLoad {
             AutoLoad::Never
         }
     }
+
+    #[must_use]
+    pub fn ask() -> Self {
+        AutoLoad::Ask
+    }
+}
+
+/// The user's own config file (`config.toml` in Surfer's config
+/// directory), if there is a config directory
+#[cfg(not(target_arch = "wasm32"))]
+#[must_use]
+pub fn user_config_file() -> Option<std::path::PathBuf> {
+    PROJECT_DIR
+        .as_ref()
+        .map(|d| d.config_dir().join(CONFIG_FILE))
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Display, FromStr, PartialEq, Eq, Sequence, Serialize)]
@@ -159,6 +174,10 @@ pub struct SurferConfig {
     autoreload_files: AutoLoad,
     /// Load state file
     autoload_sibling_state_files: AutoLoad,
+    /// Restore the control state and view of a live Super-VCD run that an
+    /// earlier Surfer had on screen (offered on a relaunch)
+    #[serde(default = "AutoLoad::ask")]
+    live_session_restore: AutoLoad,
     /// Plugin configuration
     pub plugin: PluginConfig,
     /// WCP Configuration
@@ -194,6 +213,11 @@ impl SurferConfig {
     #[must_use]
     pub fn autoreload_files(&self) -> AutoLoad {
         self.autoreload_files
+    }
+
+    #[must_use]
+    pub fn live_session_restore(&self) -> AutoLoad {
+        self.live_session_restore
     }
 
     #[must_use]

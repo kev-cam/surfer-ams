@@ -31,7 +31,7 @@ use crate::{
     MoveDir, VariableNameFilterType, WaveSource,
     clock_highlighting::ClockHighlightType,
     config::ArrowKeyBindings,
-    dialog::{OpenSiblingStateFileDialog, ReloadWaveformDialog},
+    dialog::{LiveSessionDialog, OpenSiblingStateFileDialog, ReloadWaveformDialog},
     displayed_item::{DisplayedFieldRef, DisplayedItemRef},
     file_dialog::OpenMode,
     hierarchy::HierarchyStyle,
@@ -465,6 +465,22 @@ pub enum Message {
     /// The status of the live run on screen changed (from its watcher)
     #[serde(skip)]
     SimulationChanged,
+    /// Close the dialog offering to restore an earlier live session:
+    /// restore its control state and/or its view (neither: the record is
+    /// dropped).  `do_not_ask_again` sets `live_session_restore`.
+    #[serde(skip)]
+    CloseLiveSessionDialog {
+        control: bool,
+        view: bool,
+        do_not_ask_again: bool,
+    },
+    #[serde(skip)]
+    UpdateLiveSessionDialog(LiveSessionDialog),
+    /// Restore the earlier live session of the store on screen (with none
+    /// on screen: the latest live one), whatever `live_session_restore` says
+    RestoreLiveSession,
+    /// Drop the live session record of the store on screen
+    ForgetLiveSession,
     /// Expand the displayed item into subfields.
     ///
     /// Levels controls how many layers of subfields are expanded. 0 unexpands it completely.

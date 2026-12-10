@@ -56,6 +56,7 @@ On native builds, configuration is loaded in this order, with later sources over
 | `undo_stack_size` | `50` | integer | Maximum number of undo steps to keep. |
 | `autoreload_files` | `"Ask"` | `Always`, `Never`, `Ask` | What to do when loaded waveform files change on disk. |
 | `autoload_sibling_state_files` | `"Ask"` | `Always`, `Never`, `Ask` | Whether matching state files should be loaded automatically. |
+| `live_session_restore` | `"Ask"` | `Always`, `Never`, `Ask` | On a relaunch, whether to restore the control state (pause again, or run until T again) and the view of a live Super-VCD run an earlier Surfer had under control. Session records are kept in `$XDG_STATE_HOME/surfer/live-sessions/` (else `~/.local/state/surfer/live-sessions/`); the commands `restore_live_session` and `forget_live_session` restore or drop one on demand. Not on Windows or the web. |
 | `animation_time` | `0.1` | non-negative number | Duration of UI animations in seconds. |
 | `animation_enabled` | `true` | boolean | Enable or disable UI animations entirely. |
 | `show_divider_text` | `false` | boolean | Show divider labels inline in the waveform area. |

@@ -81,6 +81,9 @@ pub struct UserState {
     pub(crate) autoload_sibling_state_files: Option<AutoLoad>,
     #[serde(default)]
     pub(crate) autoreload_files: Option<AutoLoad>,
+    /// Overrides `live_session_restore` ("don't ask again")
+    #[serde(default)]
+    pub(crate) live_session_restore: Option<AutoLoad>,
 
     pub(crate) waves: Option<WaveData>,
     pub(crate) drag_started: bool,
@@ -206,6 +209,7 @@ impl Default for UserState {
             hierarchy_style: None,
             autoload_sibling_state_files: None,
             autoreload_files: None,
+            live_session_restore: None,
             enable_time_offset: None,
             waves: None,
             drag_started: false,
@@ -254,6 +258,8 @@ impl SystemState {
     pub fn with_params(mut self, args: StartupParams) -> Self {
         self.user.previous_waves = self.user.waves;
         self.user.waves = None;
+        #[cfg(all(not(windows), not(target_arch = "wasm32")))]
+        let no_file = args.waves.is_none();
 
         // we turn the waveform argument and any startup command file into batch commands
         self.batch_messages = VecDeque::new();
@@ -284,6 +290,11 @@ impl SystemState {
         }
 
         self.add_batch_commands(args.startup_commands);
+
+        // (old live session records go; with no file, a live run an
+        // earlier Surfer had on screen is offered)
+        #[cfg(all(not(windows), not(target_arch = "wasm32")))]
+        self.live_session_startup(no_file);
 
         self
     }

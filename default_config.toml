@@ -5,6 +5,7 @@ theme = ""
 undo_stack_size = 50
 autoreload_files = "Ask"
 autoload_sibling_state_files = "Ask"
+live_session_restore = "Ask"
 animation_time = 0.1
 animation_enabled = true
 show_divider_text = false

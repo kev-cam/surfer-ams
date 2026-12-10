@@ -946,6 +946,17 @@ impl WaveContainer {
         }
     }
 
+    /// `ticks` of the waveform's timescale in writer units of the live
+    /// Super-VCD run on screen
+    #[cfg(all(not(windows), not(target_arch = "wasm32")))]
+    #[must_use]
+    pub fn svcd_units_of(&self, ticks: &BigUint) -> Option<u64> {
+        match self {
+            WaveContainer::Wellen(f) => f.svcd_to_units(ticks),
+            _ => None,
+        }
+    }
+
     /// See [`WellenContainer::set_svcd_live`]
     #[cfg(all(not(windows), not(target_arch = "wasm32")))]
     pub fn set_svcd_live(&mut self, live: Option<std::sync::Arc<crate::svcd_live::SvcdLive>>) {

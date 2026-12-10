@@ -35,6 +35,8 @@ pub mod hierarchy;
 pub mod item_drawing_info;
 pub mod keyboard_shortcuts;
 pub mod keys;
+#[cfg(all(not(windows), not(target_arch = "wasm32")))]
+pub mod live_session;
 pub mod logs;
 pub mod marker;
 pub mod memory_viewer;
@@ -1364,8 +1366,10 @@ impl SystemState {
                         if let Some(waves) = self.user.waves.as_mut()
                             && let Some(w) = waves.inner.as_waves_mut()
                         {
-                            w.set_svcd_live(Some(live));
+                            w.set_svcd_live(Some(live.clone()));
                         }
+                        // (an earlier Surfer's session of it, if any)
+                        self.live_session_on_load(&live);
                         self.load_svcd_body(source, header.path, shared_hierarchy);
                     }
                     HeaderResult::Remote(hierarchy, file_format, server, file_index) => {
@@ -1453,6 +1457,9 @@ impl SystemState {
                 // (a live run's status changed while the store was loading)
                 #[cfg(all(not(windows), not(target_arch = "wasm32")))]
                 self.svcd_follow_if_pending();
+                // (a live session's view, waiting for the body)
+                #[cfg(all(not(windows), not(target_arch = "wasm32")))]
+                self.live_session_body_loaded();
             }
             Message::SignalsLoaded(start, res) => {
                 info!("Loaded {} variables in {:?}", res.len(), start.elapsed());
@@ -1984,25 +1991,40 @@ impl SystemState {
                 let waves = self.user.waves.as_ref()?;
                 waves.inner.as_waves()?.unpause_simulation();
                 #[cfg(all(not(windows), not(target_arch = "wasm32")))]
-                self.svcd_after_command();
+                {
+                    self.live_session_sent(live_session::LiveIntent::Running);
+                    self.svcd_after_command();
+                }
             }
             Message::PauseSimulation => {
                 let waves = self.user.waves.as_ref()?;
                 waves.inner.as_waves()?.pause_simulation();
                 #[cfg(all(not(windows), not(target_arch = "wasm32")))]
-                self.svcd_after_command();
+                {
+                    self.live_session_sent(live_session::LiveIntent::Paused { t: None });
+                    self.svcd_after_command();
+                }
             }
             Message::StepSimulation(n) => {
                 let waves = self.user.waves.as_ref()?;
                 waves.inner.as_waves()?.step_simulation(n);
                 #[cfg(all(not(windows), not(target_arch = "wasm32")))]
-                self.svcd_after_command();
+                {
+                    self.live_session_sent(live_session::LiveIntent::Steps { n: n.max(1) });
+                    self.svcd_after_command();
+                }
             }
             Message::RunSimulationUntil(ticks) => {
                 let waves = self.user.waves.as_ref()?;
                 waves.inner.as_waves()?.run_simulation_until(&ticks);
                 #[cfg(all(not(windows), not(target_arch = "wasm32")))]
-                self.svcd_after_command();
+                {
+                    let until = waves.inner.as_waves()?.svcd_units_of(&ticks);
+                    if let Some(t) = until {
+                        self.live_session_sent(live_session::LiveIntent::RunUntil { t });
+                    }
+                    self.svcd_after_command();
+                }
             }
             Message::RunSimulationToCursor => {
                 #[cfg(all(not(windows), not(target_arch = "wasm32")))]
@@ -2012,17 +2034,47 @@ impl SystemState {
                 let waves = self.user.waves.as_ref()?;
                 waves.inner.as_waves()?.hold_simulation();
                 #[cfg(all(not(windows), not(target_arch = "wasm32")))]
-                self.svcd_after_command();
+                {
+                    self.live_session_sent(live_session::LiveIntent::Held { t: None });
+                    self.svcd_after_command();
+                }
             }
             Message::StopSimulation => {
                 let waves = self.user.waves.as_ref()?;
                 waves.inner.as_waves()?.stop_simulation();
                 #[cfg(all(not(windows), not(target_arch = "wasm32")))]
-                self.svcd_after_command();
+                {
+                    self.live_session_sent(live_session::LiveIntent::None);
+                    self.svcd_after_command();
+                }
             }
             Message::SimulationChanged => {
                 #[cfg(all(not(windows), not(target_arch = "wasm32")))]
                 self.on_simulation_changed();
+            }
+            Message::CloseLiveSessionDialog {
+                control,
+                view,
+                do_not_ask_again,
+            } => {
+                #[cfg(all(not(windows), not(target_arch = "wasm32")))]
+                self.live_session_answer(control, view, do_not_ask_again);
+                #[cfg(not(all(not(windows), not(target_arch = "wasm32"))))]
+                {
+                    let _ = (control, view, do_not_ask_again);
+                    self.live_session_dialog = None;
+                }
+            }
+            Message::UpdateLiveSessionDialog(dialog) => {
+                self.live_session_dialog = Some(dialog);
+            }
+            Message::RestoreLiveSession => {
+                #[cfg(all(not(windows), not(target_arch = "wasm32")))]
+                self.live_session_restore_on_demand();
+            }
+            Message::ForgetLiveSession => {
+                #[cfg(all(not(windows), not(target_arch = "wasm32")))]
+                self.live_session_forget();
             }
             Message::Batch(messages) => {
                 for message in messages {

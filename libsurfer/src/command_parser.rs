@@ -428,6 +428,8 @@ pub(crate) fn get_parser(state: &SystemState) -> Command<Message> {
         Some(_) => commands.push("run_simulation_until"),
         None => {}
     }
+    #[cfg(all(not(windows), not(target_arch = "wasm32")))]
+    commands.extend(["restore_live_session", "forget_live_session"]);
     if !surver_file_names.is_empty() {
         commands.push("surver_select_file");
         commands.push("surver_switch_file");
@@ -1305,6 +1307,8 @@ pub(crate) fn get_parser(state: &SystemState) -> Command<Message> {
                     Some(Command::Terminal(Message::RunSimulationToCursor))
                 }
                 "hold_simulation" => Some(Command::Terminal(Message::HoldSimulation)),
+                "restore_live_session" => Some(Command::Terminal(Message::RestoreLiveSession)),
+                "forget_live_session" => Some(Command::Terminal(Message::ForgetLiveSession)),
                 "stop_simulation" => Some(Command::Terminal(Message::StopSimulation)),
                 "undo" => Some(Command::Terminal(Message::Undo(1))),
                 "redo" => Some(Command::Terminal(Message::Redo(1))),

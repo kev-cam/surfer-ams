@@ -62,6 +62,12 @@ pub struct SystemState {
     /// kept across reloads of the same store
     #[cfg(all(not(windows), not(target_arch = "wasm32")))]
     pub(crate) svcd_live: Option<Arc<crate::svcd_live::SvcdLive>>,
+    /// The session record of the live run on screen, and earlier sessions
+    /// offered on a relaunch
+    #[cfg(all(not(windows), not(target_arch = "wasm32")))]
+    pub(crate) live_session: crate::live_session::LiveSessionState,
+    /// The dialog offering to restore an earlier live session
+    pub(crate) live_session_dialog: Option<crate::dialog::LiveSessionDialog>,
 
     /// Buffer for the command input
     pub(crate) command_prompt: command_prompt::CommandPrompt,
@@ -196,6 +202,12 @@ impl SystemState {
             svcd_follow_pending: false,
             #[cfg(all(not(windows), not(target_arch = "wasm32")))]
             svcd_live: None,
+            // (records are kept only when asked for in tests)
+            #[cfg(all(not(windows), not(target_arch = "wasm32"), not(test)))]
+            live_session: crate::live_session::LiveSessionState::for_user(),
+            #[cfg(all(not(windows), not(target_arch = "wasm32"), test))]
+            live_session: crate::live_session::LiveSessionState::in_dir(None),
+            live_session_dialog: None,
             command_prompt: Default::default(),
             context: None,
             wcp_server_thread: None,

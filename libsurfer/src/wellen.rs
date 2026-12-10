@@ -360,7 +360,7 @@ impl WellenContainer {
 
     /// `ticks` of the waveform's timescale in writer units of the live run
     #[cfg(all(not(windows), not(target_arch = "wasm32")))]
-    fn svcd_to_units(&self, ticks: &BigUint) -> Option<u64> {
+    pub(crate) fn svcd_to_units(&self, ticks: &BigUint) -> Option<u64> {
         let unit = self
             .svcd_live
             .as_ref()

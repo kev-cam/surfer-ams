@@ -435,6 +435,20 @@ time at once, scrolled into view.  A run on another host or of another
 user shows its state with the reason it cannot be controlled (the
 `ssh HOST svcd ...` to use).
 
+On a relaunch, Surfer offers to restore what it had: while it has a run
+under control it keeps a session record per store (in
+`$XDG_STATE_HOME/surfer/live-sessions/`, else
+`~/.local/state/surfer/live-sessions/`: the run, its own pid, the command
+in force from it and its view), and when it loads the store again after
+that Surfer exited or died, or starts with no file while such a run of
+the last 24 h is still live, it says what happened ("paused at 2.48 ms
+(12 min ago). The run went on and is now at 4.10 ms.") and offers to
+pause again (or run until T again, if T is still ahead), to restore the
+view, both, or neither.  A finished run, a gone writer or a new run over
+the store gets the view only.  `live_session_restore = "Ask"` (default),
+`"Always"` or `"Never"` in Surfer's config; the commands
+`restore_live_session` and `forget_live_session` act on demand.
+
 **Not controllable:** deferred Verilator tracing (`SVCD_DEFER=1`: dumps sit
 in worker blocks, so "paused at T" cannot be honoured; run with
 `SVCD_DEFER=0` for control; a run that falls back to in-process tracing

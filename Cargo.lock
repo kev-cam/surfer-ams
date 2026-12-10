@@ -3036,6 +3036,7 @@ dependencies = [
  "instruction-decoder",
  "itertools 0.15.0",
  "leb128",
+ "libc",
  "local-impl",
  "lz4_flex 0.13.0",
  "notify",

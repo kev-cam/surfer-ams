@@ -1,6 +1,8 @@
 use crate::{
     config::{FocusHighlight, ThemeColorPair, TransitionValue},
-    dialog::{draw_open_sibling_state_file_dialog, draw_reload_waveform_dialog},
+    dialog::{
+        draw_live_session_dialog, draw_open_sibling_state_file_dialog, draw_reload_waveform_dialog,
+    },
     displayed_item::DisplayedVariable,
     fzcmd::expand_command,
     item_drawing_info::{
@@ -83,6 +85,12 @@ impl DrawConfig {
 }
 
 impl eframe::App for SystemState {
+    /// A clean exit: the live session record as of now
+    #[cfg(all(not(windows), not(target_arch = "wasm32")))]
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.live_session_on_exit();
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         #[cfg(feature = "performance_plot")]
         self.timing.borrow_mut().start_frame();
@@ -136,6 +144,9 @@ impl eframe::App for SystemState {
         self.handle_batch_commands();
         #[cfg(target_arch = "wasm32")]
         self.handle_wasm_external_messages();
+        // (the view into the live session record, when it changed)
+        #[cfg(all(not(windows), not(target_arch = "wasm32")))]
+        self.live_session_tick(Some(ui.ctx()));
 
         let viewport_is_moving = if let Some(waves) = &mut self.user.waves {
             let mut is_moving = false;
@@ -252,6 +263,10 @@ impl SystemState {
 
         if let Some(dialog) = self.user.show_open_sibling_state_file_suggestion {
             draw_open_sibling_state_file_dialog(ui, dialog, &mut msgs);
+        }
+
+        if let Some(dialog) = &self.live_session_dialog {
+            draw_live_session_dialog(ui, dialog, &mut msgs);
         }
 
         if self.user.show_performance {

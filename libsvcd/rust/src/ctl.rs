@@ -617,6 +617,12 @@ impl Control {
         &self.0.store
     }
 
+    /// The run's nonce: its identity (a new run over the same store has
+    /// another one)
+    pub fn nonce(&self) -> u64 {
+        self.0.key.1
+    }
+
     /// The run's status.  No system call: the writer is reported
     /// [`RunState::Gone`] only once [`Control::alive`] has found it so.
     pub fn status(&self) -> Status {

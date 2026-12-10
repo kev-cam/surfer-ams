@@ -150,6 +150,12 @@ impl SvcdLive {
         self.control().is_some()
     }
 
+    /// What discovery found for the store (a clone)
+    #[must_use]
+    pub fn reach(&self) -> Reach {
+        self.state.read().unwrap().reach.clone()
+    }
+
     /// The control handle, if the run is one of this host
     #[must_use]
     pub fn control(&self) -> Option<Control> {
@@ -402,6 +408,7 @@ impl SystemState {
         if self.svcd_live.take().is_some() {
             info!("Super-VCD live run: no longer on screen");
         }
+        self.live_session_off_screen();
     }
 
     /// A run this Surfer set going (its Run, Step or Run-to-cursor is the
@@ -438,9 +445,12 @@ impl SystemState {
         let enable_time_offset = self.enable_time_offset();
         let old_max = self.user.waves.as_ref().and_then(|w| w.max_timestamp());
         let (before, now) = live.refresh();
-        if now.is_none() {
+        let keep_view = self.live_session.keep_view_on_pause;
+        let Some(status) = now.as_ref() else {
             return;
-        }
+        };
+        // (the session record, while the command in force is ours)
+        self.live_session_on_status(status);
         self.svcd_follow_or_later();
         let Some(waves) = self.user.waves.as_mut() else {
             return;
@@ -455,7 +465,10 @@ impl SystemState {
                     .as_ref()
                     .is_none_or(|b| b.state != RunState::Paused || b.t_hold != n.t_hold)
         });
-        if newly_paused {
+        if newly_paused && keep_view {
+            // (the pause of a restored session: its view stays)
+            self.live_session.keep_view_on_pause = false;
+        } else if newly_paused {
             let at = waves
                 .inner
                 .as_waves()
@@ -514,8 +527,13 @@ impl SystemState {
         let cursor = waves.cursor.as_ref().and_then(BigInt::to_biguint);
         match (cursor, info.paused_at()) {
             (Some(c), Some(at)) if &c > at => {
+                let mut until = None;
                 if let Some(w) = waves.inner.as_waves() {
                     w.run_simulation_until(&c);
+                    until = w.svcd_units_of(&c);
+                }
+                if let Some(t) = until {
+                    self.live_session_sent(crate::live_session::LiveIntent::RunUntil { t });
                 }
                 self.svcd_after_command();
             }
