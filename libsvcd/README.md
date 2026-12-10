@@ -268,8 +268,7 @@ picture.
 ## Control channel
 
 A running simulation can be paused, stepped, run to a time, sealed and
-stopped from other processes on the same host, with `svcd` or (later)
-Surfer:
+stopped from other processes on the same host, with `svcd` or Surfer:
 
     SVCD_PAUSE=start build/ctl_writer run.svcd 1000 --every 10 &   # a test writer
     svcd step run.svcd 3          # three time steps
@@ -283,7 +282,8 @@ A writer opts in with `svcd_writer_ctl_open()` after its schema and calls
 `svcd_writer_ctl_hold()` at the end of a time step when
 `svcd_ctl_pending()` says so (one relaxed load per step; nothing at all
 with `SVCD_CTL=0`).  `tests/ctl_writer.c` shows the whole protocol.
-The Verilator runtime is wired up to it (below); nvc is being wired up.
+nvc (`--format=svcd`) and the Verilator runtime (below) are wired up to
+it.
 
 **Files.**  The writer makes a 4 KiB page `control` in the store's key dir
 of the cache (`/dev/shm/svcd-UID/KEY`, or under `$SVCD_CACHE_DIR`; made for
@@ -364,6 +364,28 @@ not know the next event, so `t_hold` is the dump's own time).  `stop`
 sets `gotFinish()`, so a main loop that tests it (as Verilator's examples
 do) ends and closes the store; Ctrl-C kills the process as without
 control.  `tests/run-vlt-ctl.sh` checks this on a small model.
+
+**nvc.**  A step is one settled time step; the run pauses in
+`svcd_end_step` after the commit (unit fs).  nvc knows its next event,
+so `run --until T` holds at T exactly when nothing happens before.
+`stop` ends the run through `model_stop`; Ctrl-C while paused ends it
+(cause `interrupted`).  nvc's `test/regress/svcd2.sh` checks it.
+
+**Surfer.**  Opening a store of a live run on this host finds its channel;
+the toolbar group "Simulation" (the one CXXRTL uses) then has Run/Pause,
+Step, Run to cursor and the run's state ("Paused at 15 ns (step)",
+"Running (2.6 us)", "Finished at 3 ms"; click it to put the cursor
+there), and a dashed line marks the time held or reached.  The command
+prompt has `pause_simulation`, `unpause_simulation`,
+`step_simulation [N]`, `run_simulation_until TIME`,
+`run_simulation_to_cursor`, `hold_simulation` and `stop_simulation`.
+Surfer's pause, run, step and run-until are leased, so a Surfer that
+exits or dies lets the run go on; `hold_simulation` is a pause that
+stays (like the CLI's).  A run Surfer set going is followed as it grows
+whatever `autoreload_files` says; after a pause the view shows the pause
+time at once, scrolled into view.  A run on another host or of another
+user shows its state with the reason it cannot be controlled (the
+`ssh HOST svcd ...` to use).
 
 **Not controllable:** deferred Verilator tracing (`SVCD_DEFER=1`: dumps sit
 in worker blocks, so "paused at T" cannot be honoured; run with

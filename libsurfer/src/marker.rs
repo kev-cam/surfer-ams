@@ -65,6 +65,52 @@ impl WaveData {
         }
     }
 
+    /// A dashed line where a live run is: the time it is paused at, or has
+    /// reached while running
+    pub fn draw_simulation_time(
+        &self,
+        theme: &SurferTheme,
+        ctx: &mut DrawingContext,
+        viewport: &Viewport,
+    ) {
+        use crate::wave_container::SimulationPhase;
+        let Some(info) = self.inner.simulation_info() else {
+            return;
+        };
+        if !matches!(
+            info.phase,
+            SimulationPhase::Paused(_) | SimulationPhase::Running | SimulationPhase::Pausing
+        ) {
+            return;
+        }
+        let Some(at) = info.at else {
+            return;
+        };
+        let x = viewport.pixel_from_time(
+            &BigInt::from(at),
+            ctx.cfg.canvas_size.x,
+            self.time_range(),
+        );
+        let stroke = Stroke {
+            color: theme.accent_info.background.gamma_multiply(0.8),
+            width: theme.cursor.width,
+        };
+        // Zoomed to fit, the run's time is the end of the time range: the
+        // right edge of the canvas.  Kept inside so it shows there.
+        let width = ctx.cfg.canvas_size.x;
+        if !(-1.0..=width + 1.0).contains(&x) {
+            return;
+        }
+        let inset = (stroke.width / 2.0).ceil();
+        let x = x.clamp(inset, (width - inset).max(inset));
+        ctx.painter.extend(epaint::Shape::dashed_line(
+            &[(ctx.to_screen)(x, 0.), (ctx.to_screen)(x, ctx.cfg.canvas_size.y)],
+            stroke,
+            6.,
+            4.,
+        ));
+    }
+
     pub fn draw_markers(&self, theme: &SurferTheme, ctx: &mut DrawingContext, viewport: &Viewport) {
         let range = self.time_range();
         for (idx, marker_time) in &self.markers {

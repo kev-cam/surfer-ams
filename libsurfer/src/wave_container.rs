@@ -20,11 +20,151 @@ pub type VariableMeta = surfer_translation_types::VariableMeta<VarId, ScopeId>;
 /// Cache key for analog signal data: (`signal_id`, `translator_name`)
 pub type AnalogCacheKey = (SignalId, String);
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SimulationStatus {
     Paused,
     Running,
     Finished,
+}
+
+/// Where a simulation behind the wave source is, as the toolbar shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SimulationPhase {
+    Running,
+    /// Running, with a pause asked for and not taken in yet
+    Pausing,
+    /// Paused, and why ("step", "until reached", ...)
+    Paused(String),
+    /// Ended, and how ("Finished", "Stopped", "Interrupted", "Failed")
+    Finished(String),
+    /// The writer is gone without closing the store
+    Gone { pid: i32 },
+    /// A live run on another host: control it there
+    Remote { host: String, pid: i32 },
+    /// Another user's live run: status only
+    ReadOnly,
+}
+
+/// A button of the toolbar's Simulation group
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SimulationAction {
+    Run,
+    Pause,
+    Step,
+    RunUntil,
+}
+
+/// A simulation behind the wave source: its state, what can be done with it
+/// from here, and why not.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SimulationInfo {
+    pub phase: SimulationPhase,
+    /// The time the phase is at, in ticks of the waveform's timescale (paused
+    /// at, reached while running, finished at), if known
+    pub at: Option<BigUint>,
+    pub can_run: bool,
+    pub can_pause: bool,
+    pub can_step: bool,
+    pub can_run_until: bool,
+    /// Why the run cannot be controlled from here (for the disabled buttons)
+    pub why_not: Option<String>,
+    /// Why Pause, Step and Run until are disabled when that is particular
+    /// to them (the writer's capabilities); else `why_not` applies
+    pub why_not_pause: Option<String>,
+    pub why_not_step: Option<String>,
+    pub why_not_until: Option<String>,
+    /// More about the run (hover text of the status label)
+    pub detail: String,
+    /// A live Super-VCD run (step, run until, stop and the status label);
+    /// false: a CXXRTL server (run and pause only)
+    pub live: bool,
+}
+
+impl SimulationInfo {
+    /// The status the controls follow; None when the run cannot be
+    /// controlled from here at all (another host, another user's)
+    #[must_use]
+    pub fn status(&self) -> Option<SimulationStatus> {
+        match self.phase {
+            SimulationPhase::Running | SimulationPhase::Pausing => Some(SimulationStatus::Running),
+            SimulationPhase::Paused(_) => Some(SimulationStatus::Paused),
+            SimulationPhase::Finished(_) | SimulationPhase::Gone { .. } => {
+                Some(SimulationStatus::Finished)
+            }
+            SimulationPhase::Remote { .. } | SimulationPhase::ReadOnly => None,
+        }
+    }
+
+    /// The paused-at time, when paused
+    #[must_use]
+    pub fn paused_at(&self) -> Option<&BigUint> {
+        match self.phase {
+            SimulationPhase::Paused(_) => self.at.as_ref(),
+            _ => None,
+        }
+    }
+
+    fn of_status(status: SimulationStatus) -> Self {
+        let phase = match status {
+            SimulationStatus::Paused => SimulationPhase::Paused(String::new()),
+            SimulationStatus::Running => SimulationPhase::Running,
+            SimulationStatus::Finished => SimulationPhase::Finished("Finished".into()),
+        };
+        SimulationInfo {
+            can_run: status == SimulationStatus::Paused,
+            can_pause: status == SimulationStatus::Running,
+            can_step: false,
+            can_run_until: false,
+            phase,
+            at: None,
+            why_not: None,
+            why_not_pause: None,
+            why_not_step: None,
+            why_not_until: None,
+            detail: String::new(),
+            live: false,
+        }
+    }
+
+    /// The status label of the toolbar's Simulation group; `fmt` shows a
+    /// time
+    #[must_use]
+    pub fn label(&self, fmt: impl Fn(&BigUint) -> String) -> String {
+        let at = self.at.as_ref().map(fmt);
+        let at_or = |prefix: &str| match &at {
+            Some(t) => format!("{prefix} {t}"),
+            None => String::new(),
+        };
+        match &self.phase {
+            SimulationPhase::Paused(cause) if cause.is_empty() => {
+                format!("Paused{}", at_or(" at"))
+            }
+            SimulationPhase::Paused(cause) => format!("Paused{} ({cause})", at_or(" at")),
+            SimulationPhase::Running => match &at {
+                Some(t) => format!("Running ({t})"),
+                None => "Running".to_string(),
+            },
+            SimulationPhase::Pausing => "Pausing\u{2026}".to_string(),
+            SimulationPhase::Finished(how) => format!("{how}{}", at_or(" at")),
+            SimulationPhase::Gone { pid } => format!("Ended without closing (pid {pid} gone)"),
+            SimulationPhase::Remote { host, pid } => {
+                format!("Live on {host} (pid {pid}) \u{b7} control with svcd")
+            }
+            SimulationPhase::ReadOnly => "Live run of another user (read-only)".to_string(),
+        }
+    }
+
+    /// Why the button of `action` is disabled, if a reason is known
+    #[must_use]
+    pub fn reason(&self, action: SimulationAction) -> Option<&str> {
+        let particular = match action {
+            SimulationAction::Run => None,
+            SimulationAction::Pause => self.why_not_pause.as_deref(),
+            SimulationAction::Step => self.why_not_step.as_deref(),
+            SimulationAction::RunUntil => self.why_not_until.as_deref(),
+        };
+        particular.or(self.why_not.as_deref())
+    }
 }
 
 pub struct MetaData {
@@ -701,9 +841,28 @@ impl WaveContainer {
     #[must_use]
     pub fn simulation_status(&self) -> Option<SimulationStatus> {
         match self {
-            WaveContainer::Wellen(_) => None,
+            WaveContainer::Wellen(_) => self.simulation_info().and_then(|i| i.status()),
             WaveContainer::Empty => None,
             WaveContainer::Cxxrtl(c) => c.lock().unwrap().simulation_status(),
+        }
+    }
+
+    /// The simulation behind this wave source, if there is one: a CXXRTL
+    /// server, or a live run writing a Super-VCD store (also one that cannot
+    /// be controlled from here).  The toolbar's Simulation group shows it.
+    #[must_use]
+    pub fn simulation_info(&self) -> Option<SimulationInfo> {
+        match self {
+            #[cfg(all(not(windows), not(target_arch = "wasm32")))]
+            WaveContainer::Wellen(f) => f.simulation_info(),
+            #[cfg(any(windows, target_arch = "wasm32"))]
+            WaveContainer::Wellen(_) => None,
+            WaveContainer::Empty => None,
+            WaveContainer::Cxxrtl(c) => c
+                .lock()
+                .unwrap()
+                .simulation_status()
+                .map(SimulationInfo::of_status),
         }
     }
 
@@ -711,18 +870,87 @@ impl WaveContainer {
     /// simulation otherwise does nothing
     pub fn unpause_simulation(&self) {
         match self {
+            #[cfg(all(not(windows), not(target_arch = "wasm32")))]
+            WaveContainer::Wellen(f) => f.svcd_command("run", |c| c.run()),
+            #[cfg(any(windows, target_arch = "wasm32"))]
             WaveContainer::Wellen(_) => {}
             WaveContainer::Empty => {}
             WaveContainer::Cxxrtl(c) => c.lock().unwrap().unpause(),
         }
     }
 
-    /// See [`WaveContainer::unpause_simulation`]
+    /// See [`WaveContainer::unpause_simulation`].  A live Super-VCD run is
+    /// paused with a lease: it goes on by itself if Surfer exits.
     pub fn pause_simulation(&self) {
         match self {
+            #[cfg(all(not(windows), not(target_arch = "wasm32")))]
+            WaveContainer::Wellen(f) => f.svcd_command("pause", |c| c.pause(true)),
+            #[cfg(any(windows, target_arch = "wasm32"))]
             WaveContainer::Wellen(_) => {}
             WaveContainer::Empty => {}
             WaveContainer::Cxxrtl(c) => c.lock().unwrap().pause(),
+        }
+    }
+
+    /// Run `n` time steps, then pause (a live Super-VCD run; leased)
+    pub fn step_simulation(&self, n: u64) {
+        match self {
+            #[cfg(all(not(windows), not(target_arch = "wasm32")))]
+            WaveContainer::Wellen(f) => f.svcd_command("step", |c| c.step(n.max(1))),
+            #[cfg(any(windows, target_arch = "wasm32"))]
+            WaveContainer::Wellen(_) => {}
+            WaveContainer::Empty => {}
+            WaveContainer::Cxxrtl(_) => {
+                tracing::warn!("Stepping {n} time steps is not supported for CXXRTL");
+            }
+        }
+    }
+
+    /// Run until `ticks` (of the waveform's timescale), then pause (a live
+    /// Super-VCD run; leased)
+    pub fn run_simulation_until(&self, ticks: &BigUint) {
+        match self {
+            #[cfg(all(not(windows), not(target_arch = "wasm32")))]
+            WaveContainer::Wellen(f) => f.svcd_run_until(ticks),
+            #[cfg(any(windows, target_arch = "wasm32"))]
+            WaveContainer::Wellen(_) => {}
+            WaveContainer::Empty => {}
+            WaveContainer::Cxxrtl(c) => c.lock().unwrap().run_until(ticks.clone()),
+        }
+    }
+
+    /// Pause without a lease: the run stays paused after Surfer exits,
+    /// until someone resumes it
+    pub fn hold_simulation(&self) {
+        match self {
+            #[cfg(all(not(windows), not(target_arch = "wasm32")))]
+            WaveContainer::Wellen(f) => f.svcd_command("hold", |c| c.pause(false)),
+            #[cfg(any(windows, target_arch = "wasm32"))]
+            WaveContainer::Wellen(_) => {}
+            WaveContainer::Empty => {}
+            WaveContainer::Cxxrtl(c) => c.lock().unwrap().pause(),
+        }
+    }
+
+    /// End the run gracefully (a live Super-VCD run)
+    pub fn stop_simulation(&self) {
+        match self {
+            #[cfg(all(not(windows), not(target_arch = "wasm32")))]
+            WaveContainer::Wellen(f) => f.svcd_command("stop", |c| c.stop()),
+            #[cfg(any(windows, target_arch = "wasm32"))]
+            WaveContainer::Wellen(_) => {}
+            WaveContainer::Empty => {}
+            WaveContainer::Cxxrtl(_) => {
+                tracing::warn!("Stopping the simulation is not supported for CXXRTL");
+            }
+        }
+    }
+
+    /// See [`WellenContainer::set_svcd_live`]
+    #[cfg(all(not(windows), not(target_arch = "wasm32")))]
+    pub fn set_svcd_live(&mut self, live: Option<std::sync::Arc<crate::svcd_live::SvcdLive>>) {
+        if let WaveContainer::Wellen(inner) = self {
+            inner.set_svcd_live(live);
         }
     }
 

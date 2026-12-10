@@ -36,6 +36,10 @@ web-sys.workspace = true
 [target.'cfg(not(target_os = "unknown"))'.dev-dependencies]
 tempfile.workspace = true
 
+[target.'cfg(all(not(windows), not(target_arch = "wasm32")))'.dev-dependencies]
+# svcd::testing: fake control pages for the live-run tests
+svcd = { path = "../libsvcd/rust", features = ["testing"] }
+
 [lib]
 crate-type = ["cdylib", "rlib"]
 

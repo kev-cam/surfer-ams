@@ -50,6 +50,18 @@ pub struct SystemState {
     /// An update of it is under way
     #[cfg(all(not(windows), not(target_arch = "wasm32")))]
     pub(crate) svcd_updating: Arc<AtomicBool>,
+    /// Follow requests so far: the update under way reads the store
+    /// again when one came in after it started
+    #[cfg(all(not(windows), not(target_arch = "wasm32")))]
+    pub(crate) svcd_follow_requests: Arc<std::sync::atomic::AtomicU64>,
+    /// Follow the store once its load is done (a status change came in
+    /// while it was loading)
+    #[cfg(all(not(windows), not(target_arch = "wasm32")))]
+    pub(crate) svcd_follow_pending: bool,
+    /// The live run writing the store on screen (its control channel),
+    /// kept across reloads of the same store
+    #[cfg(all(not(windows), not(target_arch = "wasm32")))]
+    pub(crate) svcd_live: Option<Arc<crate::svcd_live::SvcdLive>>,
 
     /// Buffer for the command input
     pub(crate) command_prompt: command_prompt::CommandPrompt,
@@ -178,6 +190,12 @@ impl SystemState {
             svcd_snapshot: Arc::default(),
             #[cfg(all(not(windows), not(target_arch = "wasm32")))]
             svcd_updating: Arc::default(),
+            #[cfg(all(not(windows), not(target_arch = "wasm32")))]
+            svcd_follow_requests: Arc::default(),
+            #[cfg(all(not(windows), not(target_arch = "wasm32")))]
+            svcd_follow_pending: false,
+            #[cfg(all(not(windows), not(target_arch = "wasm32")))]
+            svcd_live: None,
             command_prompt: Default::default(),
             context: None,
             wcp_server_thread: None,

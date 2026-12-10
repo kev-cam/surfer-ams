@@ -7,7 +7,8 @@ use std::collections::HashSet;
 
 use crate::message::MessageTarget;
 use crate::mousegestures::AnnotationKind;
-use crate::wave_container::SimulationStatus;
+use crate::time::{TimeUnit, magnitude_unit, time_string};
+use crate::wave_container::{SimulationAction, SimulationPhase, SimulationStatus};
 use crate::wave_source::LoadOptions;
 use crate::{
     SystemState,
@@ -62,8 +63,9 @@ const TOOLBAR_GROUP_SPECS: [ToolbarGroupSpec; 12] = [
         label: "Undo/Redo",
     },
     ToolbarGroupSpec {
+        // (the id stays: configurations name it)
         id: "cxxrtl",
-        label: "CXXRTL",
+        label: "Simulation",
     },
     ToolbarGroupSpec {
         id: "time",
@@ -172,7 +174,7 @@ impl SystemState {
             .user
             .waves
             .as_ref()
-            .and_then(|waves| waves.inner.simulation_status())
+            .and_then(|waves| waves.inner.simulation_info())
             .is_some()
         {
             visible.insert("cxxrtl");
@@ -648,31 +650,153 @@ impl SystemState {
         let Some(waves) = &self.user.waves else {
             return;
         };
-        let Some(status) = waves.inner.simulation_status() else {
+        let Some(info) = waves.inner.simulation_info() else {
             return;
         };
 
         ui.label("Simulation");
-        match status {
-            SimulationStatus::Paused => add_toolbar_button(
-                ui,
-                msgs,
-                icons::PLAY_CIRCLE_FILL,
-                "Run simulation",
-                Message::UnpauseSimulation,
-                true,
-            ),
-            SimulationStatus::Running => add_toolbar_button(
+        if !info.live {
+            // a CXXRTL server: run and pause, as before
+            match info.status() {
+                Some(SimulationStatus::Paused) => add_toolbar_button(
+                    ui,
+                    msgs,
+                    icons::PLAY_CIRCLE_FILL,
+                    "Run simulation",
+                    Message::UnpauseSimulation,
+                    true,
+                ),
+                Some(SimulationStatus::Running) => add_toolbar_button(
+                    ui,
+                    msgs,
+                    icons::PAUSE_CIRCLE_FILL,
+                    "Pause simulation",
+                    Message::PauseSimulation,
+                    true,
+                ),
+                Some(SimulationStatus::Finished) => {
+                    ui.label("Finished");
+                }
+                None => {}
+            }
+            return;
+        }
+
+        // a live Super-VCD run: every button is there, disabled (with the
+        // reason on hover) where it does not apply
+        let timescale = waves.inner.metadata().timescale;
+        let wanted = self.user.wanted_timeunit;
+        let time_format = self.get_time_format();
+        // (the unit picked for the time axis, unless that is the store's
+        // own: then the largest that fits, "Paused at 102 ns")
+        let fmt = |t: &num::BigUint| {
+            let t = num::BigInt::from(t.clone());
+            let unit = match wanted {
+                TimeUnit::None | TimeUnit::Auto => magnitude_unit(&t, &timescale),
+                u if u == timescale.unit => magnitude_unit(&t, &timescale),
+                u => u,
+            };
+            time_string(&t, &timescale, &unit, &time_format)
+        };
+        let hover = |text: &str, enabled: bool, action: SimulationAction| {
+            match info.reason(action) {
+                Some(why) if !enabled && !why.is_empty() => format!("{text}\n{why}"),
+                _ => text.to_string(),
+            }
+        };
+
+        if matches!(
+            info.phase,
+            SimulationPhase::Running | SimulationPhase::Pausing
+        ) {
+            add_toolbar_button(
                 ui,
                 msgs,
                 icons::PAUSE_CIRCLE_FILL,
-                "Pause simulation",
+                &hover(
+                    "Pause simulation. Resumes if Surfer exits",
+                    info.can_pause,
+                    SimulationAction::Pause,
+                ),
                 Message::PauseSimulation,
-                true,
+                info.can_pause,
+            );
+        } else {
+            add_toolbar_button(
+                ui,
+                msgs,
+                icons::PLAY_CIRCLE_FILL,
+                &hover("Run simulation", info.can_run, SimulationAction::Run),
+                Message::UnpauseSimulation,
+                info.can_run,
+            );
+        }
+        add_toolbar_button(
+            ui,
+            msgs,
+            icons::SKIP_FORWARD_FILL,
+            &hover(
+                "One time step (nvc: to the next event; Verilator: to the next dump). \
+                 Resumes if Surfer exits",
+                info.can_step,
+                SimulationAction::Step,
             ),
-            SimulationStatus::Finished => {
-                ui.label("Finished");
+            Message::StepSimulation(1),
+            info.can_step,
+        );
+        let cursor = waves.cursor.as_ref().and_then(num::BigInt::to_biguint);
+        let (to_cursor, to_cursor_hover) = match (info.paused_at(), &cursor) {
+            (Some(at), Some(c)) if c > at => (
+                info.can_run_until,
+                hover(
+                    &format!("Run to the cursor ({}). Resumes if Surfer exits", fmt(c)),
+                    info.can_run_until,
+                    SimulationAction::RunUntil,
+                ),
+            ),
+            (Some(at), _) => (false, format!("Set the cursor after {}", fmt(at))),
+            (None, _) => (
+                false,
+                hover(
+                    "Run to the cursor (when paused)",
+                    false,
+                    SimulationAction::RunUntil,
+                ),
+            ),
+        };
+        add_toolbar_button(
+            ui,
+            msgs,
+            icons::ARROW_RIGHT_LINE,
+            &to_cursor_hover,
+            Message::RunSimulationToCursor,
+            to_cursor,
+        );
+
+        let label = info.label(&fmt);
+        let mut label_hover = info.detail.clone();
+        if let Some(why) = &info.why_not {
+            if !label_hover.is_empty() {
+                label_hover.push('\n');
             }
+            label_hover.push_str(why);
+        }
+        if info.at.is_some() {
+            if !label_hover.is_empty() {
+                label_hover.push('\n');
+            }
+            label_hover.push_str("Click: put the cursor there");
+        }
+        let response = ui.add(Label::new(label).sense(Sense::click()));
+        let response = if label_hover.is_empty() {
+            response
+        } else {
+            response.on_hover_text(label_hover)
+        };
+        if response.clicked()
+            && let Some(t) = &info.at
+        {
+            msgs.push(Message::CursorSet(num::BigInt::from(t.clone())));
         }
     }
 

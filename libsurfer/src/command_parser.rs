@@ -410,6 +410,24 @@ pub(crate) fn get_parser(state: &SystemState) -> Command<Message> {
             "exit",
         ]
     };
+    // a simulation on screen: run until for a CXXRTL server too, the rest
+    // for a live Super-VCD run only
+    match state
+        .user
+        .waves
+        .as_ref()
+        .and_then(|w| w.inner.simulation_info())
+    {
+        Some(info) if info.live => commands.extend([
+            "step_simulation",
+            "run_simulation_until",
+            "run_simulation_to_cursor",
+            "hold_simulation",
+            "stop_simulation",
+        ]),
+        Some(_) => commands.push("run_simulation_until"),
+        None => {}
+    }
     if !surver_file_names.is_empty() {
         commands.push("surver_select_file");
         commands.push("surver_switch_file");
@@ -1256,6 +1274,38 @@ pub(crate) fn get_parser(state: &SystemState) -> Command<Message> {
                 ),
                 "pause_simulation" => Some(Command::Terminal(Message::PauseSimulation)),
                 "unpause_simulation" => Some(Command::Terminal(Message::UnpauseSimulation)),
+                "step_simulation" => optional_single_word(
+                    vec![],
+                    Box::new(|word| {
+                        // (no word: " ")
+                        let n = match word.trim() {
+                            "" => 1,
+                            w => w.parse::<u64>().ok().filter(|&n| n > 0)?,
+                        };
+                        Some(Command::Terminal(Message::StepSimulation(n)))
+                    }),
+                ),
+                "run_simulation_until" => {
+                    let timescale_for_until = timescale.clone();
+                    single_word(
+                        vec![],
+                        Box::new(move |time_str| {
+                            let time = if let Some(ts) = &timescale_for_until {
+                                crate::time::parse_time_string_to_ticks(time_str, ts)?
+                            } else {
+                                time_str.parse().ok()?
+                            };
+                            Some(Command::Terminal(Message::RunSimulationUntil(
+                                time.to_biguint()?,
+                            )))
+                        }),
+                    )
+                }
+                "run_simulation_to_cursor" => {
+                    Some(Command::Terminal(Message::RunSimulationToCursor))
+                }
+                "hold_simulation" => Some(Command::Terminal(Message::HoldSimulation)),
+                "stop_simulation" => Some(Command::Terminal(Message::StopSimulation)),
                 "undo" => Some(Command::Terminal(Message::Undo(1))),
                 "redo" => Some(Command::Terminal(Message::Redo(1))),
                 "wcp_server_start" => Some(Command::Terminal(Message::StartWcpServer {

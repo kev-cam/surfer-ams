@@ -899,6 +899,7 @@ impl SystemState {
 
         //Draw cursor and allow measure if no annotation is currently being drawn
         if self.annotation_kind.is_none() {
+            waves.draw_simulation_time(&self.user.config.theme, &mut ctx, viewport);
             waves.draw_cursor(&self.user.config.theme, &mut ctx, viewport);
 
             self.draw_measure_widget(

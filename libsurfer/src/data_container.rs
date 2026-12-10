@@ -235,4 +235,14 @@ impl DataContainer {
             DataContainer::Empty => None,
         }
     }
+
+    /// See [`WaveContainer::simulation_info`]
+    #[must_use]
+    pub fn simulation_info(&self) -> Option<crate::wave_container::SimulationInfo> {
+        match self {
+            DataContainer::Waves(w) => w.simulation_info(),
+            DataContainer::Transactions(_) => None,
+            DataContainer::Empty => None,
+        }
+    }
 }

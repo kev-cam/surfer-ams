@@ -100,6 +100,108 @@ where
     });
 }
 
+/// Follows the control page of the live run of `live` (a futex wait on its
+/// status generation, so no polling and no repaint while idle): on every
+/// status change sends `SimulationChanged` and asks for a repaint.  Every
+/// second it also checks that the writer is still there (on death: one
+/// last message, then it stops), and while the run is going, whether the
+/// segment it writes has grown (`SvcdTailGrew`: stores opened from the UI
+/// have no other follower).  Stops when `live` is dropped, its run has no
+/// control, or the run has ended.
+#[cfg(all(not(windows), not(target_arch = "wasm32")))]
+pub fn watch_svcd_control(
+    live: std::sync::Weak<crate::svcd_live::SvcdLive>,
+    sender: std::sync::mpsc::Sender<crate::message::Message>,
+) {
+    use crate::message::Message;
+    use std::sync::atomic::Ordering;
+    use svcd::{Control, RunState};
+
+    const SLICE: Duration = Duration::from_millis(250);
+    let notify = move |msg: Message| -> bool {
+        let ok = sender.send(msg).is_ok();
+        if let Some(ctx) = crate::EGUI_CONTEXT.read().unwrap().as_ref() {
+            ctx.request_repaint();
+        }
+        ok
+    };
+    let spawned = std::thread::Builder::new()
+        .name("svcd-control".into())
+        .spawn({
+            let live = live.clone();
+            move || {
+                let mut seen: Option<(Control, u32)> = None;
+                let mut last_check = std::time::Instant::now();
+                let mut last_tail = None;
+                loop {
+                    let Some(l) = live.upgrade() else {
+                        return;
+                    };
+                    let Some(ctl) = l.control() else {
+                        l.watching.store(false, Ordering::SeqCst);
+                        return;
+                    };
+                    let store = l.store().to_path_buf();
+                    // (the status the UI has: a change since is seen at once)
+                    let shown = l.status().map(|s| s.generation);
+                    drop(l);
+                    let generation = match &seen {
+                        Some((c, g)) if Control::ptr_eq(c, &ctl) => *g,
+                        _ => {
+                            // a new run (or the first look): show it
+                            if seen.is_some() && !notify(Message::SimulationChanged) {
+                                return;
+                            }
+                            shown.unwrap_or_else(|| ctl.generation())
+                        }
+                    };
+                    let changed = ctl.wait_gen(generation, SLICE);
+                    // (on a timeout, the generation waited on: one published
+                    // just after the wait gave up is seen by the next wait,
+                    // not taken as seen without a message)
+                    let now = if changed { ctl.generation() } else { generation };
+                    seen = Some((ctl.clone(), now));
+                    let mut ended = false;
+                    if changed {
+                        if !notify(Message::SimulationChanged) {
+                            return;
+                        }
+                        ended = ctl.status().state == RunState::Closed;
+                    } else if last_check.elapsed() >= Duration::from_secs(1) {
+                        last_check = std::time::Instant::now();
+                        if !ctl.alive() {
+                            info!("Super-VCD live run of {}: the writer is gone", store.display());
+                            notify(Message::SimulationChanged);
+                            ended = true;
+                        } else if ctl.status().state == RunState::Running {
+                            let now = svcd::Store::open(&store).ok().and_then(|s| s.tail_at());
+                            if last_tail.is_some() && now.is_some() && now != last_tail
+                                && !notify(Message::SvcdTailGrew)
+                            {
+                                return;
+                            }
+                            last_tail = now;
+                        }
+                    }
+                    if ended {
+                        // (the watcher of a later run over the store is
+                        // started by its discovery)
+                        if let Some(l) = live.upgrade() {
+                            l.watching.store(false, Ordering::SeqCst);
+                        }
+                        return;
+                    }
+                }
+            }
+        });
+    if let Err(e) = spawned {
+        error!("Cannot start the Super-VCD control watcher: {e}");
+        if let Some(l) = live.upgrade() {
+            l.watching.store(false, Ordering::SeqCst);
+        }
+    }
+}
+
 // Currently, the windows tests fail with `exit code: 0xc000001d, STATUS_ILLEGAL_INSTRUCTION`.
 // It is not quite clear whether this issue originates with the `tempfile` crate or `notify`
 // (see https://github.com/notify-rs/notify/issues/624). Therefore, the FileWatcher is a noop

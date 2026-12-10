@@ -665,6 +665,22 @@ impl CxxrtlContainer {
         })
     }
 
+    /// Runs until `femtoseconds`, then pauses (the CXXRTL timescale is fs)
+    pub fn run_until(&mut self, femtoseconds: BigUint) {
+        let cmd = CxxrtlCommand::run_simulation {
+            until_time: Some(CxxrtlTimestamp::from_femtoseconds(femtoseconds)),
+            until_diagnostics: vec![],
+            sample_item_values: true,
+        };
+        self.sending.run_command(cmd, |_, data| {
+            data.simulation_status = CachedData::filled(CxxrtlSimulationStatus {
+                status: SimulationStatusType::running,
+                latest_time: CxxrtlTimestamp::zero(),
+            });
+            info!("Running the simulation until a time");
+        });
+    }
+
     pub fn unpause(&mut self) {
         let duration = self.raw_simulation_status().map_or_else(
             || CxxrtlTimestamp::from_femtoseconds(100_000_000u32.to_biguint().unwrap()),

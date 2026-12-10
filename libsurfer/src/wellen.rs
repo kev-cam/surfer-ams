@@ -43,6 +43,11 @@ pub struct WellenContainer {
     source: Option<Source>,
     unique_id: u64,
     body_loaded: bool,
+    /// The live run writing the Super-VCD store shown, if any (shared with
+    /// `SystemState`, which keeps it across reloads of the store)
+    #[cfg(all(not(windows), not(target_arch = "wasm32")))]
+    #[debug(skip)]
+    svcd_live: Option<Arc<crate::svcd_live::SvcdLive>>,
 }
 
 /// Returned by `load_variables` if we want to load the variables on a background thread.
@@ -221,6 +226,8 @@ impl WellenContainer {
             source: None,
             unique_id,
             body_loaded: false,
+            #[cfg(all(not(windows), not(target_arch = "wasm32")))]
+            svcd_live: None,
         }
     }
 
@@ -303,9 +310,111 @@ impl WellenContainer {
         }
     }
 
+    /// The last time step; for a live run under control, at least the time
+    /// the run has reached (steps that changed nothing) and the time it is
+    /// paused at (a run-until target), so the cursor can be placed there.
     #[must_use]
     pub fn max_timestamp(&self) -> Option<BigUint> {
-        self.time_table.last().map(|t| BigUint::from(*t))
+        let last = self.time_table.last().map(|t| BigUint::from(*t));
+        #[cfg(all(not(windows), not(target_arch = "wasm32")))]
+        if let Some(live) = &self.svcd_live
+            && let Some(st) = live.status()
+        {
+            let reached = self.svcd_reached();
+            let held = (st.state == svcd::RunState::Paused)
+                .then(|| self.svcd_to_ticks(st.t_hold));
+            return [last, reached, held].into_iter().flatten().max();
+        }
+        last
+    }
+
+    /// Shares the live run of the Super-VCD store shown (None: none)
+    #[cfg(all(not(windows), not(target_arch = "wasm32")))]
+    pub fn set_svcd_live(&mut self, live: Option<Arc<crate::svcd_live::SvcdLive>>) {
+        self.svcd_live = live;
+    }
+
+    /// The waveform's timescale as (factor, exponent of 10 s), if known
+    #[cfg(all(not(windows), not(target_arch = "wasm32")))]
+    fn timescale_exp(&self) -> Option<(u32, i32)> {
+        let ts = self.hierarchy.timescale()?;
+        Some((ts.factor.max(1), i32::from(ts.unit.to_exponent()?)))
+    }
+
+    /// `t` writer units of the live run in ticks of the waveform's timescale
+    /// (as is when either unit is unknown)
+    #[cfg(all(not(windows), not(target_arch = "wasm32")))]
+    fn svcd_to_ticks(&self, t: u64) -> BigUint {
+        let unit = self
+            .svcd_live
+            .as_ref()
+            .and_then(|l| l.status())
+            .map(|s| s.unit);
+        match (self.timescale_exp(), unit) {
+            (Some((factor, exp)), Some(unit)) => {
+                svcd::ctl::to_ticks(t, exp, unit) / BigUint::from(factor)
+            }
+            _ => BigUint::from(t),
+        }
+    }
+
+    /// `ticks` of the waveform's timescale in writer units of the live run
+    #[cfg(all(not(windows), not(target_arch = "wasm32")))]
+    fn svcd_to_units(&self, ticks: &BigUint) -> Option<u64> {
+        let unit = self
+            .svcd_live
+            .as_ref()
+            .and_then(|l| l.status())
+            .map(|s| s.unit);
+        match (self.timescale_exp(), unit) {
+            (Some((factor, exp)), Some(unit)) => {
+                svcd::ctl::to_units(&(ticks * BigUint::from(factor)), exp, unit)
+            }
+            _ => ticks.to_u64(),
+        }
+    }
+
+    /// The time the store shown has reached (in ticks: the store's time
+    /// table is in its writer's units)
+    #[cfg(all(not(windows), not(target_arch = "wasm32")))]
+    fn svcd_reached(&self) -> Option<BigUint> {
+        match &self.source {
+            Some(Source::Svcd(snap)) => snap.reached().map(BigUint::from),
+            _ => None,
+        }
+    }
+
+    /// The live run writing the Super-VCD store shown, for the toolbar
+    #[cfg(all(not(windows), not(target_arch = "wasm32")))]
+    #[must_use]
+    pub fn simulation_info(&self) -> Option<crate::wave_container::SimulationInfo> {
+        let live = self.svcd_live.as_ref()?;
+        let reached = self
+            .svcd_reached()
+            .or_else(|| self.time_table.last().map(|t| BigUint::from(*t)));
+        live.info(|t| self.svcd_to_ticks(t), reached)
+    }
+
+    /// Sends a command to the live run (a warning if there is none)
+    #[cfg(all(not(windows), not(target_arch = "wasm32")))]
+    pub fn svcd_command(
+        &self,
+        what: &str,
+        f: impl FnOnce(&svcd::Control) -> svcd::Result<u32>,
+    ) {
+        match self.svcd_live.as_ref().and_then(|l| l.control()) {
+            Some(c) => crate::svcd_live::log_command(what, f(&c)),
+            None => warn!("Simulation {what}: no live run under control"),
+        }
+    }
+
+    /// Runs the live run until `ticks` (of the waveform's timescale)
+    #[cfg(all(not(windows), not(target_arch = "wasm32")))]
+    pub fn svcd_run_until(&self, ticks: &BigUint) {
+        match self.svcd_to_units(ticks) {
+            Some(t) => self.svcd_command("run until", |c| c.run_until(t)),
+            None => warn!("Simulation run until: {ticks} is out of range"),
+        }
     }
 
     #[must_use]

@@ -809,27 +809,64 @@ impl SystemState {
         {
             return false;
         }
+        // (counted before the look below can start: a look under way that
+        // started before this request reads again when it is done)
+        self.svcd_follow_requests.fetch_add(1, Ordering::SeqCst);
         if self.svcd_updating.swap(true, Ordering::SeqCst) {
             return true; // (one at a time)
         }
         let updating = self.svcd_updating.clone();
+        let requests = self.svcd_follow_requests.clone();
         let sender = self.channels.msg_sender.clone();
         perform_work(move || {
-            let msg = match snap.update() {
-                Ok(svcd::Update::Same) => None,
-                Ok(svcd::Update::Grew(s)) => Some(Message::SvcdUpdated(Some(s))),
-                Ok(svcd::Update::Replaced) => Some(Message::SvcdUpdated(None)),
-                Err(e) => {
-                    error!("Failed to follow the Super-VCD store {}: {e}", snap.path().display());
-                    None
+            let mut snap = snap;
+            // the requests this look answers: those counted before it
+            let mut seen = requests.load(Ordering::SeqCst);
+            loop {
+                let (msg, next) = match snap.update() {
+                    Ok(svcd::Update::Same) => (None, Some(snap.clone())),
+                    Ok(svcd::Update::Grew(s)) => {
+                        (Some(Message::SvcdUpdated(Some(s.clone()))), Some(s))
+                    }
+                    Ok(svcd::Update::Replaced) => (Some(Message::SvcdUpdated(None)), None),
+                    Err(e) => {
+                        error!(
+                            "Failed to follow the Super-VCD store {}: {e}",
+                            snap.path().display()
+                        );
+                        (None, None)
+                    }
+                };
+                if let Some(msg) = msg {
+                    checked_send(&sender, msg);
+                    if let Some(ctx) = crate::EGUI_CONTEXT.read().unwrap().as_ref() {
+                        ctx.request_repaint();
+                    }
                 }
-            };
-            updating.store(false, Ordering::SeqCst);
-            if let Some(msg) = msg {
-                checked_send(&sender, msg);
-                if let Some(ctx) = crate::EGUI_CONTEXT.read().unwrap().as_ref() {
-                    ctx.request_repaint();
+                let Some(next) = next else {
+                    // (replaced: the reload reads it all; an error: the
+                    // next request tries again)
+                    updating.store(false, Ordering::SeqCst);
+                    break;
+                };
+                snap = next;
+                let now = requests.load(Ordering::SeqCst);
+                if now != seen {
+                    seen = now;
+                    continue;
                 }
+                updating.store(false, Ordering::SeqCst);
+                // A request counted between the load above and letting go
+                // found this look still holding `updating`: look again,
+                // unless a newer look has taken over (its `seen` was read
+                // before it looked: it answers the request, or reads again
+                // for it when done)
+                let now = requests.load(Ordering::SeqCst);
+                if now != seen && !updating.swap(true, Ordering::SeqCst) {
+                    seen = now;
+                    continue;
+                }
+                break;
             }
         });
         true

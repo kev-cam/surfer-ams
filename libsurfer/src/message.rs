@@ -450,6 +450,21 @@ pub enum Message {
     ///
     /// Otherwise does nothing
     PauseSimulation,
+    /// Run this many time steps, then pause (a live Super-VCD run: nvc steps
+    /// to the next event, Verilator to the next dump).  The run goes on by
+    /// itself if Surfer exits.
+    StepSimulation(u64),
+    /// Run until this time (in ticks of the waveform's timescale), then pause
+    RunSimulationUntil(num::BigUint),
+    /// Run until the cursor (if it is after the time the run is paused at)
+    RunSimulationToCursor,
+    /// Pause and stay paused after Surfer exits, until someone resumes it
+    HoldSimulation,
+    /// End the simulation gracefully
+    StopSimulation,
+    /// The status of the live run on screen changed (from its watcher)
+    #[serde(skip)]
+    SimulationChanged,
     /// Expand the displayed item into subfields.
     ///
     /// Levels controls how many layers of subfields are expanded. 0 unexpands it completely.

@@ -49,6 +49,8 @@ pub mod state;
 pub mod state_file_io;
 pub mod state_util;
 pub mod statusbar;
+#[cfg(all(not(windows), not(target_arch = "wasm32")))]
+pub mod svcd_live;
 pub mod system_state;
 #[cfg(test)]
 pub mod tests;
@@ -1356,6 +1358,14 @@ impl SystemState {
                             new_waves,
                             load_options,
                         );
+                        // the live run writing the store, if any (the same
+                        // handle on a reload of the same run)
+                        let live = self.svcd_live_for(&header.path);
+                        if let Some(waves) = self.user.waves.as_mut()
+                            && let Some(w) = waves.inner.as_waves_mut()
+                        {
+                            w.set_svcd_live(Some(live));
+                        }
                         self.load_svcd_body(source, header.path, shared_hierarchy);
                     }
                     HeaderResult::Remote(hierarchy, file_format, server, file_index) => {
@@ -1440,6 +1450,9 @@ impl SystemState {
                 if let Some(cmd) = maybe_cmd {
                     self.load_variables(cmd);
                 }
+                // (a live run's status changed while the store was loading)
+                #[cfg(all(not(windows), not(target_arch = "wasm32")))]
+                self.svcd_follow_if_pending();
             }
             Message::SignalsLoaded(start, res) => {
                 info!("Loaded {} variables in {:?}", res.len(), start.elapsed());
@@ -1635,23 +1648,36 @@ impl SystemState {
                 }
             },
             Message::SvcdTailGrew => {
-                // (not while a load is still going)
-                if self.autoreload_files() == AutoLoad::Always
-                    && self.progress_tracker.is_none()
-                    && !self.svcd_follow()
-                {
-                    self.update(Message::ReloadWaveform(true))?;
+                #[cfg(all(not(windows), not(target_arch = "wasm32")))]
+                self.svcd_live_retry();
+                #[cfg(all(not(windows), not(target_arch = "wasm32")))]
+                let we_run = self.svcd_we_run();
+                #[cfg(not(all(not(windows), not(target_arch = "wasm32"))))]
+                let we_run = false;
+                // (not while a load is still going; a run Surfer set going
+                // is followed in place whatever the autoreload setting)
+                if self.progress_tracker.is_none() {
+                    if we_run {
+                        self.svcd_follow();
+                    } else if self.autoreload_files() == AutoLoad::Always && !self.svcd_follow() {
+                        self.update(Message::ReloadWaveform(true))?;
+                    }
                 }
             }
             #[cfg(all(not(windows), not(target_arch = "wasm32")))]
             Message::SvcdUpdated(None) => self.update(Message::ReloadWaveform(true))?,
             #[cfg(all(not(windows), not(target_arch = "wasm32")))]
             Message::SvcdUpdated(Some(snap)) => {
+                self.svcd_live_retry();
                 let enable_time_offset = self.enable_time_offset();
                 let waves = self.user.waves.as_mut()?;
                 let old_max = waves.max_timestamp();
-                // (if a load is under way, the next update tries again)
-                if let Ok(cmd) = waves.inner.as_waves_mut()?.svcd_refresh(snap.clone()) {
+                // (if a load is under way, a follow comes after it)
+                let refreshed = waves.inner.as_waves_mut()?.svcd_refresh(snap.clone());
+                if refreshed.is_err() {
+                    self.svcd_follow_pending = true;
+                }
+                if let Ok(cmd) = refreshed {
                     info!("Following the Super-VCD store: {snap:?}");
                     *self.svcd_snapshot.lock().unwrap() = Some(snap);
                     waves.old_max_timestamp = old_max;
@@ -1957,10 +1983,46 @@ impl SystemState {
             Message::UnpauseSimulation => {
                 let waves = self.user.waves.as_ref()?;
                 waves.inner.as_waves()?.unpause_simulation();
+                #[cfg(all(not(windows), not(target_arch = "wasm32")))]
+                self.svcd_after_command();
             }
             Message::PauseSimulation => {
                 let waves = self.user.waves.as_ref()?;
                 waves.inner.as_waves()?.pause_simulation();
+                #[cfg(all(not(windows), not(target_arch = "wasm32")))]
+                self.svcd_after_command();
+            }
+            Message::StepSimulation(n) => {
+                let waves = self.user.waves.as_ref()?;
+                waves.inner.as_waves()?.step_simulation(n);
+                #[cfg(all(not(windows), not(target_arch = "wasm32")))]
+                self.svcd_after_command();
+            }
+            Message::RunSimulationUntil(ticks) => {
+                let waves = self.user.waves.as_ref()?;
+                waves.inner.as_waves()?.run_simulation_until(&ticks);
+                #[cfg(all(not(windows), not(target_arch = "wasm32")))]
+                self.svcd_after_command();
+            }
+            Message::RunSimulationToCursor => {
+                #[cfg(all(not(windows), not(target_arch = "wasm32")))]
+                self.run_simulation_to_cursor();
+            }
+            Message::HoldSimulation => {
+                let waves = self.user.waves.as_ref()?;
+                waves.inner.as_waves()?.hold_simulation();
+                #[cfg(all(not(windows), not(target_arch = "wasm32")))]
+                self.svcd_after_command();
+            }
+            Message::StopSimulation => {
+                let waves = self.user.waves.as_ref()?;
+                waves.inner.as_waves()?.stop_simulation();
+                #[cfg(all(not(windows), not(target_arch = "wasm32")))]
+                self.svcd_after_command();
+            }
+            Message::SimulationChanged => {
+                #[cfg(all(not(windows), not(target_arch = "wasm32")))]
+                self.on_simulation_changed();
             }
             Message::Batch(messages) => {
                 for message in messages {

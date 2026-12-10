@@ -325,6 +325,11 @@ impl SystemState {
     ) {
         let filename_for_title = filename.clone();
         info!("{format} file loaded");
+        // (a store's live run is kept or replaced by its own load)
+        #[cfg(all(not(windows), not(target_arch = "wasm32")))]
+        if format != WaveFormat::Svcd {
+            self.svcd_live_drop();
+        }
         let viewport = Viewport::new();
         let viewports = [viewport].to_vec();
 
@@ -452,6 +457,9 @@ impl SystemState {
         _loaded_options: LoadOptions,
     ) {
         info!("Transaction streams are loaded.");
+        // (not a store: the live run on screen so far is let go)
+        #[cfg(all(not(windows), not(target_arch = "wasm32")))]
+        self.svcd_live_drop();
         self.record_file_history(&filename);
 
         let viewport = Viewport::new();

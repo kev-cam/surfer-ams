@@ -357,6 +357,26 @@ fn find_auto_scale(time: &BigInt, timescale: &TimeScale) -> TimeUnit {
     timescale.unit
 }
 
+/// The unit to show one time on its own in (a status label): the largest
+/// in which it is at least 1, so "102 ns" and "57.767273 ns" rather than
+/// "57767273 fs".  Auto for 0 (and with no unit).
+#[must_use]
+pub(crate) fn magnitude_unit(time: &BigInt, timescale: &TimeScale) -> TimeUnit {
+    if time.is_zero() || matches!(timescale.unit, TimeUnit::None | TimeUnit::Auto) {
+        return TimeUnit::Auto;
+    }
+    let scaled = num::Signed::abs(time) * timescale.multiplier.unwrap_or(1);
+    let data_exponent = timescale.unit.exponent();
+    for exponent in (data_exponent..=0).rev().filter(|e| e % 3 == 0) {
+        if let Some(unit) = TimeUnit::from_exponent(exponent)
+            && scaled >= pow10((exponent - data_exponent) as u8)
+        {
+            return unit;
+        }
+    }
+    timescale.unit
+}
+
 /// Formatter for time strings with caching of computed values.
 /// Enables efficient formatting of multiple time values with the same timescale and format settings.
 pub struct TimeFormatter {
