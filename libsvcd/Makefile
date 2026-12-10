@@ -30,6 +30,7 @@ build/ctl_%: tests/ctl_%.c build/libsvcd.a include/svcd.h include/svcd_nvc.h
 
 test: all $(CTL_TESTS)
 	tests/run-ctl.sh
+	tests/run-vlt-ctl.sh
 	tests/run-live.sh
 	tests/run-cache.sh
 	tests/run-index.sh

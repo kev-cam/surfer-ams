@@ -396,7 +396,8 @@ size_t svcd_cache_page_up(size_t n)
     return (n + SVCD_RAW_HEAD - 1) & ~(size_t)(SVCD_RAW_HEAD - 1);
 }
 
-void *svcd_cache_create(svcd_cache *c, uint64_t seq, size_t cap, char *tmpname, int *fdp)
+void *svcd_cache_create(svcd_cache *c, uint64_t seq, size_t cap, uint64_t t_last, char *tmpname,
+                        int *fdp)
 {
     /* Readers' files are made under a name of their own (threads of one
      * reader may fill the same segment at once) and renamed when whole */
@@ -428,6 +429,7 @@ void *svcd_cache_create(svcd_cache *c, uint64_t seq, size_t cap, char *tmpname, 
     h->version = SVCD_FORMAT_VERSION;
     h->nonce = c->nonce;
     h->seq = seq;
+    h->t_last = t_last;
     h->log_off = SVCD_RAW_HEAD;
     h->pid = (int32_t)getpid();
     h->state = SVCD_RAW_OPEN;

@@ -5167,6 +5167,10 @@ name = "svcd"
 version = "0.1.0"
 dependencies = [
  "cc",
+ "libc",
+ "num-bigint",
+ "svcd",
+ "tempfile",
  "wellen",
 ]
 

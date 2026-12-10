@@ -27,6 +27,9 @@
 # /usr/local/src/verilator), SVCD_TEST_WORK (default ~/build/svcd-vlt),
 # WAVEDIFF (default: wavediff on PATH or ~/.local/bin).
 set -eu
+# The drop-in honours these (control channel): a shell's SVCD_PAUSE would stop
+# every model at its first dump with no controller, SVCD_CTL=0 every mode
+unset SVCD_CTL SVCD_PAUSE SVCD_RECORD
 here=$(cd "$(dirname "$0")" && pwd)
 lib=$(cd "$here/.." && pwd)
 jobs=$(nproc)

@@ -166,8 +166,11 @@ static void ctl_line(const svcd_ctl_status *st, int short_form, char *out, size_
     }
 }
 
-static void ctl_print_raw(const svcd_ctl_status *st)
+/* reached: as the human status's time (ctl_reached); t stays the page's */
+static void ctl_print_raw(const char *store, const svcd_ctl_status *st)
 {
+    svcd_ctl_status r = *st;
+    ctl_reached(store, &r);
     char tn[32], un[32];
     if (st->t_next == SVCD_T_UNKNOWN) snprintf(tn, sizeof tn, "-");
     else snprintf(tn, sizeof tn, "%llu", (unsigned long long)st->t_next);
@@ -177,12 +180,13 @@ static void ctl_print_raw(const svcd_ctl_status *st)
     if (st->time_mul == 1) snprintf(unit, sizeof unit, "1e%d", (int)st->time_exp);
     else snprintf(unit, sizeof unit, "%ue%d", (unsigned)st->time_mul, (int)st->time_exp);
     printf("state=%s cause=%s t=%llu t_hold=%llu t_next=%s unit=%s pid=%ld host=%s by=%ld "
-           "lease=%d recorded=%u/%u pending=%u seq=%llu lost=%d steps_left=%llu until=%s\n",
+           "lease=%d recorded=%u/%u pending=%u seq=%llu lost=%d steps_left=%llu until=%s "
+           "reached=%llu\n",
            ctl_state_name(st->state), ctl_cause_name(st->cause), (unsigned long long)st->t,
            (unsigned long long)st->t_hold, tn, unit, (long)st->pid, st->host, (long)st->by_pid,
            (st->by_flags & SVCD_CTL_F_LEASE) ? 1 : 0, st->nunits, st->nunits, st->pending,
            (unsigned long long)st->seq, (st->st_flags & SVCD_CTL_SF_LOST) ? 1 : 0,
-           (unsigned long long)st->steps_left, un);
+           (unsigned long long)st->steps_left, un, (unsigned long long)r.t);
 }
 
 static void ctl_print_human(const svcd_ctl_status *st)
@@ -381,7 +385,7 @@ static int ctl_main(int argc, char **argv)
     uint32_t seq = 0;
 
     if (!strcmp(cmd, "status")) {
-        if (raw) ctl_print_raw(&st);
+        if (raw) ctl_print_raw(store, &st);
         else {
             ctl_reached(store, &st);
             ctl_print_human(&st);
@@ -429,13 +433,15 @@ static int ctl_main(int argc, char **argv)
                         until_s ? until_s : for_s, unit);
                 rc = CTL_EXIT_ERR;
             } else {
-                if (for_s) {
-                    /* While running, the page's t is the last transition's:
-                     * count from what the store has reached */
-                    if (st.state == SVCD_CTL_RUNNING) ctl_reached(store, &st);
-                    const uint64_t base = st.state == SVCD_CTL_PAUSED ? st.t_hold : st.t;
-                    t = base + t < base ? SVCD_T_UNKNOWN - 1 : base + t;
-                }
+                /* While running, the page's t is the last transition's:
+                 * count from what the store has reached */
+                if (st.state == SVCD_CTL_RUNNING) ctl_reached(store, &st);
+                const uint64_t base = st.state == SVCD_CTL_PAUSED ? st.t_hold : st.t;
+                if (for_s) t = base + t < base ? SVCD_T_UNKNOWN - 1 : base + t;
+                /* "already past" only if the run was there before we asked
+                 * (a writer that pauses at its next step after T, like
+                 * Verilator at its next dump, overshoots T legitimately) */
+                const int past = base >= t && st.state == SVCD_CTL_PAUSED;
                 if (svcd_ctl_send(c, SVCD_CTL_UNTIL, t, flags, &seq))
                     rc = ctl_send_failed(store, "run until a time");
                 else if (nowait) printf("run until requested\n");
@@ -443,7 +449,7 @@ static int ctl_main(int argc, char **argv)
                     int r = svcd_ctl_wait(c, SVCD_CTL_W_PAUSED, seq, -1);
                     if (r == 0) {
                         svcd_ctl_status_get(c, &st);
-                        if (st.t_hold > t) {
+                        if (past && st.t_hold > t) {
                             char a[48], b[48];
                             ctl_fmt(&st, st.t_hold, a, sizeof a);
                             ctl_fmt(&st, t, b, sizeof b);

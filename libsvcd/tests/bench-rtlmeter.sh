@@ -10,6 +10,8 @@
 #   vcd      Verilator's own VCD writer (--trace-vcd, stock runtime)
 #   fst      Verilator's own FST writer (--trace-fst, stock runtime)
 #   svcd     Super-VCD drop-in runtime: segments saved by forked children
+#   svcd0    the same with SVCD_CTL=0 (no control channel; not in the
+#            default modes: MODES="svcd svcd0" measures what the channel costs)
 #   defer    drop-in, deferred tracing (SVCD_DEFER=1): the simulation thread
 #            only copies the model state; replay workers on the other cores
 #            run the trace callbacks (no change detection on sim threads)
@@ -36,6 +38,10 @@
 # (the .so for pre and predef), MODES (default: all; pre and predef only
 # when PRELOAD is set).
 set -euo pipefail
+# The drop-in honours these (control channel): a shell's SVCD_PAUSE would stop
+# every model at its first dump with no controller, SVCD_CTL=0 every mode
+# (svcd0 sets SVCD_CTL=0 itself)
+unset SVCD_CTL SVCD_PAUSE SVCD_RECORD
 export PATH="$HOME/.local/bin:$PATH"
 here=$(cd "$(dirname "$0")" && pwd)
 lib=$(cd "$here/.." && pwd)
@@ -119,7 +125,7 @@ run() { # T binary mode -> seconds
     [ "$maxc" != 0 ] && sargs+=(+max_cycles="$maxc")
     [ "$mode" != none ] && sargs+=(+trace)
     local envs=(SVCD=1)
-    case $mode in pre|predef) envs+=(LD_PRELOAD="$PRELOAD") ;; esac
+    case $mode in pre|predef) envs+=(LD_PRELOAD="$PRELOAD") ;; svcd0) envs+=(SVCD_CTL=0) ;; esac
     local cpus=${CPUS:-$(pcpus $((t + 1)))}
     if [ "$mode" = defer ] || [ "$mode" = predef ]; then
         local wc=${WORKER_CPUS:-$(others "$cpus")} nw
@@ -172,7 +178,7 @@ for t in "${threads[@]}"; do
         case $m in
         none|vcd|pre|predef) bin=$d/Vsim-stock ;;
         fst) bin=$d/Vsim-fst ;;
-        svcd|defer) bin=$d/Vsim-svcd ;;
+        svcd|svcd0|defer) bin=$d/Vsim-svcd ;;
         esac
         if [ "$m" = vcd ] && [[ ! " ${modes[*]} " =~ " vcd " ]]; then
             run "$t" "$bin" vcd > /dev/null
@@ -182,7 +188,7 @@ for t in "${threads[@]}"; do
         case $m in
         vcd) mv "$d/run/trace.vcd" "$d/ref.vcd"; vmb=$(( $(stat -c %s "$d/ref.vcd") / 1048576 )) ;;
         fst) fmb=$(( $(stat -c %s "$d/run/trace.fst") / 1048576 )) ;;
-        svcd|defer|pre|predef)
+        svcd|svcd0|defer|pre|predef)
             [ "$m" = svcd ] && smb=$(( $(du -sb "$d/run/trace.svcd" | cut -f1) / 1048576 ))
             ex="$ex $m:$(check)" ;;
         esac

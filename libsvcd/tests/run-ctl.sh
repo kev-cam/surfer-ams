@@ -49,6 +49,12 @@ tail_of() {
     "$svcd" cache "$1" 2>/dev/null \
         | sed -n 's/^open *segment [0-9]*, \([0-9]*\) bytes committed through t \([0-9]*\).*/\1 \2/p'
 }
+# Wait up to 1 s for tail_of STORE to be WANT; prints the last seen
+wait_tail() {
+    k=0; v=$(tail_of "$1")
+    while [ "$v" != "$2" ] && [ $k -lt 50 ]; do k=$((k+1)); sleep 0.02; v=$(tail_of "$1"); done
+    echo "$v"
+}
 # Wait for writer $1, at most 30 s (then kill it: a hang is a failure)
 wait_w() {
     k=0; while kill -0 "$1" 2>/dev/null && [ $k -lt 1500 ]; do k=$((k+1)); sleep 0.02; done
@@ -93,8 +99,8 @@ check "1: default: no page after" $([ ! -e "$pg" ]; echo $?)
 "$svcd" export-vcd "$S" -o "$W/c1a.vcd" && "$svcd" export-vcd "$S2" -o "$W/c1b.vcd"
 check "1: the two exports are the same" $(cmp -s "$W/c1a.vcd" "$W/c1b.vcd"; echo $?)
 
-# 2. Start paused, step, run until (exact with t_next), until in the past,
-# pause while paused
+# 2. Start paused, step, run until (exact with t_next), pause while
+# paused, until in the past
 S=$W/c2.svcd
 SVCD_PAUSE=start start "$S" 100
 wait_ctl "$S"
@@ -109,14 +115,17 @@ check "2: run --until 125: t=120 t_hold=125 t_next=130 cause=until (exit $rc)" \
     $(eq "$rc $(raw "$S" t) $(raw "$S" t_hold) $(raw "$S" t_next) $(raw "$S" cause)" "0 120 125 130 until")
 check "2: run --until 125 prints the pause" \
     $(grep -q '^paused at 125 ns (until; last step 120 ns, next event 130 ns)$' "$W/c2.until"; echo $?)
+# (the status but its sender)
+st0=$("$svcd" status "$S" --raw | sed 's/ by=[0-9]*//')
+sv pause "$S" > /dev/null; rc=$?
+st1=$("$svcd" status "$S" --raw | sed 's/ by=[0-9]*//')
+check "2: pause while paused: an acked no-op (t=120 t_hold=125 cause=until until=125) (exit $rc)" \
+    $([ "$st0" = "$st1" ] && [ "$(eq "$rc $(raw "$S" state) $(raw "$S" t) $(raw "$S" t_hold) $(raw "$S" cause) $(raw "$S" until) $(raw "$S" pending)" \
+         "0 paused 120 125 until 125 0")" = 0 ]; echo $?)
 sv run "$S" --until 100 > "$W/c2.past"; rc=$?
 check "2: run --until 100 again: stays at 120, exit 0 (exit $rc)" \
     $(eq "$rc $(raw "$S" state) $(raw "$S" t) $(raw "$S" cause)" "0 paused 120 until")
 check "2: ... and says it is already past" $(grep -q '^paused at 120 ns (already past 100 ns)$' "$W/c2.past"; echo $?)
-sv pause "$S" > /dev/null; rc=$?
-check "2: pause while paused: acked, stays at 120, now cause pause (exit $rc)" \
-    $(eq "$rc $(raw "$S" state) $(raw "$S" t) $(raw "$S" t_hold) $(raw "$S" cause) $(raw "$S" pending)" \
-         "0 paused 120 120 pause 0")
 
 # 3. A quiet step (k % 5 == 4: nothing recorded) moves t, not the bytes
 sv step "$S" > /dev/null    # t=130
@@ -143,7 +152,10 @@ check "4: nothing moves while paused" $(eq "$c1" "$c2")
 sv run "$S" > "$W/c4.run"; rc=$?
 check "4: run (exit $rc)" $(grep -q '^running (reached ' "$W/c4.run"; echo $?)
 sleep 0.2
+rr=$(raw "$S" reached); rt=$(raw "$S" t)
 r0=$(tail_of "$S"); r0=${r0#* }
+check "4: status --raw while running: reached from the store, t from the page (t=$rt reached=$rr tail=$r0)" \
+    $([ -n "$rr" ] && [ -n "$r0" ] && [ "$rr" -gt 0 ] && [ "$rr" -ge "$rt" ] && [ "$rr" -le "$r0" ]; echo $?)
 sv run "$S" --for 50ns > "$W/c4.for"; rc=$?
 th=$(raw "$S" t_hold)
 check "4: run --for 50ns while running: until reached + 50 ($r0 -> $th, exit $rc)" \
@@ -243,9 +255,15 @@ wait_ctl "$S"; sleep 0.1
 m0=$(mlines "$S")
 sv pause "$S" --seal > /dev/null
 check "8: pause --seal adds a manifest line" $(eq "$(wait_lines "$S" 2 $((m0+1)))" $((m0+1)))
+t8=$(raw "$S" t)
+v=$(wait_tail "$S" "0 $t8")
+check "8: after the seal the empty open segment is through t ($v, t=$t8)" $(eq "$v" "0 $t8")
 sv step "$S" 2 > /dev/null
 sv seal "$S" > "$W/c8.seal"; rc=$?
 check "8: svcd seal adds one (exit $rc)" $(eq "$(wait_lines "$S" 2 $((m0+2)))" $((m0+2)))
+t8=$(raw "$S" t)
+v=$(wait_tail "$S" "0 $t8")
+check "8: ... and so after svcd seal ($v, t=$t8)" $(eq "$v" "0 $t8")
 check "8: svcd seal says where" $(grep -q '^sealed at ' "$W/c8.seal"; echo $?)
 sv stop "$S" > /dev/null; wait_w $wp
 S=$W/c8i.svcd

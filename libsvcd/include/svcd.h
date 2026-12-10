@@ -172,8 +172,10 @@ int svcd_store_tail(svcd_store *s, uint64_t *seq, uint64_t *committed);
 int svcd_store_check(svcd_store *s, char *err, size_t errlen);
 
 /* The open segment's extent as svcd_store_tail(), plus the time of the
- * last step committed in it (which moves on steps that add no bytes).
- * -1 if there is none. */
+ * last step committed in it (which moves on steps that add no bytes; with
+ * nothing committed yet, the end of the segment sealed before it).  The
+ * bytes of every step up to t_last are within committed; committed can
+ * already hold the next step's.  -1 if there is none. */
 int svcd_store_tail_at(svcd_store *s, uint64_t *seq, uint64_t *committed, uint64_t *t_last);
 
 /*----------------------------------------------------------------------
@@ -216,13 +218,18 @@ typedef struct svcd_ctl_opts {
     int32_t time_exp;
     uint32_t nunits; /* selectable variables; 0 = no SELECT */
     uint32_t caps;   /* SVCD_CTL_CAP_* this writer honours */
+    uint32_t flags;  /* SVCD_CTL_OPT_* */
 } svcd_ctl_opts;
+/* NO_ENV: ignore SVCD_PAUSE and SVCD_RECORD (a channel opened mid-run, e.g.
+ * when deferred tracing falls back to in-process: the run was started as
+ * not controllable, so it must not stop and wait for a controller) */
+enum { SVCD_CTL_OPT_NO_ENV = 1 };
 
 /* After svcd_writer_put_schema, on the thread that advances time.  Creates
  * the page and STORE/ctl unless SVCD_CTL=0.  Reads SVCD_PAUSE (start, or a
  * time with a fs/ps/ns/us/ms/s suffix or in raw units) and SVCD_RECORD
- * (none; needs SELECT).  0 = controllable, -1 = not (the run is
- * unaffected). */
+ * (none; needs SELECT), unless o->flags has SVCD_CTL_OPT_NO_ENV.
+ * 0 = controllable, -1 = not (the run is unaffected). */
 int svcd_writer_ctl_open(svcd_writer *w, const svcd_ctl_opts *o);
 
 typedef struct svcd_ctl_poll {
@@ -243,6 +250,13 @@ static inline int svcd_ctl_pending(const svcd_ctl_poll *p)
  * guards svcd_writer_close (Verilator: m_mutex); single-threaded writers
  * call it right before hold.  hold clears it on every return. */
 void svcd_writer_ctl_enter(svcd_writer *w);
+
+/* How the run ended, when not through the channel (SVCD_CTL_C_INTERRUPTED:
+ * Ctrl-C while running; SVCD_CTL_C_STOPPED, SVCD_CTL_C_FAILED): the cause
+ * svcd_writer_close() publishes.  On the thread that advances time, before
+ * svcd_writer_close().  A cause hold has already taken (a STOP, Ctrl-C while
+ * paused) stays.  Without it the end is FINISHED (FAILED on a close error). */
+void svcd_writer_ctl_end_cause(svcd_writer *w, int cause);
 
 /* svcd_writer_ctl_hold() results */
 enum { SVCD_HOLD_GO = 0, SVCD_HOLD_SEAL = 1, SVCD_HOLD_SELECT = 2, SVCD_HOLD_STOP = 3,

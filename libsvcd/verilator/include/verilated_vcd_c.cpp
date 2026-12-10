@@ -38,6 +38,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <cinttypes>
+#include <cmath>
 #include <cstdlib>
 #include <fcntl.h>
 #include <malloc.h>
@@ -92,6 +93,20 @@ constexpr unsigned VL_TRACE_SUFFIX_ENTRY_SIZE = 8;  // Size of a suffix entry
 
 //=============================================================================
 // Specialization of the generics for this trace format
+
+// Super-VCD: the end of every in-process dump (svcd_trace_imp.h dump()).
+// The commit publishes the dump just made, so a follower and a paused run
+// show time t (its TIME marker was written at its start by emitTimeChange,
+// so the committed bytes end on a dump boundary).
+inline void VerilatedVcd::svEndDump(uint64_t t) {
+    if (m_sv) svcd_writer_commit(m_sv, static_cast<size_t>(m_svWritep - svcd_writer_log_begin(m_sv)), t);
+}
+
+inline svcd_writer* VerilatedVcd::svCtlDue() {
+    if (VL_LIKELY(!svcd_ctl_pending(m_svCtl))) return nullptr;
+    svcd_writer_ctl_enter(m_sv);  // Under m_mutex: close() now waits for svGate
+    return m_sv;
+}
 
 #define VL_SUB_T VerilatedVcd
 #define VL_BUF_T VerilatedVcdBuffer
@@ -284,12 +299,8 @@ void VerilatedVcd::emitTimeChange(uint64_t timeui) {
         // Segments end between dumps, so each keyframe is a whole state
         if (m_svAny) {
             const size_t used = static_cast<size_t>(m_svWritep - svcd_writer_log_begin(m_sv));
-            if (svcd_writer_due(m_sv, used)) {
-                svSeal();
-            } else {
-                // The dump before this one is whole: a viewer following the run sees it
-                svcd_writer_commit(m_sv, used, m_svTLast);
-            }
+            // (The dump before this one was committed at its end: svEndDump)
+            if (svcd_writer_due(m_sv, used)) svSeal();
         }
         svMark(m_svFull ? SVCD_VLT_M_TIME_FULL : SVCD_VLT_M_TIME_CHG, &timeui, sizeof(timeui));
         if (!m_svAny) m_svTFirst = timeui;
@@ -836,6 +847,7 @@ void VerilatedVcd::svDeferStart(const VerilatedModel* modelp, const std::vector<
         delete dp;
         m_svDeferWanted = false;
         svFlushPreMarks();
+        svCtlOpen(true);  // In-process now, so controllable
         return;
     }
     m_svDefer = dp;
@@ -867,6 +879,7 @@ void VerilatedVcd::svDeferStart(const VerilatedModel* modelp, const std::vector<
         m_svDefer = nullptr;
         m_svDeferWanted = false;
         svFlushPreMarks();
+        svCtlOpen(true);  // In-process now, so controllable
         return;
     }
 }
@@ -1245,6 +1258,8 @@ bool VerilatedVcd::svStart(const std::string& flushed) {
     m_svWritep = svcd_writer_log_begin(writerp);
     m_svGrowp = svcd_writer_log_limit(writerp) - m_svMaxRec;
     m_svAny = false;
+    m_svCtl = nullptr;
+    svCtlOpen();
     // The text buffer's contents now live in the schema
     m_writep = m_wrBufp;
     m_wrTimeBeginp = nullptr;
@@ -1294,6 +1309,49 @@ void VerilatedVcd::svSeal() {
     m_svAny = false;
 }
 
+// The control channel, for in-process tracing only: deferred dumps sit in
+// replay workers' blocks, so "paused at T" could not be honoured
+// (fallback: deferred tracing fell back to in-process mid-run; the run was
+// started as not controllable, so SVCD_PAUSE must not stop it now)
+void VerilatedVcd::svCtlOpen(bool fallback) {
+    if (!m_sv || m_svCtl || m_svDeferWanted || m_svWorker) return;
+    svcd_ctl_opts o;
+    std::memset(&o, 0, sizeof(o));
+    if (fallback) o.flags = SVCD_CTL_OPT_NO_ENV;
+    o.time_mul = 1;
+    o.time_exp = static_cast<int32_t>(std::lround(std::log10(timeRes())));
+    o.nunits = 0;
+    o.caps = SVCD_CTL_CAP_PAUSE | SVCD_CTL_CAP_STEP | SVCD_CTL_CAP_UNTIL | SVCD_CTL_CAP_SEAL
+             | SVCD_CTL_CAP_STOP;
+    if (svcd_writer_ctl_open(m_sv, &o) == 0) m_svCtl = svcd_writer_ctl_poll(m_sv);
+}
+
+static int svcdStoppedCb(void* contextp) {
+    return static_cast<VerilatedContext*>(contextp)->gotFinish();
+}
+
+// After a dump whose end found the channel pending, without m_mutex (the
+// thread was marked in hold under it, so close() cannot free the writer
+// before hold sees it closing).  May block while the run is paused.
+// writerp is m_sv as svCtlDue read it under the lock: m_sv itself is not
+// read here (close() clears it, even with this thread late, after its wait).
+void VerilatedVcd::svGate(svcd_writer* writerp, uint64_t t, VerilatedContext* contextp) {
+    if (!contextp) contextp = Verilated::threadContextp();
+    for (;;) {
+        const int r = svcd_writer_ctl_hold(writerp, t, SVCD_T_UNKNOWN, svcdStoppedCb, contextp);
+        if (r == SVCD_HOLD_SEAL) {
+            const VerilatedLockGuard lock{m_mutex};
+            if (!isOpen() || m_sv != writerp) return;  // Closed meanwhile
+            svSeal();  // Nothing to do on an empty log
+            svcd_writer_ctl_enter(m_sv);
+            continue;
+        }
+        // STOP is returned again at every dump until the run ends
+        if (r == SVCD_HOLD_STOP) contextp->gotFinish(true);
+        return;  // GO, STOP, GONE (the writer may be freed: touch nothing of it)
+    }
+}
+
 void VerilatedVcd::svFinish() {
     char err[512] = "";
     if (m_svDefer) {
@@ -1309,6 +1367,7 @@ void VerilatedVcd::svFinish() {
         svSeal();
     }
     m_svDeferWanted = false;
+    m_svCtl = nullptr;  // In the writer: gone with it
     if (svcd_writer_close(m_sv, err, sizeof(err)) != 0) VL_PRINTF_MT("%%Warning: %s\n", err);
     m_sv = nullptr;
     m_isOpen = false;

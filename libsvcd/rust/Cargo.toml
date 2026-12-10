@@ -7,8 +7,19 @@ license = "GPL-3.0-or-later"
 publish = false
 links = "svcd"
 
+[features]
+# svcd::testing (fake control pages) for other crates' tests
+testing = []
+
 [dependencies]
 wellen.workspace = true
+libc = "0.2"
+num-bigint = "0.4"
+
+[dev-dependencies]
+# the integration tests use svcd::testing
+svcd = { path = ".", features = ["testing"] }
+tempfile.workspace = true
 
 [build-dependencies]
 cc = "1"

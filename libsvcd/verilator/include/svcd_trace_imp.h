@@ -15,11 +15,13 @@
 // This file is included by the format-specific implementations and
 // should not be used otherwise.
 //
-// Super-VCD (surfer-ams libsvcd): Verilator's verilated_trace_imp.h with one
-// change, used by the drop-in verilated_vcd_c.cpp in place of the stock
+// Super-VCD (surfer-ams libsvcd): Verilator's verilated_trace_imp.h with two
+// changes, used by the drop-in verilated_vcd_c.cpp in place of the stock
 // file: dump() can hand the dump to VerilatedVcd::svDeferDump (deferred
 // tracing: the simulation thread copies the model state, replay processes
-// run the trace callbacks).
+// run the trace callbacks), and an in-process dump ends by committing
+// itself and, outside the lock, passing the control channel's gate
+// (VerilatedVcd::svGate: pause, step, run until, seal, stop).
 //
 //=============================================================================
 
@@ -332,69 +334,84 @@ void VerilatedTrace<VL_SUB_T, VL_BUF_T>::dump(uint64_t timeui) VL_MT_SAFE_EXCLUD
     // Not really VL_MT_SAFE but more VL_MT_UNSAFE_ONE.
     // This does get the mutex, but if multiple threads are trying to dump
     // chances are the data being dumped will have other problems
-    const VerilatedLockGuard lock{m_mutex};
-    if (VL_UNCOVERABLE(m_didSomeDump && timeui <= m_timeLastDump)) {  // LCOV_EXCL_START
-        VL_PRINTF_MT("%%Warning: previous dump at t=%" PRIu64 ", requesting t=%" PRIu64
-                     ", dump call ignored\n",
-                     m_timeLastDump, timeui);
-        return;
-    }  // LCOV_EXCL_STOP
-    m_timeLastDump = timeui;
-    m_didSomeDump = true;
+    // Super-VCD: the body runs under the lock and returns the store writer
+    // if the control channel wants this dump's thread; the gate (which may block while
+    // the run is paused) runs after the lock is dropped, so close(),
+    // flush() and exit handlers never wait on a paused thread.
+    svcd_writer* gatew = nullptr;
+    {
+        const VerilatedLockGuard lock{m_mutex};
+        gatew = [&]() -> svcd_writer* {
+            if (VL_UNCOVERABLE(m_didSomeDump && timeui <= m_timeLastDump)) {  // LCOV_EXCL_START
+                VL_PRINTF_MT("%%Warning: previous dump at t=%" PRIu64 ", requesting t=%" PRIu64
+                             ", dump call ignored\n",
+                             m_timeLastDump, timeui);
+                return nullptr;
+            }  // LCOV_EXCL_STOP
+            m_timeLastDump = timeui;
+            m_didSomeDump = true;
 
-    Verilated::quiesce();
+            Verilated::quiesce();
 
-    // Super-VCD deferred tracing: copy the model state, no callbacks here
-    if (VL_UNLIKELY(self()->svDeferWanted())) {
-        if (!self()->svDeferActive()) {
-            std::vector<VL_SUB_T::SvCb> chg, full, cnst;
-            for (const CallbackRecord& cbr : m_chgCbs) chg.push_back({cbr.m_dumpCb, cbr.m_userp, cbr.m_fidx});
-            for (const CallbackRecord& cbr : m_fullCbs) full.push_back({cbr.m_dumpCb, cbr.m_userp, cbr.m_fidx});
-            for (const CallbackRecord& cbr : m_constCbs) cnst.push_back({cbr.m_dumpCb, cbr.m_userp, cbr.m_fidx});
-            self()->svDeferStart(m_models.size() == 1 ? *m_models.begin() : nullptr, chg, full, cnst,
-                                 m_contextp->threadPoolp());
-        }
-        if (self()->svDeferActive()) {
-            const bool full = m_fullDump;
-            const bool cnst = m_constDump;
-            if (full ? !preFullDump() : !preChangeDump()) return;
-            m_fullDump = false;
-            m_constDump = false;
-            if (!self()->svDeferDump(timeui, full, cnst)) {
-                // Deferred tracing stopped (a replay worker failed): trace
-                // in-process from the next dump, starting with a full dump
-                m_fullDump = true;
-                m_constDump = true;
+            // Super-VCD deferred tracing: copy the model state, no callbacks here
+            if (VL_UNLIKELY(self()->svDeferWanted())) {
+                if (!self()->svDeferActive()) {
+                    std::vector<VL_SUB_T::SvCb> chg, full, cnst;
+                    for (const CallbackRecord& cbr : m_chgCbs) chg.push_back({cbr.m_dumpCb, cbr.m_userp, cbr.m_fidx});
+                    for (const CallbackRecord& cbr : m_fullCbs) full.push_back({cbr.m_dumpCb, cbr.m_userp, cbr.m_fidx});
+                    for (const CallbackRecord& cbr : m_constCbs) cnst.push_back({cbr.m_dumpCb, cbr.m_userp, cbr.m_fidx});
+                    self()->svDeferStart(m_models.size() == 1 ? *m_models.begin() : nullptr, chg, full, cnst,
+                                         m_contextp->threadPoolp());
+                }
+                if (self()->svDeferActive()) {
+                    const bool full = m_fullDump;
+                    const bool cnst = m_constDump;
+                    if (full ? !preFullDump() : !preChangeDump()) return nullptr;
+                    m_fullDump = false;
+                    m_constDump = false;
+                    if (!self()->svDeferDump(timeui, full, cnst)) {
+                        // Deferred tracing stopped (a replay worker failed): trace
+                        // in-process from the next dump, starting with a full dump
+                        m_fullDump = true;
+                        m_constDump = true;
+                        self()->svCtlOpen(true);  // In-process now, so controllable
+                    }
+                    for (const CallbackRecord& cbr : m_cleanupCbs) cbr.m_cleanupCb(cbr.m_userp, self());
+                    return nullptr;
+                }
             }
+
+            // Call hook for format-specific behaviour
+            if (VL_UNLIKELY(m_fullDump)) {
+                if (!preFullDump()) return nullptr;
+            } else {
+                if (!preChangeDump()) return nullptr;
+            }
+
+            // Update time point
+            emitTimeChange(timeui);
+
+            // Run the callbacks
+            if (VL_UNLIKELY(m_fullDump)) {
+                m_fullDump = false;  // No more need for next dump to be full
+                runCallbacks(m_fullCbs);
+            } else {
+                runCallbacks(m_chgCbs);
+            }
+
+            if (VL_UNLIKELY(m_constDump)) {
+                m_constDump = false;
+                runCallbacks(m_constCbs);
+            }
+
             for (const CallbackRecord& cbr : m_cleanupCbs) cbr.m_cleanupCb(cbr.m_userp, self());
-            return;
-        }
+
+            // Super-VCD: this dump is whole; publish it, then ask the channel
+            self()->svEndDump(timeui);
+            return self()->svCtlDue();
+        }();
     }
-
-    // Call hook for format-specific behaviour
-    if (VL_UNLIKELY(m_fullDump)) {
-        if (!preFullDump()) return;
-    } else {
-        if (!preChangeDump()) return;
-    }
-
-    // Update time point
-    emitTimeChange(timeui);
-
-    // Run the callbacks
-    if (VL_UNLIKELY(m_fullDump)) {
-        m_fullDump = false;  // No more need for next dump to be full
-        runCallbacks(m_fullCbs);
-    } else {
-        runCallbacks(m_chgCbs);
-    }
-
-    if (VL_UNLIKELY(m_constDump)) {
-        m_constDump = false;
-        runCallbacks(m_constCbs);
-    }
-
-    for (const CallbackRecord& cbr : m_cleanupCbs) cbr.m_cleanupCb(cbr.m_userp, self());
+    if (VL_UNLIKELY(gatew)) self()->svGate(gatew, timeui, m_contextp);
 }
 
 //=============================================================================

@@ -98,7 +98,8 @@ size_t svcd_cache_page_up(size_t n);
 /* A new SEQ.raw with room for cap bytes after the header, mapped
  * read-write; header filled, OPEN.  With tmpname (64 bytes) the file gets
  * a unique temporary name, written there, for svcd_cache_publish. */
-void *svcd_cache_create(svcd_cache *c, uint64_t seq, size_t cap, char *tmpname, int *fdp);
+void *svcd_cache_create(svcd_cache *c, uint64_t seq, size_t cap, uint64_t t_last, char *tmpname,
+                        int *fdp);
 int svcd_cache_publish(svcd_cache *c, const char *tmpname, uint64_t seq);
 int svcd_cache_rename(svcd_cache *c, uint64_t from, uint64_t to);
 void svcd_cache_unlink(svcd_cache *c, uint64_t seq);

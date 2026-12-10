@@ -197,15 +197,17 @@ static char *svcd_map(size_t cap)
 }
 
 /* A log buffer for segment seq: a cache file if there is a cache, else
- * anonymous shared memory.  Returns 0 or -1. */
-static int svcd_buf_new(svcd_writer *w, svcd_buf *b, uint64_t seq)
+ * anonymous shared memory.  t: the time reached so far (the last seal's
+ * t_last), the raw header's t_last until the first commit, so tail_at
+ * gives it with 0 bytes committed.  Returns 0 or -1. */
+static int svcd_buf_new(svcd_writer *w, svcd_buf *b, uint64_t seq, uint64_t t)
 {
     b->map = NULL;
     b->fd = -1;
     if (w->cache.dirfd >= 0) {
         svcd_cache_evict(&w->cache, SVCD_RAW_HEAD + b->cap);
         int fd;
-        char *p = (char *)svcd_cache_create(&w->cache, seq, b->cap, NULL, &fd);
+        char *p = (char *)svcd_cache_create(&w->cache, seq, b->cap, t, NULL, &fd);
         if (p) {
             b->map = p;
             b->maplen = SVCD_RAW_HEAD + svcd_cache_page_up(b->cap);
@@ -308,7 +310,7 @@ svcd_writer *svcd_writer_open(const char *dir, const svcd_writer_opts *opts, cha
         w->bufs[i].cap = svcd_cache_page_up(w->o.segment_bytes + ((size_t)16 << 20));
         w->bufs[i].fd = -1;
     }
-    if (svcd_buf_new(w, &w->bufs[0], 0) != 0) {
+    if (svcd_buf_new(w, &w->bufs[0], 0, 0) != 0) {
         svcd_seterr(err, errlen, "svcd: cannot map %zu bytes", w->bufs[0].cap);
         goto fail;
     }
@@ -380,8 +382,10 @@ void svcd_writer_commit(svcd_writer *w, size_t used, uint64_t t)
     svcd_buf *b = &w->bufs[w->cur];
     if (!b->map) return;
     svcd_raw_head *h = (svcd_raw_head *)b->map;
-    h->t_last = t;
+    /* committed before t_last, both release: a reader that sees t_last
+     * (read first, acquire) has the bytes of every step up to it */
     __atomic_store_n((uint64_t *)&h->committed, (uint64_t)used, __ATOMIC_RELEASE);
+    __atomic_store_n((uint64_t *)&h->t_last, t, __ATOMIC_RELEASE);
 }
 
 int svcd_writer_due(svcd_writer *w, size_t used)
@@ -578,8 +582,8 @@ int svcd_writer_seal(svcd_writer *w, char *writep, uint64_t t_first, uint64_t t_
         svcd_raw_head *h = (svcd_raw_head *)b->map;
         h->seq = b->file_seq;
         h->t_first = t_first;
-        h->t_last = t_last;
         __atomic_store_n((uint64_t *)&h->committed, (uint64_t)len, __ATOMIC_RELEASE);
+        __atomic_store_n((uint64_t *)&h->t_last, t_last, __ATOMIC_RELEASE);
         __atomic_store_n((uint32_t *)&h->state, (uint32_t)SVCD_RAW_SAVING, __ATOMIC_RELEASE);
     }
 
@@ -632,7 +636,7 @@ int svcd_writer_seal(svcd_writer *w, char *writep, uint64_t t_first, uint64_t t_
 
     svcd_buf *nb = &w->bufs[next];
     if (!nb->base) {
-        if (svcd_buf_new(w, nb, w->seq) != 0) {
+        if (svcd_buf_new(w, nb, w->seq, t_last) != 0) {
             fprintf(stderr, "svcd: cannot map %zu bytes\n", nb->cap);
             abort();
         }
@@ -749,7 +753,8 @@ int svcd_writer_ctl_open(svcd_writer *w, const svcd_ctl_opts *o)
     w->until = SVCD_T_UNKNOWN;
 
     /* SVCD_PAUSE=start | TIME */
-    if ((e = getenv("SVCD_PAUSE")) && *e) {
+    const int env = !(o->flags & SVCD_CTL_OPT_NO_ENV);
+    if (env && (e = getenv("SVCD_PAUSE")) && *e) {
         uint64_t t;
         if (!strcmp(e, "start")) {
             w->paused = 1;
@@ -768,7 +773,7 @@ int svcd_writer_ctl_open(svcd_writer *w, const svcd_ctl_opts *o)
                     e, unit);
         }
     }
-    if ((e = getenv("SVCD_RECORD")) && *e)
+    if (env && (e = getenv("SVCD_RECORD")) && *e)
         fprintf(stderr, "svcd: SVCD_RECORD=%s: this writer cannot change what it records; "
                         "ignored\n", e);
 
@@ -805,6 +810,11 @@ const svcd_ctl_poll *svcd_writer_ctl_poll(const svcd_writer *w)
 void svcd_writer_ctl_enter(svcd_writer *w)
 {
     if (w->ctl) __atomic_store_n(&w->inhold, 1, __ATOMIC_SEQ_CST);
+}
+
+void svcd_writer_ctl_end_cause(svcd_writer *w, int cause)
+{
+    if (!w->close_cause) w->close_cause = cause;
 }
 
 /* hold's every return: after this store the writer may be freed */
@@ -907,10 +917,12 @@ static void svcd_wctl_take(svcd_writer *w)
         if (flags & SVCD_CTL_F_SEAL) w->seal_pending = 1;
         break;
     case SVCD_CTL_PAUSE:
-        if (!(p->caps & SVCD_CTL_CAP_PAUSE)) break;
+        /* While paused (any cause): an acked no-op; cause, t_hold and
+         * until stay as they are */
+        if (!(p->caps & SVCD_CTL_CAP_PAUSE) || w->paused) break;
         w->mode = SVCD_CTL_RUN;
         w->paused = 1;
-        w->cause = SVCD_CTL_C_PAUSE; /* also over an earlier pause's cause */
+        w->cause = SVCD_CTL_C_PAUSE;
         break;
     case SVCD_CTL_STEP:
         if (!(p->caps & SVCD_CTL_CAP_STEP) || !arg) break;

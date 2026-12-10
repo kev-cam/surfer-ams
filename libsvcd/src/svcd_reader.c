@@ -328,7 +328,7 @@ static svcd_view *svcd_cache_fill(svcd_store *s, svcd_cache *c, size_t i, char *
     svcd_cache_evict(c, SVCD_RAW_HEAD + cap);
     int fd;
     char tmpname[64];
-    char *p = (char *)svcd_cache_create(c, si->seq, cap, tmpname, &fd);
+    char *p = (char *)svcd_cache_create(c, si->seq, cap, 0, tmpname, &fd);
     if (!p) {
         close(sfd);
         return NULL;
@@ -498,9 +498,11 @@ int svcd_store_tail_at(svcd_store *s, uint64_t *seq, uint64_t *committed, uint64
     svcd_view *v;
     if (svcd_store_map_open(s, seq, &log, &cap, &c, &st, &v)) return -1;
     const svcd_raw_head *h = (const svcd_raw_head *)v->map;
-    /* t_last is stored before committed (release): read it after */
+    /* The writer stores committed, then t_last (both release): read
+     * t_last first, so that the bytes of every step up to it are in
+     * committed (which can be ahead of it by a step, never behind) */
+    *t_last = __atomic_load_n((const uint64_t *)&h->t_last, __ATOMIC_ACQUIRE);
     *committed = __atomic_load_n((const uint64_t *)c, __ATOMIC_ACQUIRE);
-    *t_last = __atomic_load_n((const uint64_t *)&h->t_last, __ATOMIC_RELAXED);
     svcd_view_release(v);
     return 0;
 }

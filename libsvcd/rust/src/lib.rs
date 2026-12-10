@@ -14,6 +14,11 @@ use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+pub mod ctl;
+pub use ctl::{Cause, Control, Reach, RunState, Status, control};
+#[cfg(any(test, feature = "testing"))]
+pub use ctl::testing;
+
 use wellen::{
     Encoder, Hierarchy, LoadOptions, Signal, SignalRef, SignalSource, TimeTable, WellenError,
 };
@@ -22,6 +27,20 @@ use wellen::{
 struct RawStore {
     _private: [u8; 0],
 }
+
+/// svcd_seg_info
+#[repr(C)]
+struct SegInfo {
+    seq: u64,
+    t_first: u64,
+    t_last: u64,
+    log_raw: u64,
+    log_stored: u64,
+    kf_raw: u64,
+    kf_stored: u64,
+    file_bytes: u64,
+}
+const _: () = assert!(std::mem::size_of::<SegInfo>() == 64);
 
 type TimeFn = extern "C" fn(*mut c_void, u64, c_int);
 type ValueFn = extern "C" fn(*mut c_void, u32, *const c_char, usize);
@@ -32,6 +51,13 @@ unsafe extern "C" {
     fn svcd_store_dialect(s: *const RawStore) -> *const c_char;
     fn svcd_store_nsegs(s: *const RawStore) -> usize;
     fn svcd_store_tail(s: *mut RawStore, seq: *mut u64, committed: *mut u64) -> c_int;
+    fn svcd_store_tail_at(
+        s: *mut RawStore,
+        seq: *mut u64,
+        committed: *mut u64,
+        t_last: *mut u64,
+    ) -> c_int;
+    fn svcd_store_seg(s: *const RawStore, i: usize) -> *const SegInfo;
     fn svcd_nvc_replay_tail(
         s: *mut RawStore,
         seg: usize,
@@ -194,6 +220,30 @@ impl Store {
             return None;
         }
         Some((seq as usize, committed as usize))
+    }
+
+    /// [`Store::tail`], plus the time of the last step committed in the
+    /// open segment, which moves on steps that add no bytes (with nothing
+    /// committed yet: the end of the segment saved before it).
+    pub fn tail_at(&self) -> Option<(usize, usize, u64)> {
+        let (mut seq, mut committed, mut t_last) = (0u64, 0u64, 0u64);
+        if unsafe { svcd_store_tail_at(self.raw, &mut seq, &mut committed, &mut t_last) } != 0 {
+            return None;
+        }
+        Some((seq as usize, committed as usize, t_last))
+    }
+
+    /// The time span of saved segment `i`: (first, last step)
+    pub fn segment_times(&self, i: usize) -> Option<(u64, u64)> {
+        if i >= self.segments() {
+            return None;
+        }
+        let si = unsafe { svcd_store_seg(self.raw, i) };
+        if si.is_null() {
+            return None;
+        }
+        let si = unsafe { &*si };
+        Some((si.t_first, si.t_last))
     }
 
     fn replay_job(
@@ -532,6 +582,8 @@ struct Covered {
     segs: Vec<Arc<Vec<u64>>>,
     /// The segment still being written: index, bytes, time steps
     tail: Option<(usize, usize, Arc<Vec<u64>>)>,
+    /// The time the writer had reached (writer units)
+    reached: Option<u64>,
 }
 
 /// A store as far as it had got when it was looked at: its time table
@@ -553,6 +605,7 @@ impl std::fmt::Debug for Snapshot {
             .field("path", &self.lazy.path)
             .field("segments", &segs)
             .field("open_bytes", &tail)
+            .field("reached", &self.covered.reached)
             .finish()
     }
 }
@@ -561,7 +614,10 @@ impl std::fmt::Debug for Snapshot {
 pub enum Update {
     /// Nothing new
     Same,
-    /// The store has grown: a snapshot with the new part
+    /// The store has grown: a snapshot with the new part.  Also when
+    /// only the time the writer has reached moved (steps that added no
+    /// bytes): then the snapshot has the same segments, bytes and time
+    /// table, and a later [`Snapshot::reached`].
     Grew(Snapshot),
     /// A new run has started over the store: open it again
     Replaced,
@@ -587,6 +643,7 @@ impl Snapshot {
             covered: Arc::new(Covered {
                 segs: Vec::new(),
                 tail: None,
+                reached: None,
             }),
         };
         match empty.update()? {
@@ -615,6 +672,14 @@ impl Snapshot {
         )
     }
 
+    /// The time the writer had reached when this snapshot was taken, in
+    /// writer units: the last step committed to the segment it is
+    /// writing (which moves on steps that add no bytes), else the end of
+    /// the last saved segment.  None for an empty store.
+    pub fn reached(&self) -> Option<u64> {
+        self.covered.reached
+    }
+
     /// Takes in what the store has gained since this snapshot.
     pub fn update(&self) -> Result<Update> {
         let lazy = &self.lazy;
@@ -630,11 +695,31 @@ impl Snapshot {
         // The open segment counts if it follows the last saved one (a
         // writer can have saved more since the store was opened: those
         // come with the next update)
-        let tail = store.tail().filter(|&(seg, len)| seg == nsegs && len > 0);
+        let tail_at = store.tail_at().filter(|&(seg, _, _)| seg == nsegs);
+        let tail = tail_at
+            .filter(|&(_, len, _)| len > 0)
+            .map(|(seg, len, _)| (seg, len));
+        // (the open segment's t_last covers the saved ones before it)
+        let reached = match tail_at {
+            Some((_, _, t)) => Some(t),
+            None => nsegs.checked_sub(1).and_then(|i| store.segment_times(i)).map(|t| t.1),
+        };
         drop(store);
-        if nsegs == have && tail.map(|t| (t.0, t.1)) == self.covered.tail.as_ref().map(|t| (t.0, t.1))
-        {
-            return Ok(Update::Same);
+        if nsegs == have && tail == self.covered.tail.as_ref().map(|t| (t.0, t.1)) {
+            let reached = reached.max(self.last_time()).max(self.covered.reached);
+            if reached == self.covered.reached {
+                return Ok(Update::Same);
+            }
+            // Only the time moved: the same segments and bytes, no replay
+            let c = &self.covered;
+            return Ok(Update::Grew(Snapshot {
+                lazy: lazy.clone(),
+                covered: Arc::new(Covered {
+                    segs: c.segs.clone(),
+                    tail: c.tail.clone(),
+                    reached,
+                }),
+            }));
         }
         let mut jobs: Vec<Job> = (have..nsegs).map(|i| Job::Sealed(i, 1)).collect();
         if let Some((seg, len)) = tail {
@@ -653,13 +738,29 @@ impl Snapshot {
         let tail_times = tail.map(|_| times.pop().unwrap());
         let mut segs = self.covered.segs.clone();
         segs.extend(times);
-        Ok(Update::Grew(Snapshot {
+        let mut grown = Snapshot {
             lazy: lazy.clone(),
             covered: Arc::new(Covered {
                 segs,
                 tail: tail.map(|(seg, len)| (seg, len, tail_times.unwrap())),
+                reached: None,
             }),
-        }))
+        };
+        // (never backwards: while a seal is in flight the new open segment
+        // can be seen before the saved one, and the tail drops out)
+        let reached = reached.max(grown.last_time()).max(self.covered.reached);
+        Arc::get_mut(&mut grown.covered).unwrap().reached = reached;
+        Ok(Update::Grew(grown))
+    }
+
+    /// The last time step covered
+    fn last_time(&self) -> Option<u64> {
+        let c = &self.covered;
+        c.tail
+            .iter()
+            .map(|t| &t.2)
+            .chain(c.segs.iter().rev())
+            .find_map(|t| t.last().copied())
     }
 
     fn jobs(&self) -> Vec<Job> {

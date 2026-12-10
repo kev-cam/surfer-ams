@@ -114,6 +114,11 @@ private:
     size_t m_svPrivCap = 0;
     const VerilatedModel* m_svModelp = nullptr;
 
+    // Control channel (README, Control channel): pause, step, run until,
+    // seal and stop from other processes.  Polled at the end of every
+    // in-process dump; nullptr when off (SVCD_CTL=0, deferred tracing).
+    const struct svcd_ctl_poll* m_svCtl = nullptr;
+
     bool svParallel() const { return parallel() && !m_svWorker; }
     bool svDeferWanted() const { return m_svDeferWanted; }
     bool svDeferActive() const { return m_svDefer != nullptr; }
@@ -131,6 +136,15 @@ private:
     bool svStart(const std::string& flushed);
     void svFinish();
     void svSeal();
+    void svCtlOpen(bool fallback = false);  // fallback: ignore SVCD_PAUSE
+    // End of an in-process dump: commit it, so followers see time t
+    inline void svEndDump(uint64_t t);
+    // Under m_mutex: the writer if the channel wants this thread (then it
+    // is marked as entering svGate, which close() waits out), else nullptr
+    inline struct svcd_writer* svCtlDue();
+    // After the dump, without m_mutex, with svCtlDue's writer: may block
+    // while paused
+    void svGate(struct svcd_writer* writerp, uint64_t t, VerilatedContext* contextp);
     void svMark(uint32_t id);
     void svMark(uint32_t id, const void* payloadp, size_t size);
     void svReserve(size_t size) {

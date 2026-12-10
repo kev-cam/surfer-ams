@@ -67,7 +67,7 @@ tracing makes, except that workers trace sequentially, so the
 parallel-buffer markers are absent and a model traced in parallel can
 export with a different layout (not content) than stock parallel output.
 `verilator/include/svcd_trace_imp.h` is `verilated_trace_imp.h` with the
-hook in `dump()`.
+hooks in `dump()` (this one, and the control channel's gate).
 
 Falls back to in-process tracing (with a warning) when there is not exactly
 one model, the callbacks' state is not inside one allocation, or the model
@@ -193,9 +193,10 @@ keyframe, each page aligned, so a reader maps it and uses it in place
   is never evicted; the buffers of a writer that died are.
 - The segment still being written is visible too
   (`svcd_store_map_open()`): writers publish how much of it is complete
-  with `svcd_writer_commit()` once per time step (nvc and the Verilator
-  runtime do), so a reader on the same host follows the run without
-  waiting for a seal.
+  with `svcd_writer_commit()` at the end of every time step (nvc at the
+  end of each settled step, the Verilator runtime at the end of each
+  dump), so a reader on the same host follows the run up to the step
+  just finished, without waiting for a seal.
 - Each run of a writer has a new nonce in `cache`, so files an earlier run
   of the same store left are never taken for the new run's.
 
@@ -281,8 +282,8 @@ Surfer:
 A writer opts in with `svcd_writer_ctl_open()` after its schema and calls
 `svcd_writer_ctl_hold()` at the end of a time step when
 `svcd_ctl_pending()` says so (one relaxed load per step; nothing at all
-with `SVCD_CTL=0`).  `tests/ctl_writer.c` shows the whole protocol;
-nvc and the Verilator runtime are being wired up to it.
+with `SVCD_CTL=0`).  `tests/ctl_writer.c` shows the whole protocol.
+The Verilator runtime is wired up to it (below); nvc is being wired up.
 
 **Files.**  The writer makes a 4 KiB page `control` in the store's key dir
 of the cache (`/dev/shm/svcd-UID/KEY`, or under `$SVCD_CACHE_DIR`; made for
@@ -311,7 +312,9 @@ segment at once; with `SVCD_INTERVAL` set, or no live tail
 readers that see only saved segments (other hosts).
 
 **Commands.**  Any process of the same user may send them (flock between
-controllers; the simulator never waits on one); the last one wins.
+controllers; the simulator never waits on one); the last one wins.  A
+pause while paused is acknowledged and changes nothing (the cause, the
+time held and the until time stay).
 Another user's run is shown read-only.  CLI commands never hold a lease,
 so a pause from the CLI stays until someone runs the simulation on.  A
 viewer's commands are leased: when the viewer dies, a pause it made is
@@ -319,7 +322,9 @@ released within 100 ms, and a step or run-until it set no longer pauses
 (`svcd status --raw` shows `lost=1`).  A STOP ends the run gracefully (cause
 `stopped`); Ctrl-C while paused ends it within 100 ms, as without control
 (cause `interrupted`), for writers that pass their stop test to
-`svcd_writer_ctl_hold()`.
+`svcd_writer_ctl_hold()`.  A writer that ends for its own reasons tells
+the channel with `svcd_writer_ctl_end_cause()` before closing (nvc: Ctrl-C
+while running is `interrupted` too); otherwise the end is `finished`.
 
     svcd status STORE [--raw]
     svcd pause  STORE [--seal] [--timeout S] [--no-wait]   (default 10 s)
@@ -336,16 +341,35 @@ gone), 4 the run finished first, 5 timeout.  A run on another host is not
 reached over the network; the CLI prints the `ssh HOST svcd ...` to use
 (the same command and arguments, with --seal for pause, step and run).
 `run --for D` counts from where the run is: the pause point, or while
-running the time the store has reached.
+running the time the store has reached.  `status --raw` prints one line
+of `key=value` fields; `t` is the time on the control page (a running
+writer publishes it on transitions only) and `reached` the time shown by
+`svcd status` (while running, the open segment's last step, or the last
+saved segment's end, when that is later).
 
 **Environment.**  `SVCD_CTL=0`: no channel.  `SVCD_PAUSE=start`: pause
 after the first step; `SVCD_PAUSE=TIME`: run until TIME, then pause.
 `SVCD_RECORD`: for choosing what is recorded, not implemented yet (a
 warning).
 
+**Verilator.**  The drop-in runtime opens the channel when it starts a
+store (in-process tracing), with the trace resolution as its unit.  A
+step is one dump that advances time; the gate runs at the end of
+`dump()`, after the dump is committed and with the trace lock released,
+so `close()`, `flush()` and exit handlers on other threads never wait on
+a paused run.  The pause blocks the thread that called `dump()`: a model
+that dumps from its own `$dumpvars` also holds its dumper mutex there.
+`run --until T` pauses at the first dump at or after T (the runtime does
+not know the next event, so `t_hold` is the dump's own time).  `stop`
+sets `gotFinish()`, so a main loop that tests it (as Verilator's examples
+do) ends and closes the store; Ctrl-C kills the process as without
+control.  `tests/run-vlt-ctl.sh` checks this on a small model.
+
 **Not controllable:** deferred Verilator tracing (`SVCD_DEFER=1`: dumps sit
 in worker blocks, so "paused at T" cannot be honoured; run with
-`SVCD_DEFER=0` for control) and the ldx preload for stock binaries.
+`SVCD_DEFER=0` for control; a run that falls back to in-process tracing
+opens the channel then, but without `SVCD_PAUSE`: it was started as not
+controllable, so it does not stop to wait for a controller) and the ldx preload for stock binaries.
 
 `tests/run-ctl.sh` checks all of this.
 
@@ -374,6 +398,14 @@ writers, permissions, another host, eviction of a dead writer's page, a
 close while another thread is paused (`ctl_close_race.c`) and forked
 children.
 
+`tests/run-vlt-ctl.sh` builds a small model with its own main loop against
+the drop-in and drives it with the CLI: starting paused, step (the dump
+held is committed: `svcd cache` shows its time), run until (between dumps
+and on one), pause while running, a seal while paused, stop while paused
+and while running (the loop ends at `gotFinish()`), a close from another
+thread while paused, and deferred tracing (no channel).  The exports of
+controlled runs must equal an uncontrolled run's and the plain VCD.
+
 `tests/run-index.sh` starts a private Valkey (or Redis) on a unix socket
 and checks registration, segments announced by the savers, `find`,
 `set` and `--failed`, that `reindex --clear` gives back what the writers
@@ -386,7 +418,8 @@ when no server is installed.
 (in-process and deferred) and, with `PRELOAD=SO`, the stock binary with a
 preload (in-process and deferred), simulation pinned to P-cores, workers
 on the rest.  Every
-store's export is compared with the stock VCD.
+store's export is compared with the stock VCD.  `MODES="svcd svcd0"`
+times the drop-in with and without (`SVCD_CTL=0`) the control channel.
 
 ## Results (i9-12900H, Verilator 5.051 devel)
 
