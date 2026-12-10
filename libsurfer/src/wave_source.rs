@@ -3,7 +3,9 @@ use std::fs;
 use std::io::Cursor;
 use std::sync::Arc;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::AtomicU64;
+#[cfg(all(not(windows), not(target_arch = "wasm32")))]
+use std::sync::atomic::Ordering;
 
 use crate::async_util::{perform_async_work, perform_work};
 use crate::channels::checked_send;
@@ -778,9 +780,7 @@ impl SystemState {
                     let (segs, tail) = snap.extent();
                     info!(
                         "Super-VCD store {source}: {segs} segments{}",
-                        tail.map_or(String::new(), |b| format!(
-                            " and {b} bytes of the open one"
-                        ))
+                        tail.map_or(String::new(), |b| format!(" and {b} bytes of the open one"))
                     );
                     *last.lock().unwrap() = Some(snap.clone());
                     checked_send(
@@ -791,6 +791,12 @@ impl SystemState {
                 Err(e) => error!("Failed to read the Super-VCD store {source}: {e}"),
             }
         });
+    }
+
+    /// Super-VCD stores are not read on this target: nothing to follow
+    #[cfg(not(all(not(windows), not(target_arch = "wasm32"))))]
+    pub(crate) fn svcd_follow(&mut self) -> bool {
+        false
     }
 
     /// Follows the Super-VCD store on screen in place: reads what it has

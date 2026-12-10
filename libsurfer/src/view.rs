@@ -1245,6 +1245,26 @@ impl SystemState {
         }
     }
 
+    /// The tooltip line of a variable a live run does not record (or is
+    /// asked to stop or start recording)
+    pub(crate) fn recording_text(&self, var: &VariableRef) -> Option<String> {
+        let waves = self.user.waves.as_ref()?;
+        let mark = waves.inner.as_waves()?.recording_mark(var)?;
+        let timescale = waves.inner.metadata().timescale;
+        let wanted = self.user.wanted_timeunit;
+        // (as the toolbar's status label shows times)
+        mark.text(|t| {
+            use crate::time::{TimeUnit, magnitude_unit};
+            let t = num::BigInt::from(t.clone());
+            let unit = match wanted {
+                TimeUnit::None | TimeUnit::Auto => magnitude_unit(&t, &timescale),
+                u if u == timescale.unit => magnitude_unit(&t, &timescale),
+                u => u,
+            };
+            time_string(&t, &timescale, &unit, &self.get_time_format())
+        })
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn draw_variable_label(
         &self,
@@ -1284,6 +1304,10 @@ impl SystemState {
                     }
                 } else {
                     "No waveform loaded".to_string()
+                };
+                let tooltip = match self.recording_text(&field.root) {
+                    Some(rec) => format!("{tooltip}\n{rec}"),
+                    None => tooltip,
                 };
                 ui.set_max_width(ui.spacing().tooltip_width);
                 ui.add(egui::Label::new(tooltip));
@@ -1510,6 +1534,22 @@ impl SystemState {
         match displayed_item {
             DisplayedItem::Variable(var) if field.is_some() => {
                 let field = field.unwrap();
+                // (dimmed, with a mark, while a live run does not record it)
+                let off = self
+                    .user
+                    .waves
+                    .as_ref()
+                    .and_then(|w| w.inner.as_waves())
+                    .and_then(|w| w.recording_mark(&field.root))
+                    .is_some_and(|m| m.is_off());
+                let color_pair = &ThemeColorPair {
+                    background: color_pair.background,
+                    foreground: if off {
+                        color_pair.foreground.gamma_multiply(0.45)
+                    } else {
+                        color_pair.foreground
+                    },
+                };
                 let base_line_height = self.user.config.layout.waveforms_line_height;
                 layout_job.first_row_min_height =
                     base_line_height * displayed_item.height_scaling_factor();
@@ -1553,6 +1593,17 @@ impl SystemState {
                     }
                 } else {
                     RichText::new(field.field.last().unwrap().clone())
+                        .color(color_pair.foreground)
+                        .line_height(Some(base_line_height))
+                        .append_to(
+                            &mut layout_job,
+                            ui.style(),
+                            FontSelection::Default,
+                            Align::Center,
+                        );
+                }
+                if off && field.field.is_empty() {
+                    RichText::new(format!(" {}", egui_remixicon::icons::RECORD_CIRCLE_LINE))
                         .color(color_pair.foreground)
                         .line_height(Some(base_line_height))
                         .append_to(

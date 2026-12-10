@@ -2052,6 +2052,28 @@ impl SystemState {
                 #[cfg(all(not(windows), not(target_arch = "wasm32")))]
                 self.on_simulation_changed();
             }
+            Message::SetRecording {
+                variables,
+                recorded,
+            } => {
+                #[cfg(all(not(windows), not(target_arch = "wasm32")))]
+                self.set_recording(&variables, recorded);
+                #[cfg(any(windows, target_arch = "wasm32"))]
+                let _ = (variables, recorded);
+            }
+            Message::SetScopeRecording {
+                scope,
+                recursive,
+                recorded,
+            } => {
+                #[cfg(all(not(windows), not(target_arch = "wasm32")))]
+                {
+                    let variables = self.variables_of_scope(&scope, recursive);
+                    self.set_recording(&variables, recorded);
+                }
+                #[cfg(any(windows, target_arch = "wasm32"))]
+                let _ = (scope, recursive, recorded);
+            }
             Message::CloseLiveSessionDialog {
                 control,
                 view,

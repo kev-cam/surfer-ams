@@ -19,9 +19,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 pub mod ctl;
-pub use ctl::{Cause, Control, Reach, RunState, Status, control};
 #[cfg(any(test, feature = "testing"))]
 pub use ctl::testing;
+pub use ctl::{Cause, Control, Reach, RunState, Status, control};
 
 use wellen::{
     Encoder, Hierarchy, LoadOptions, Signal, SignalRef, SignalSource, TimeTable, WellenError,
@@ -215,12 +215,21 @@ impl Store {
         let mut out = vec![u32::MAX; n];
         let mut err = [0u8; 512];
         let rc = unsafe {
-            svcd_nvc_var_of_handles(self.raw, out.as_mut_ptr(), n, err.as_mut_ptr().cast(), err.len())
+            svcd_nvc_var_of_handles(
+                self.raw,
+                out.as_mut_ptr(),
+                n,
+                err.as_mut_ptr().cast(),
+                err.len(),
+            )
         };
         if rc != 0 {
             return Err(Error(err_string(&err)));
         }
-        Ok(out.into_iter().map(|v| (v != u32::MAX).then_some(v)).collect())
+        Ok(out
+            .into_iter()
+            .map(|v| (v != u32::MAX).then_some(v))
+            .collect())
     }
 
     /// Every variable path of the schema's header ("t1.u.cnt[7:0]"), with
@@ -229,7 +238,9 @@ impl Store {
         self.need_nvc()?;
         extern "C" fn on_name(user: *mut c_void, path: *const c_char, var: u32, handle: u32) {
             let v = unsafe { &mut *user.cast::<Vec<(String, u32, u32)>>() };
-            let p = unsafe { CStr::from_ptr(path) }.to_string_lossy().into_owned();
+            let p = unsafe { CStr::from_ptr(path) }
+                .to_string_lossy()
+                .into_owned();
             v.push((p, var, handle));
         }
         let mut v: Vec<(String, u32, u32)> = Vec::new();
@@ -347,9 +358,9 @@ impl Store {
                 Job::Sealed(first, count) => svcd_nvc_replay_segments(
                     self.raw, first, count, wp, wn, on_time, on_value, user, ep, el,
                 ),
-                Job::Tail(seg, len) => {
-                    svcd_nvc_replay_tail(self.raw, seg, len, wp, wn, on_time, on_value, user, ep, el)
-                }
+                Job::Tail(seg, len) => svcd_nvc_replay_tail(
+                    self.raw, seg, len, wp, wn, on_time, on_value, user, ep, el,
+                ),
             }
         };
         if rc != 0 {
@@ -453,7 +464,8 @@ impl Events {
 
     fn value(&mut self, h: u32, tok: &[u8]) {
         self.bytes.extend_from_slice(&h.to_le_bytes());
-        self.bytes.extend_from_slice(&(tok.len() as u32).to_le_bytes());
+        self.bytes
+            .extend_from_slice(&(tok.len() as u32).to_le_bytes());
         self.bytes.extend_from_slice(tok);
     }
 
@@ -779,7 +791,10 @@ impl Snapshot {
         // (the open segment's t_last covers the saved ones before it)
         let reached = match tail_at {
             Some((_, _, t)) => Some(t),
-            None => nsegs.checked_sub(1).and_then(|i| store.segment_times(i)).map(|t| t.1),
+            None => nsegs
+                .checked_sub(1)
+                .and_then(|i| store.segment_times(i))
+                .map(|t| t.1),
         };
         drop(store);
         if nsegs == have && tail == self.covered.tail.as_ref().map(|t| (t.0, t.1)) {

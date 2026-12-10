@@ -557,6 +557,50 @@ impl SystemState {
                     name: Some(scope.name()),
                 });
             }
+
+            #[cfg(all(not(windows), not(target_arch = "wasm32")))]
+            if let Some(menu) = self.scope_recording_menu(scope) {
+                ui.separator();
+                let when = "from the end of the step under way (at once while paused); \
+                            aliases elsewhere change too";
+                for (recursive, offer_stop, offer_record) in menu.entries {
+                    let (suffix, under) = if recursive {
+                        (" (recursive)", " and of the scopes under it")
+                    } else {
+                        ("", "")
+                    };
+                    for (recorded, offered) in [(false, offer_stop), (true, offer_record)] {
+                        if !offered {
+                            continue;
+                        }
+                        let (text, hover) = if recorded {
+                            (
+                                format!("Record variables from now{suffix}"),
+                                format!(
+                                    "The run records the variables of this scope{under} \
+                                     again, {when}."
+                                ),
+                            )
+                        } else {
+                            (
+                                format!("Stop recording variables{suffix}"),
+                                format!(
+                                    "The run stops recording the variables of this \
+                                     scope{under}, {when}. Not recorded, a variable is {}.",
+                                    crate::wave_container::UNRECORDED_SHOWN
+                                ),
+                            )
+                        };
+                        if ui.button(text).on_hover_text(hover).clicked() {
+                            msgs.push(Message::SetScopeRecording {
+                                scope: scope.clone(),
+                                recursive,
+                                recorded,
+                            });
+                        }
+                    }
+                }
+            }
         });
         response.clicked().then(|| {
             msgs.push(Message::SetActiveScope(if is_selected {
@@ -803,11 +847,24 @@ impl SystemState {
         // The button padding is added by egui on selectable labels
         let available_space = ui.available_width() - ui.spacing().button_padding.x * 2.;
 
+        // (a live run that can select: variables it does not record are
+        // dimmed and marked)
+        let marks_on = wave_container.has_recording_marks();
+
         // Draw variables
         for row in variable_rows {
             let variable = &row.variable;
             let meta = row.meta.as_ref();
             let name_info = row.name_info.clone();
+            let off = marks_on
+                && wave_container
+                    .recording_mark(variable)
+                    .is_some_and(|m| m.is_off());
+            let foreground = if off {
+                self.user.config.theme.foreground.gamma_multiply(0.45)
+            } else {
+                self.user.config.theme.foreground
+            };
 
             // Get index string
             let index = meta
@@ -862,7 +919,7 @@ impl SystemState {
                     };
                     let text_format = TextFormat {
                         font_id: font,
-                        color: self.user.config.theme.foreground,
+                        color: foreground,
                         ..Default::default()
                     };
 
@@ -883,14 +940,14 @@ impl SystemState {
                             &name,
                             &mut label,
                             &monospace_font,
-                            self.user.config.theme.foreground,
+                            foreground,
                             char_width_mono,
                             space_for_name,
                             self.user.config.layout.waveforms_line_height,
                         );
 
                         label.append(&index, 0.0, text_format.clone());
-                        label.append(&value, 0.0, text_format);
+                        label.append(&value, 0.0, text_format.clone());
                     } else {
                         let name = if display_full_path {
                             variable.full_path_string()
@@ -901,7 +958,11 @@ impl SystemState {
                         label.append(&direction, 0.0, text_format.clone());
                         label.append(&name, 0.0, text_format.clone());
                         label.append(&index, 0.0, text_format.clone());
-                        label.append(&value, 0.0, text_format);
+                        label.append(&value, 0.0, text_format.clone());
+                    }
+                    if off {
+                        let mark = format!(" {}", egui_remixicon::icons::RECORD_CIRCLE_LINE);
+                        label.append(&mark, 0.0, text_format);
                     }
 
                     let mut response = ui.add(egui::Button::selectable(false, label));
@@ -913,12 +974,19 @@ impl SystemState {
                         // reference into the closure so we don't call `variable_meta` again.
                         let tooltip_meta = meta;
                         let tooltip_var = variable.clone();
+                        let recording = if marks_on {
+                            self.recording_text(variable)
+                        } else {
+                            None
+                        };
                         response = response.on_hover_ui(move |ui| {
                             ui.set_max_width(ui.spacing().tooltip_width);
-                            ui.add(egui::Label::new(variable_tooltip_text(
-                                tooltip_meta,
-                                &tooltip_var,
-                            )));
+                            let text = variable_tooltip_text(tooltip_meta, &tooltip_var);
+                            let text = match recording {
+                                Some(rec) => format!("{text}\n{rec}"),
+                                None => text,
+                            };
+                            ui.add(egui::Label::new(text));
                         });
                     }
                     response.drag_started().then(|| {

@@ -462,6 +462,22 @@ pub enum Message {
     HoldSimulation,
     /// End the simulation gracefully
     StopSimulation,
+    /// Record these variables from now on, or stop recording them (a live
+    /// Super-VCD run whose writer can select; aliases change too).  The run
+    /// takes it in at the end of the step under way, at once while paused;
+    /// a variable not recorded is undefined from the step after (the VCD
+    /// unknown in the store: drawn as x or UNDEF, NaN for reals).
+    SetRecording {
+        variables: Vec<VariableRef>,
+        recorded: bool,
+    },
+    /// [`Message::SetRecording`] for the variables of a scope (and of the
+    /// scopes under it if `recursive`)
+    SetScopeRecording {
+        scope: ScopeRef,
+        recursive: bool,
+        recorded: bool,
+    },
     /// The status of the live run on screen changed (from its watcher)
     #[serde(skip)]
     SimulationChanged,

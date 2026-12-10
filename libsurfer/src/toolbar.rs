@@ -698,11 +698,10 @@ impl SystemState {
             };
             time_string(&t, &timescale, &unit, &time_format)
         };
-        let hover = |text: &str, enabled: bool, action: SimulationAction| {
-            match info.reason(action) {
-                Some(why) if !enabled && !why.is_empty() => format!("{text}\n{why}"),
-                _ => text.to_string(),
-            }
+        let hover = |text: &str, enabled: bool, action: SimulationAction| match info.reason(action)
+        {
+            Some(why) if !enabled && !why.is_empty() => format!("{text}\n{why}"),
+            _ => text.to_string(),
         };
 
         if matches!(
@@ -773,8 +772,14 @@ impl SystemState {
             to_cursor,
         );
 
-        let label = info.label(&fmt);
+        let label = info.label(fmt);
         let mut label_hover = info.detail.clone();
+        if let Some(rec) = info.recording_text() {
+            if !label_hover.is_empty() {
+                label_hover.push('\n');
+            }
+            label_hover.push_str(&rec);
+        }
         if let Some(why) = &info.why_not {
             if !label_hover.is_empty() {
                 label_hover.push('\n');

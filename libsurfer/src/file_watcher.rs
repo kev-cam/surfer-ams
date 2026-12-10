@@ -159,7 +159,11 @@ pub fn watch_svcd_control(
                     // (on a timeout, the generation waited on: one published
                     // just after the wait gave up is seen by the next wait,
                     // not taken as seen without a message)
-                    let now = if changed { ctl.generation() } else { generation };
+                    let now = if changed {
+                        ctl.generation()
+                    } else {
+                        generation
+                    };
                     seen = Some((ctl.clone(), now));
                     let mut ended = false;
                     if changed {
@@ -170,12 +174,17 @@ pub fn watch_svcd_control(
                     } else if last_check.elapsed() >= Duration::from_secs(1) {
                         last_check = std::time::Instant::now();
                         if !ctl.alive() {
-                            info!("Super-VCD live run of {}: the writer is gone", store.display());
+                            info!(
+                                "Super-VCD live run of {}: the writer is gone",
+                                store.display()
+                            );
                             notify(Message::SimulationChanged);
                             ended = true;
                         } else if ctl.status().state == RunState::Running {
                             let now = svcd::Store::open(&store).ok().and_then(|s| s.tail_at());
-                            if last_tail.is_some() && now.is_some() && now != last_tail
+                            if last_tail.is_some()
+                                && now.is_some()
+                                && now != last_tail
                                 && !notify(Message::SvcdTailGrew)
                             {
                                 return;

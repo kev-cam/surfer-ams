@@ -8,7 +8,9 @@ fn main() {
     store.replay(Some(&[]), |_| {}, |_, _| {}).unwrap();
     let t1 = Instant::now();
     let mut n = 0u64;
-    store.replay(None, |_| {}, |_, tok| n += tok.len() as u64).unwrap();
+    store
+        .replay(None, |_| {}, |_, tok| n += tok.len() as u64)
+        .unwrap();
     let t2 = Instant::now();
     let opts = wellen::LoadOptions::default();
     let h = svcd::read_header(&path, &opts).unwrap().hierarchy;

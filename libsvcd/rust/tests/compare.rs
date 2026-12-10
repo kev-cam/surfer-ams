@@ -8,7 +8,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use wellen::{Hierarchy, Signal, SignalValueRef, Time, LoadOptions};
+use wellen::{Hierarchy, LoadOptions, Signal, SignalValueRef, Time};
 
 fn value_string(v: SignalValueRef) -> String {
     match v {
@@ -56,7 +56,10 @@ fn compare(store: &str) {
     );
     assert!(!vn.is_empty());
 
-    let vrefs: Vec<_> = vn.iter().map(|(_, r)| vcd.hierarchy()[*r].signal_ref()).collect();
+    let vrefs: Vec<_> = vn
+        .iter()
+        .map(|(_, r)| vcd.hierarchy()[*r].signal_ref())
+        .collect();
     vcd.load_signals(&vrefs);
     let srefs: Vec<_> = sn.iter().map(|(_, r)| h[*r].signal_ref()).collect();
     let loaded = source.load_signals(&srefs, &h, false);
@@ -77,14 +80,29 @@ fn compare(store: &str) {
     let mut distinct = srefs.clone();
     distinct.sort();
     distinct.dedup();
-    assert_eq!(together.len(), distinct.len(), "one per signal (aliases share one)");
+    assert_eq!(
+        together.len(),
+        distinct.len(),
+        "one per signal (aliases share one)"
+    );
     for (i, (name, _)) in vn.iter().enumerate() {
         let full = loaded.iter().find(|s| s.signal_ref() == srefs[i]).unwrap();
-        let a = together.iter().find(|s| s.signal_ref() == srefs[i]).unwrap();
+        let a = together
+            .iter()
+            .find(|s| s.signal_ref() == srefs[i])
+            .unwrap();
         let b = snap.load_signals(&[srefs[i]]).unwrap();
         assert_eq!(b.len(), 1);
-        assert_eq!(changes(full, &table), changes(a, &table), "{name}, together");
-        assert_eq!(changes(full, &table), changes(&b[0], &table), "{name}, alone");
+        assert_eq!(
+            changes(full, &table),
+            changes(a, &table),
+            "{name}, together"
+        );
+        assert_eq!(
+            changes(full, &table),
+            changes(&b[0], &table),
+            "{name}, alone"
+        );
     }
     assert!(matches!(snap.update().unwrap(), svcd::Update::Same));
 }

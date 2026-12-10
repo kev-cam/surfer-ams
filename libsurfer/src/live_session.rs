@@ -619,7 +619,17 @@ fn assess(rec: &SessionRecord, reach: &Reach) -> (Option<ControlRestore>, String
                 }
                 _ => String::new(),
             };
-            (control, format!("{text}{past}"))
+            // (what the run records stays with it: not part of the record)
+            let n = c.recorded_count();
+            let kept = if s.can_select && n < s.units && s.state != RunState::Closed {
+                format!(
+                    " It records {n} of {} variables; restoring leaves that as it is.",
+                    s.units
+                )
+            } else {
+                String::new()
+            };
+            (control, format!("{text}{past}{kept}"))
         }
         Reach::Remote { host, pid } => (
             None,
@@ -1017,6 +1027,37 @@ impl SystemState {
         self.live_session.intent = LiveIntent::None;
         self.live_session.since = 0;
         self.live_session.last_view = None;
+    }
+
+    /// The run changed while its offer is on screen (it finished, or
+    /// another controller acted): the dialog says what restoring does now
+    pub(crate) fn live_session_refresh_offer(&mut self) {
+        let (Some(dialog), Some(offer), Some(live)) = (
+            self.live_session_dialog.as_ref(),
+            self.live_session.offer.as_ref(),
+            self.svcd_live.clone(),
+        ) else {
+            return;
+        };
+        if offer.startup || !live.is_store(&offer.record.store) {
+            return;
+        }
+        let do_not_ask_again = dialog.do_not_ask_again;
+        match make_offer(offer.record.clone(), &live.reach(), false, now_wall()) {
+            Some(new) => {
+                self.live_session_dialog = Some(LiveSessionDialog {
+                    text: new.text.clone(),
+                    can_control: new.control.is_some(),
+                    can_view: new.view,
+                    do_not_ask_again,
+                });
+                self.live_session.offer = Some(new);
+            }
+            None => {
+                self.live_session_dialog = None;
+                self.live_session.offer = None;
+            }
+        }
     }
 
     /// Offers `offer` as the setting says

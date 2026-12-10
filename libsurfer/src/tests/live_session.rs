@@ -370,6 +370,36 @@ fn the_zoom_comes_back_in_time_not_relative_to_the_grown_range() {
 }
 
 #[test]
+fn the_offer_says_what_the_run_records_and_leaves_it() {
+    let _rt = runtime();
+    let f = fixture(&FakeStatus {
+        units: 12,
+        unrecorded: vec![2, 3],
+        ..paused(0, Cause::Start, None)
+    });
+    earlier_surfer_paused(&f);
+    let page = f.page();
+    let g0 = page.sel_gen();
+    let mut b = surfer(&f.sessions, None, Some(&f.store));
+    let d = dialog(&b);
+    assert!(
+        d.text
+            .contains("It records 10 of 12 variables; restoring leaves that as it is."),
+        "{}",
+        d.text
+    );
+    b.update(Message::CloseLiveSessionDialog {
+        control: true,
+        view: true,
+        do_not_ask_again: false,
+    });
+    wait_loaded(&mut b);
+    // (the selection is the run's: restoring sends none)
+    assert_eq!(page.sel_gen(), g0);
+    assert!(!page.wanted(2) && !page.wanted(3) && page.wanted(4));
+}
+
+#[test]
 fn a_record_of_a_surfer_still_running_is_not_offered() {
     let _rt = runtime();
     let f = fixture(&paused(0, Cause::Start, None));
@@ -470,6 +500,36 @@ fn a_finished_run_offers_the_view_only() {
     wait_loaded(&mut b);
     assert_eq!(f.page().command().seq, seq, "no command to a finished run");
     assert!(shown(&b).0 > 0, "the view is restored");
+}
+
+#[test]
+fn the_offer_on_screen_follows_the_run_finishing() {
+    let _rt = runtime();
+    let f = fixture(&paused(0, Cause::Start, None));
+    earlier_surfer_paused(&f);
+    let mut b = surfer(&f.sessions, None, Some(&f.store));
+    let d = dialog(&b);
+    assert!(d.can_control && d.can_view, "{d:?}");
+    // the run finishes while the dialog is open
+    f.page().publish(
+        &FakeStatus {
+            state: RunState::Closed,
+            cause: Some(Cause::Finished),
+            t: 200 * NS,
+            t_hold: 200 * NS,
+            ..Default::default()
+        },
+        false,
+    );
+    b.update(Message::SimulationChanged);
+    let d = dialog(&b);
+    assert!(!d.can_control && d.can_view, "{d:?}");
+    assert!(
+        d.text.contains("The run has finished since, at 200 ns."),
+        "{}",
+        d.text
+    );
+    assert!(!d.text.contains("pauses it again now"), "{}", d.text);
 }
 
 #[test]

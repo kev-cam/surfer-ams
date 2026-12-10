@@ -418,13 +418,25 @@ pub(crate) fn get_parser(state: &SystemState) -> Command<Message> {
         .as_ref()
         .and_then(|w| w.inner.simulation_info())
     {
-        Some(info) if info.live => commands.extend([
-            "step_simulation",
-            "run_simulation_until",
-            "run_simulation_to_cursor",
-            "hold_simulation",
-            "stop_simulation",
-        ]),
+        Some(info) if info.live => {
+            commands.extend([
+                "step_simulation",
+                "run_simulation_until",
+                "run_simulation_to_cursor",
+                "hold_simulation",
+                "stop_simulation",
+            ]);
+            if info.can_record {
+                commands.extend([
+                    "record_variable",
+                    "stop_recording_variable",
+                    "record_scope",
+                    "record_scope_recursive",
+                    "stop_recording_scope",
+                    "stop_recording_scope_recursive",
+                ]);
+            }
+        }
         Some(_) => commands.push("run_simulation_until"),
         None => {}
     }
@@ -1310,6 +1322,35 @@ pub(crate) fn get_parser(state: &SystemState) -> Command<Message> {
                 "restore_live_session" => Some(Command::Terminal(Message::RestoreLiveSession)),
                 "forget_live_session" => Some(Command::Terminal(Message::ForgetLiveSession)),
                 "stop_simulation" => Some(Command::Terminal(Message::StopSimulation)),
+                "record_variable" | "stop_recording_variable" => {
+                    let recorded = query == "record_variable";
+                    single_word(
+                        variables.clone(),
+                        Box::new(move |word| {
+                            Some(Command::Terminal(Message::SetRecording {
+                                variables: vec![VariableRef::from_hierarchy_string(word)],
+                                recorded,
+                            }))
+                        }),
+                    )
+                }
+                "record_scope"
+                | "record_scope_recursive"
+                | "stop_recording_scope"
+                | "stop_recording_scope_recursive" => {
+                    let recorded = query.starts_with("record_");
+                    let recursive = query.ends_with("_recursive");
+                    single_word(
+                        scopes.clone(),
+                        Box::new(move |word| {
+                            Some(Command::Terminal(Message::SetScopeRecording {
+                                scope: ScopeRef::from_hierarchy_string(word),
+                                recursive,
+                                recorded,
+                            }))
+                        }),
+                    )
+                }
                 "undo" => Some(Command::Terminal(Message::Undo(1))),
                 "redo" => Some(Command::Terminal(Message::Redo(1))),
                 "wcp_server_start" => Some(Command::Terminal(Message::StartWcpServer {

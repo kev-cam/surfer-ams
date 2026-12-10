@@ -435,6 +435,21 @@ time at once, scrolled into view.  A run on another host or of another
 user shows its state with the reason it cannot be controlled (the
 `ssh HOST svcd ...` to use).
 
+With a writer that can select (nvc), the variable and scope menus have
+Stop recording and Record from now (a scope's also recursive), each shown
+only where it changes something and only for a live local run of this
+user; the prompt has `record_variable VAR`, `stop_recording_variable VAR`,
+`record_scope SCOPE`, `stop_recording_scope SCOPE` and their
+`_recursive` forms (listed only then).  The selection applies at the end
+of the step under way, or at once while paused, to every alias.  A
+variable the run does not record (or is asked to stop recording) is
+dimmed and marked with a record-circle icon in the item list and the
+variable list; its tooltip says since when ("Not recorded since 40 ns"),
+when this Surfer saw it stop at one step.  The toolbar label adds
+"· recording N of M" while not all are recorded (the hover says it
+always).  Another user's run shows the marks and count but offers
+nothing.
+
 On a relaunch, Surfer offers to restore what it had: while it has a run
 under control it keeps a session record per store (in
 `$XDG_STATE_HOME/surfer/live-sessions/`, else
@@ -452,7 +467,10 @@ Neither (Never).  A Surfer that only watches a run does not overwrite the
 record of the Surfer controlling it, and records of a Surfer on another
 host (a shared home) are left alone.  `live_session_restore = "Ask"` (default),
 `"Always"` or `"Never"` in Surfer's config; the commands
-`restore_live_session` and `forget_live_session` act on demand.
+`restore_live_session` and `forget_live_session` act on demand.  The
+selection of what is recorded is not part of a session: a restore leaves
+it as the run has it (when that is not all, the offer says "It records
+N of M variables").
 
 **Not controllable:** deferred Verilator tracing (`SVCD_DEFER=1`: dumps sit
 in worker blocks, so "paused at T" cannot be honoured; run with

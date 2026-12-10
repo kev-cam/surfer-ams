@@ -84,7 +84,10 @@ fn main() {
         }
     }
     let (segs, tail) = snap.extent();
-    assert!(tail.is_none(), "the run is not over: {segs} segments and an open one");
+    assert!(
+        tail.is_none(),
+        "the run is not over: {segs} segments and an open one"
+    );
     let table = snap.time_table();
     let (mut source, whole_table) = svcd::read_body(path, &h, None).unwrap();
     assert_eq!(table, whole_table, "the last snapshot's time table");

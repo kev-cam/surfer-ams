@@ -38,9 +38,14 @@ pub enum SimulationPhase {
     /// Ended, and how ("Finished", "Stopped", "Interrupted", "Failed")
     Finished(String),
     /// The writer is gone without closing the store
-    Gone { pid: i32 },
+    Gone {
+        pid: i32,
+    },
     /// A live run on another host: control it there
-    Remote { host: String, pid: i32 },
+    Remote {
+        host: String,
+        pid: i32,
+    },
     /// Another user's live run: status only
     ReadOnly,
 }
@@ -78,6 +83,55 @@ pub struct SimulationInfo {
     /// A live Super-VCD run (step, run until, stop and the status label);
     /// false: a CXXRTL server (run and pause only)
     pub live: bool,
+    /// (recorded, of) variables, for a writer that can select what it
+    /// records
+    pub recording: Option<(u32, u32)>,
+    /// Variables can be recorded or not from here (a local run of this
+    /// user, live, whose writer can select)
+    pub can_record: bool,
+    /// Why not, if known
+    pub why_not_record: Option<String>,
+}
+
+/// How a variable that is not recorded is drawn (in the store it is the
+/// VCD unknown: x, rnan, an empty string)
+pub const UNRECORDED_SHOWN: &str = "undefined from the step after it was stopped \
+     (x or UNDEF, by format; NaN for reals, empty for strings)";
+
+/// Whether a variable is recorded by the live run writing the store on
+/// screen ([`WaveContainer::recording_mark`])
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecordMark {
+    /// Recorded now
+    pub recorded: bool,
+    /// Asked for by controllers (the run takes it in at the end of the
+    /// step under way, at once while paused)
+    pub wanted: bool,
+    /// Not recorded since this time (ticks), when known
+    pub since: Option<BigUint>,
+}
+
+impl RecordMark {
+    /// Shown as not recorded (dimmed): not recorded now, or asked to stop
+    #[must_use]
+    pub fn is_off(&self) -> bool {
+        !self.recorded || !self.wanted
+    }
+
+    /// The tooltip line; `fmt` shows a time
+    #[must_use]
+    pub fn text(&self, fmt: impl Fn(&BigUint) -> String) -> Option<String> {
+        let pending = "the run takes it in at the end of its step under way";
+        match (self.recorded, self.wanted) {
+            (true, true) => None,
+            (true, false) => Some(format!("Stop recording asked for: {pending}")),
+            (false, true) => Some(format!("Recording asked for again: {pending}")),
+            (false, false) => Some(match &self.since {
+                Some(t) => format!("Not recorded since {}: {UNRECORDED_SHOWN}", fmt(t)),
+                None => format!("Not recorded: {UNRECORDED_SHOWN}"),
+            }),
+        }
+    }
 }
 
 impl SimulationInfo {
@@ -123,6 +177,9 @@ impl SimulationInfo {
             why_not_until: None,
             detail: String::new(),
             live: false,
+            recording: None,
+            can_record: false,
+            why_not_record: None,
         }
     }
 
@@ -130,6 +187,27 @@ impl SimulationInfo {
     /// time
     #[must_use]
     pub fn label(&self, fmt: impl Fn(&BigUint) -> String) -> String {
+        let label = self.phase_label(fmt);
+        match self.recording {
+            Some((n, of)) if n < of => format!("{label} \u{b7} recording {n} of {of}"),
+            _ => label,
+        }
+    }
+
+    /// The recording line of the status label's hover text, if the writer
+    /// can select what it records
+    #[must_use]
+    pub fn recording_text(&self) -> Option<String> {
+        let (n, of) = self.recording?;
+        let how = if self.can_record {
+            "\n(Record / Stop recording: in a variable's or a scope's menu)"
+        } else {
+            ""
+        };
+        Some(format!("Recording {n} of {of} variables{how}"))
+    }
+
+    fn phase_label(&self, fmt: impl Fn(&BigUint) -> String) -> String {
         let at = self.at.as_ref().map(fmt);
         let at_or = |prefix: &str| match &at {
             Some(t) => format!("{prefix} {t}"),
@@ -955,6 +1033,55 @@ impl WaveContainer {
             WaveContainer::Wellen(f) => f.svcd_to_units(ticks),
             _ => None,
         }
+    }
+
+    /// The store variables behind `vars` (sorted, without repeats; those
+    /// the live run does not record at all are left out)
+    #[cfg(all(not(windows), not(target_arch = "wasm32")))]
+    #[must_use]
+    pub fn svcd_units_of_vars(&self, vars: &[VariableRef]) -> Vec<u32> {
+        match self {
+            WaveContainer::Wellen(f) => {
+                let mut units: Vec<u32> = vars.iter().filter_map(|v| f.svcd_unit_of(v)).collect();
+                units.sort_unstable();
+                units.dedup();
+                units
+            }
+            _ => vec![],
+        }
+    }
+
+    /// Asks the live run to record store variables `units` from now on,
+    /// or to stop recording them (`on` false)
+    #[cfg(all(not(windows), not(target_arch = "wasm32")))]
+    pub fn svcd_select(&self, units: &[u32], on: bool) {
+        if let WaveContainer::Wellen(f) = self {
+            let what = if on { "record" } else { "stop recording" };
+            f.svcd_command(what, |c| c.select(units, on));
+        }
+    }
+
+    /// Whether the live run writing the store on screen records `var`
+    /// (None: no such run, a writer that cannot select, or a variable it
+    /// does not have)
+    #[must_use]
+    pub fn recording_mark(&self, var: &VariableRef) -> Option<RecordMark> {
+        match self {
+            #[cfg(all(not(windows), not(target_arch = "wasm32")))]
+            WaveContainer::Wellen(f) => f.recording_mark(var),
+            _ => {
+                let _ = var;
+                None
+            }
+        }
+    }
+
+    /// Whether the variables of the live run on screen are marked as
+    /// recorded or not (its writer can select)
+    #[must_use]
+    pub fn has_recording_marks(&self) -> bool {
+        self.simulation_info()
+            .is_some_and(|i| i.recording.is_some())
     }
 
     /// See [`WellenContainer::set_svcd_live`]

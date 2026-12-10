@@ -4000,3 +4000,16 @@ snapshot_ui_with_file_and_msgs! {svcd_store_from_nvc, "examples/svcd/types.svcd"
 snapshot_ui_with_file_and_msgs! {svcd_store_from_nvc_as_vcd, "examples/svcd/types.vcd", [
     Message::AddScope(ScopeRef::from_strs(&["t1"]), true),
 ]}
+
+// A store whose run selected v3 and v5 out (libsvcd's select fixture, a
+// copy of libsvcd/rust/tests/data/select.svcd): v3 undefined from 50 to
+// 100 ns, v5 from 50 ns to the end, across seals (long keyframes) and a
+// continuation segment.
+#[cfg(all(not(windows), not(target_arch = "wasm32")))]
+snapshot_ui_with_file_and_msgs! {svcd_store_select, "examples/svcd/select.svcd", [
+    Message::AddVariables(vec![
+        VariableRef::from_hierarchy_string("top.v2"),
+        VariableRef::from_hierarchy_string("top.v3"),
+        VariableRef::from_hierarchy_string("top.v5"),
+    ]),
+]}

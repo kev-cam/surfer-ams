@@ -48,6 +48,11 @@ pub struct WellenContainer {
     #[cfg(all(not(windows), not(target_arch = "wasm32")))]
     #[debug(skip)]
     svcd_live: Option<Arc<crate::svcd_live::SvcdLive>>,
+    /// The latest snapshot of the Super-VCD store shown, for its variable
+    /// numbers (`source` is away while signals load)
+    #[cfg(all(not(windows), not(target_arch = "wasm32")))]
+    #[debug(skip)]
+    svcd_map: Option<svcd::Snapshot>,
 }
 
 /// Returned by `load_variables` if we want to load the variables on a background thread.
@@ -228,6 +233,8 @@ impl WellenContainer {
             body_loaded: false,
             #[cfg(all(not(windows), not(target_arch = "wasm32")))]
             svcd_live: None,
+            #[cfg(all(not(windows), not(target_arch = "wasm32")))]
+            svcd_map: None,
         }
     }
 
@@ -253,6 +260,7 @@ impl WellenContainer {
             #[cfg(all(not(windows), not(target_arch = "wasm32")))]
             BodyResult::Svcd(snap) => {
                 self.time_table = Arc::new(snap.time_table());
+                self.svcd_map = Some(snap.clone());
                 self.source = Some(Source::Svcd(snap));
             }
             BodyResult::Remote(time_table, server) => {
@@ -287,6 +295,7 @@ impl WellenContainer {
             return Err(snap);
         }
         self.time_table = Arc::new(snap.time_table());
+        self.svcd_map = Some(snap.clone());
         self.source = Some(Source::Svcd(snap));
         let loaded: Vec<SignalRef> = self.signals.keys().copied().collect();
         self.signals_to_be_loaded.extend(loaded);
@@ -321,8 +330,7 @@ impl WellenContainer {
             && let Some(st) = live.status()
         {
             let reached = self.svcd_reached();
-            let held = (st.state == svcd::RunState::Paused)
-                .then(|| self.svcd_to_ticks(st.t_hold));
+            let held = (st.state == svcd::RunState::Paused).then(|| self.svcd_to_ticks(st.t_hold));
             return [last, reached, held].into_iter().flatten().max();
         }
         last
@@ -395,13 +403,29 @@ impl WellenContainer {
         live.info(|t| self.svcd_to_ticks(t), reached)
     }
 
+    /// The store variable of `var` (what the live run records or not)
+    #[cfg(all(not(windows), not(target_arch = "wasm32")))]
+    pub(crate) fn svcd_unit_of(&self, var: &VariableRef) -> Option<u32> {
+        let snap = self.svcd_map.as_ref()?;
+        snap.var_of_signal(self.signal_ref(var).ok()?)
+    }
+
+    /// Whether the live run records `var` (None: no run, a writer that
+    /// cannot select, or a variable it does not have)
+    #[cfg(all(not(windows), not(target_arch = "wasm32")))]
+    pub fn recording_mark(&self, var: &VariableRef) -> Option<crate::wave_container::RecordMark> {
+        let live = self.svcd_live.as_ref()?;
+        let m = live.mark(self.svcd_unit_of(var)?)?;
+        Some(crate::wave_container::RecordMark {
+            recorded: m.recorded,
+            wanted: m.wanted,
+            since: m.since.map(|t| self.svcd_to_ticks(t)),
+        })
+    }
+
     /// Sends a command to the live run (a warning if there is none)
     #[cfg(all(not(windows), not(target_arch = "wasm32")))]
-    pub fn svcd_command(
-        &self,
-        what: &str,
-        f: impl FnOnce(&svcd::Control) -> svcd::Result<u32>,
-    ) {
+    pub fn svcd_command(&self, what: &str, f: impl FnOnce(&svcd::Control) -> svcd::Result<u32>) {
         match self.svcd_live.as_ref().and_then(|l| l.control()) {
             Some(c) => crate::svcd_live::log_command(what, f(&c)),
             None => warn!("Simulation {what}: no live run under control"),

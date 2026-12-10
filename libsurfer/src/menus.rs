@@ -740,6 +740,46 @@ impl SystemState {
             }
         }
 
+        #[cfg(all(not(windows), not(target_arch = "wasm32")))]
+        if let Some(menu) = self.recording_menu(vidx) {
+            let n = menu.variables.len();
+            let these = if n == 1 {
+                "this variable".to_string()
+            } else {
+                format!("these {n} variables")
+            };
+            let when = "from the end of the step under way (at once while paused); \
+                        its aliases change too";
+            ui.separator();
+            if menu.offer_stop
+                && ui
+                    .button("Stop recording")
+                    .on_hover_text(format!(
+                        "The run stops recording {these} {when}. Not recorded, a variable \
+                         is {}.",
+                        crate::wave_container::UNRECORDED_SHOWN
+                    ))
+                    .clicked()
+            {
+                msgs.push(Message::SetRecording {
+                    variables: menu.variables.clone(),
+                    recorded: false,
+                });
+            }
+            if menu.offer_record
+                && ui
+                    .button("Record from now")
+                    .on_hover_text(format!("The run records {these} again {when}."))
+                    .clicked()
+            {
+                msgs.push(Message::SetRecording {
+                    variables: menu.variables,
+                    recorded: true,
+                });
+            }
+            ui.separator();
+        }
+
         if ui.button("Rename").clicked() {
             let name = clicked_item.name();
             msgs.push(Message::FocusItem(vidx));

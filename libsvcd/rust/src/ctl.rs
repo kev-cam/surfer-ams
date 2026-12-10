@@ -250,7 +250,14 @@ impl PageMap {
         }
         let prot = libc::PROT_READ | if write { libc::PROT_WRITE } else { 0 };
         let p = unsafe {
-            libc::mmap(std::ptr::null_mut(), len, prot, libc::MAP_SHARED, f.as_raw_fd(), 0)
+            libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                prot,
+                libc::MAP_SHARED,
+                f.as_raw_fd(),
+                0,
+            )
         };
         if p == libc::MAP_FAILED {
             return None;
@@ -413,6 +420,10 @@ pub struct Status {
     pub units: u32,
     /// The step the recorded set was last changed at, if it was
     pub selected_at: Option<u64>,
+    /// The selection generation in force (sel_applied): the sel_gen the
+    /// writer last took in.  It moves by one per [`Control::select`] taken
+    /// in on its own, by more when several are taken in at one step.
+    pub selected_gen: u32,
     /// The writer's time unit: `unit.0 x 10^unit.1` s
     pub unit: (u32, i32),
     pub host: String,
@@ -480,7 +491,10 @@ impl Drop for Inner {
         // would otherwise override a command sent through the new handle)
         let mut reg = registry();
         unsafe { svcd_ctl_close(self.raw) };
-        if reg.get(&self.key).is_some_and(|w| std::ptr::eq(w.as_ptr(), self)) {
+        if reg
+            .get(&self.key)
+            .is_some_and(|w| std::ptr::eq(w.as_ptr(), self))
+        {
             reg.remove(&self.key);
         }
     }
@@ -552,13 +566,25 @@ pub fn probe(store: &Path) -> (Reach, String) {
         }
         let mut why: c_int = SVCD_CTL_OK;
         let mut err = [0u8; 9000];
-        let raw =
-            unsafe { svcd_ctl_open(cstore.as_ptr(), &mut why, err.as_mut_ptr().cast(), err.len()) };
+        let raw = unsafe {
+            svcd_ctl_open(
+                cstore.as_ptr(),
+                &mut why,
+                err.as_mut_ptr().cast(),
+                err.len(),
+            )
+        };
         if raw.is_null() {
             let msg = err_string(&err);
             return match why {
                 SVCD_CTL_NONE => (Reach::None, msg),
-                SVCD_CTL_REMOTE => (Reach::Remote { host: w.host, pid: w.pid }, msg),
+                SVCD_CTL_REMOTE => (
+                    Reach::Remote {
+                        host: w.host,
+                        pid: w.pid,
+                    },
+                    msg,
+                ),
                 SVCD_CTL_GONE => (Reach::Gone { pid: w.pid }, msg),
                 _ => (Reach::None, msg),
             };
@@ -577,7 +603,10 @@ pub fn probe(store: &Path) -> (Reach, String) {
         unsafe { svcd_ctl_status_get(raw, &mut st) };
         if st.time_exp.unsigned_abs() > MAX_TIME_EXP {
             unsafe { svcd_ctl_close(raw) };
-            return (Reach::None, format!("bad control page: time unit 10^{} s", st.time_exp));
+            return (
+                Reach::None,
+                format!("bad control page: time unit 10^{} s", st.time_exp),
+            );
         }
         let inner = Arc::new(Inner {
             raw,
@@ -657,8 +686,13 @@ impl Control {
             can_select: can(SVCD_CTL_CAP_SELECT) && st.nunits > 0,
             can_seal: can(SVCD_CTL_CAP_SEAL),
             can_stop: can(SVCD_CTL_CAP_STOP),
-            units: if st.caps & SVCD_CTL_CAP_SELECT != 0 { st.nunits } else { 0 },
+            units: if st.caps & SVCD_CTL_CAP_SELECT != 0 {
+                st.nunits
+            } else {
+                0
+            },
             selected_at: (st.sel_t != T_UNKNOWN && st.nunits > 0).then_some(st.sel_t),
+            selected_gen: st.sel_applied,
             unit: (st.time_mul, st.time_exp),
             host: String::from_utf8_lossy(cstr_of(&st.host)).into_owned(),
             pid: st.pid,
@@ -704,7 +738,9 @@ impl Control {
         if unsafe { svcd_ctl_send(self.0.raw, cmd, arg, flags, &mut seq) } != 0 {
             return Err(os_err(what));
         }
-        self.0.last_sent.store(u64::from(seq) << 32 | u64::from(cmd), Ordering::Relaxed);
+        self.0
+            .last_sent
+            .store(u64::from(seq) << 32 | u64::from(cmd), Ordering::Relaxed);
         Ok(seq)
     }
 
@@ -757,7 +793,13 @@ impl Control {
     pub fn select(&self, vars: &[u32], on: bool) -> Result<u32> {
         let mut g = 0u32;
         let rc = unsafe {
-            svcd_ctl_select(self.0.raw, vars.as_ptr(), vars.len(), c_int::from(on), &mut g)
+            svcd_ctl_select(
+                self.0.raw,
+                vars.as_ptr(),
+                vars.len(),
+                c_int::from(on),
+                &mut g,
+            )
         };
         if rc != 0 {
             return Err(os_err("select"));
@@ -1087,7 +1129,11 @@ pub mod testing {
         let page = dir.join("control.fake");
         let me = unsafe { libc::getpid() };
         let uid = unsafe { libc::geteuid() };
-        let pid = if st.state == RunState::Gone { DEAD_PID } else { me };
+        let pid = if st.state == RunState::Gone {
+            DEAD_PID
+        } else {
+            me
+        };
         let host = st.host.clone().unwrap_or_else(hostname);
         let nonce = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -1101,7 +1147,11 @@ pub mod testing {
         };
         b[OFF_MAGIC..OFF_MAGIC + 8].copy_from_slice(MAGIC);
         put(&mut b, OFF_VERSION, 1, 4);
-        let caps = if st.units > 0 { st.caps | SVCD_CTL_CAP_SELECT } else { st.caps };
+        let caps = if st.units > 0 {
+            st.caps | SVCD_CTL_CAP_SELECT
+        } else {
+            st.caps
+        };
         put(&mut b, OFF_CAPS, u64::from(caps), 4);
         let sb = sel_bytes(st.units);
         put(&mut b, OFF_NUNITS, u64::from(st.units), 4);
@@ -1116,11 +1166,24 @@ pub mod testing {
         }
         put(&mut b, OFF_NONCE, nonce, 8);
         put(&mut b, OFF_PID, pid as u32 as u64, 4);
-        put(&mut b, OFF_UID, u64::from(if st.read_only { uid.wrapping_add(1) } else { uid }), 4);
+        put(
+            &mut b,
+            OFF_UID,
+            u64::from(if st.read_only {
+                uid.wrapping_add(1)
+            } else {
+                uid
+            }),
+            4,
+        );
         put(&mut b, OFF_TIME_MUL, u64::from(st.unit.0), 4);
         put(&mut b, OFF_TIME_EXP, st.unit.1 as u32 as u64, 4);
         put(&mut b, OFF_SEL_OFF, PAGE_HEAD as u64, 4);
-        let start = if pid == me { unsafe { svcd_proc_start(me) } } else { 0 };
+        let start = if pid == me {
+            unsafe { svcd_proc_start(me) }
+        } else {
+            0
+        };
         put(&mut b, OFF_PID_START, start, 8);
         put(&mut b, OFF_CREATED, 0, 8);
         let d = st.dialect.as_bytes();
@@ -1246,11 +1309,17 @@ pub mod testing {
             let (g, changed) = loop {
                 let s1 = m.u32_at(OFF_CMD_GEN).load(Ordering::Acquire);
                 let g = m.u32_at(OFF_SEL_GEN).load(Ordering::Relaxed);
-                let want: Vec<u8> = (0..sb).map(|i| m.u8_at(PAGE_HEAD + i).load(Ordering::Relaxed)).collect();
+                let want: Vec<u8> = (0..sb)
+                    .map(|i| m.u8_at(PAGE_HEAD + i).load(Ordering::Relaxed))
+                    .collect();
                 std::sync::atomic::fence(Ordering::Acquire);
                 if s1 & 1 == 0 && m.u32_at(OFF_CMD_GEN).load(Ordering::Relaxed) == s1 {
                     let mut changed = false;
-                    for (i, w) in want.into_iter().enumerate().take((units as usize).div_ceil(8)) {
+                    for (i, w) in want
+                        .into_iter()
+                        .enumerate()
+                        .take((units as usize).div_ceil(8))
+                    {
                         let r = m.u8_at(PAGE_HEAD + sb + i);
                         changed |= r.swap(w, Ordering::Relaxed) != w;
                     }

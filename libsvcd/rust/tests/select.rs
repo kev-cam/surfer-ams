@@ -60,7 +60,10 @@ fn whole_and_segment_wise_replays_agree() {
         store.segment_times(i).map(|t| t.0) == store.segment_times(i - 1).map(|t| t.1)
             && store.segment_times(i).unwrap().0 == 100
     });
-    assert!(continuation, "the fixture has a continuation segment at 100");
+    assert!(
+        continuation,
+        "the fixture has a continuation segment at 100"
+    );
 
     // v3 (handle 4) and v5 (handle 6): unknown at 50
     let at = |t: u64| -> Vec<(u32, String)> {
@@ -81,7 +84,10 @@ fn whole_and_segment_wise_replays_agree() {
     assert!(at50.contains(&(4, "bxxxxxxxx".into())), "{at50:?}");
     assert!(at50.contains(&(6, "bxxxxxxxx".into())), "{at50:?}");
     let at100 = at(100);
-    assert!(at100.iter().any(|(h, tok)| *h == 4 && !tok.contains('x')), "{at100:?}");
+    assert!(
+        at100.iter().any(|(h, tok)| *h == 4 && !tok.contains('x')),
+        "{at100:?}"
+    );
     // off and on again within the step at 150, across a seal: nothing
     let at150 = at(150);
     assert!(at150.iter().all(|(h, _)| *h != 4), "{at150:?}");
@@ -112,7 +118,9 @@ fn changes(sig: &Signal, table: &[Time]) -> Vec<(Time, String)> {
 }
 
 fn var(h: &Hierarchy, name: &str) -> VarRef {
-    h.all_vars().find(|&r| h[r].full_name(h) == name).unwrap_or_else(|| panic!("no {name}"))
+    h.all_vars()
+        .find(|&r| h[r].full_name(h) == name)
+        .unwrap_or_else(|| panic!("no {name}"))
 }
 
 #[test]
@@ -135,7 +143,10 @@ fn snapshot_shows_the_unknown_spans() {
 
     let sig = |name: &str| {
         let r = h[var(&h, name)].signal_ref();
-        changes(snapped.iter().find(|x| x.signal_ref() == r).unwrap(), &table)
+        changes(
+            snapped.iter().find(|x| x.signal_ref() == r).unwrap(),
+            &table,
+        )
     };
     let x = "xxxxxxxx".to_string();
     let v3 = sig("top.v3");
@@ -144,11 +155,21 @@ fn snapshot_shows_the_unknown_spans() {
     assert_eq!(v3[i + 1].0, 100, "until 100: {v3:?}");
     assert!(!v3[i + 1].1.contains('x'), "{v3:?}");
     assert!(v3[..i].iter().all(|c| !c.1.contains('x')));
-    assert!(v3[i + 1..].iter().all(|c| !c.1.contains('x')), "never unknown after 100: {v3:?}");
+    assert!(
+        v3[i + 1..].iter().all(|c| !c.1.contains('x')),
+        "never unknown after 100: {v3:?}"
+    );
     let v5 = sig("top.v5");
-    assert_eq!(v5.last().unwrap(), &(50, x.clone()), "v5 unknown from 50 to the end: {v5:?}");
+    assert_eq!(
+        v5.last().unwrap(),
+        &(50, x.clone()),
+        "v5 unknown from 50 to the end: {v5:?}"
+    );
     let v0 = sig("top.v0");
-    assert!(v0.iter().all(|c| !c.1.contains('x')), "v0 recorded throughout");
+    assert!(
+        v0.iter().all(|c| !c.1.contains('x')),
+        "v0 recorded throughout"
+    );
     assert!(v0.len() > 20);
 }
 

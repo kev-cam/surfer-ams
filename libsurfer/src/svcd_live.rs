@@ -1,6 +1,7 @@
 //! A live run writing the Super-VCD store on screen, through its control
 //! channel (libsvcd README, "Control channel"): its status for the toolbar,
-//! and pause, run, step, run until and stop.
+//! pause, run, step, run until and stop, and (a writer that can select)
+//! which variables it records.
 //!
 //! The handle is opened when a store is loaded and kept by [`SystemState`]
 //! across reloads of the same store (the svcd crate gives a reload of the
@@ -9,6 +10,7 @@
 //! run goes on by itself if the command in force is Surfer's own leased
 //! one.  Surfer's pauses, steps and run-untils are leased: a Surfer that
 //! dies lets the run continue.
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -20,7 +22,7 @@ use tracing::{info, warn};
 
 use crate::SystemState;
 use crate::message::Message;
-use crate::wave_container::{SimulationInfo, SimulationPhase};
+use crate::wave_container::{ScopeRef, SimulationInfo, SimulationPhase, VariableRef};
 
 /// How often discovery is tried again for a store whose run could not be
 /// reached (a new run over the store, or a writer that had not made its
@@ -45,6 +47,87 @@ struct LiveState {
     /// The status as the UI last took it in ([`SvcdLive::refresh`]); per
     /// frame, only this is read
     status: Option<Status>,
+    /// What the writer records, taken in with the status
+    recording: Recording,
+}
+
+/// What a writer that can select records, as the UI last took it in
+/// (empty: a writer that cannot, or no local control)
+#[derive(Clone, Debug, Default)]
+struct Recording {
+    /// Per store variable: recorded now, and wanted by controllers (they
+    /// differ until the writer takes a selection in)
+    recorded: Vec<bool>,
+    wanted: Vec<bool>,
+    /// How many are recorded
+    count: u32,
+    /// Since when (writer units) a variable is not recorded, where this
+    /// Surfer saw it change
+    since: HashMap<u32, u64>,
+    /// The selection generation in force and the step of the last change
+    /// of the recorded set, as taken in (to tell whether the changes seen
+    /// since the last take were taken in at one step)
+    applied: Option<(u32, Option<u64>)>,
+}
+
+impl Recording {
+    /// Takes in the recorded and wanted sets of `ctl` (whose status is
+    /// `s`), after `old`
+    fn take(old: &Recording, ctl: Option<&Control>, s: Option<&Status>) -> Recording {
+        let (Some(ctl), Some(s)) = (ctl, s) else {
+            return Recording::default();
+        };
+        // (another user's run: shown, not changed)
+        if s.units == 0 {
+            return Recording::default();
+        }
+        let n = s.units as usize;
+        let mut rec = Recording {
+            recorded: Vec::with_capacity(n),
+            wanted: Vec::with_capacity(n),
+            count: 0,
+            since: HashMap::new(),
+            applied: Some((s.selected_gen, s.selected_at)),
+        };
+        for u in 0..s.units {
+            rec.recorded.push(ctl.recorded(u).unwrap_or(true));
+            rec.wanted
+                .push(ctl.wanted(u).unwrap_or(rec.recorded[u as usize]));
+        }
+        // A variable seen to stop stopped at the step the set last changed
+        // at only if every change since the last take was taken in at that
+        // step: one selection taken in, or the step of the last change is
+        // the one taken in before.  The bits are read after the status, so
+        // the status must not have moved meanwhile either.  Otherwise the
+        // time is not known.
+        let one_step = old.applied.is_some_and(|(gen0, at0)| {
+            s.selected_gen.wrapping_sub(gen0) == 1 || (at0.is_some() && at0 == s.selected_at)
+        }) && ctl.status().selected_gen == s.selected_gen;
+        for u in 0..s.units {
+            if rec.recorded[u as usize] {
+                rec.count += 1;
+            } else if old.recorded.get(u as usize) == Some(&true) {
+                if let Some(t) = s.selected_at.filter(|_| one_step) {
+                    rec.since.insert(u, t);
+                }
+            } else if let Some(t) = old.since.get(&u) {
+                rec.since.insert(u, *t);
+            }
+        }
+        rec
+    }
+}
+
+/// Whether a store variable is recorded by the live run
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UnitMark {
+    /// Recorded now
+    pub recorded: bool,
+    /// Asked for by controllers (taken in at the end of the step under
+    /// way, at once while paused)
+    pub wanted: bool,
+    /// Not recorded since this time (writer units), when known
+    pub since: Option<u64>,
 }
 
 impl std::fmt::Debug for SvcdLive {
@@ -70,6 +153,7 @@ impl SvcdLive {
                 reach: Reach::None,
                 why: String::new(),
                 status: None,
+                recording: Recording::default(),
             }),
             watching: AtomicBool::new(false),
             last_probe: Mutex::new(Instant::now()),
@@ -114,22 +198,40 @@ impl SvcdLive {
             Reach::Local(c) => info!(
                 "Super-VCD store {}: live run under control ({:?}, {c:?})",
                 self.store.display(),
-                status.as_ref().map(|s| s.state).unwrap_or(RunState::Running)
+                status
+                    .as_ref()
+                    .map(|s| s.state)
+                    .unwrap_or(RunState::Running)
             ),
             Reach::Remote { host, pid } => {
-                info!("Super-VCD store {}: live run on {host} (pid {pid})", self.store.display());
+                info!(
+                    "Super-VCD store {}: live run on {host} (pid {pid})",
+                    self.store.display()
+                );
             }
             Reach::Gone { pid } => {
-                info!("Super-VCD store {}: the writer (pid {pid}) is gone", self.store.display());
+                info!(
+                    "Super-VCD store {}: the writer (pid {pid}) is gone",
+                    self.store.display()
+                );
             }
             Reach::None => {}
         }
         *self.last_probe.lock().unwrap() = Instant::now();
         let old = {
             let mut st = self.state.write().unwrap();
+            // (a new run: unit numbers and times of the one before mean
+            // nothing to it)
+            let old = if same {
+                &st.recording
+            } else {
+                &Recording::default()
+            };
+            let recording = Recording::take(old, reach.local(), status.as_ref());
             let old = std::mem::replace(&mut st.reach, reach);
             st.why = why;
             st.status = status;
+            st.recording = recording;
             old
         };
         drop(old);
@@ -142,7 +244,10 @@ impl SvcdLive {
     /// not looked for again.  True if it is under control now (and was
     /// not).
     pub fn reprobe_if_due(&self) -> bool {
-        let retry = matches!(self.state.read().unwrap().reach, Reach::None | Reach::Gone { .. });
+        let retry = matches!(
+            self.state.read().unwrap().reach,
+            Reach::None | Reach::Gone { .. }
+        );
         if !retry || self.last_probe.lock().unwrap().elapsed() < REPROBE_EVERY {
             return false;
         }
@@ -172,8 +277,32 @@ impl SvcdLive {
     pub fn refresh(&self) -> (Option<Status>, Option<Status>) {
         let mut st = self.state.write().unwrap();
         let now = st.reach.local().map(Control::status);
+        st.recording = Recording::take(&st.recording, st.reach.local(), now.as_ref());
         let before = std::mem::replace(&mut st.status, now.clone());
         (before, now)
+    }
+
+    /// (recorded, of) variables, as last taken in, if the writer can
+    /// select
+    #[must_use]
+    pub fn recording(&self) -> Option<(u32, u32)> {
+        let st = self.state.read().unwrap();
+        let r = &st.recording;
+        (!r.recorded.is_empty()).then_some((r.count, r.recorded.len() as u32))
+    }
+
+    /// Whether store variable `unit` is recorded, as last taken in (None:
+    /// the writer cannot select, or no such variable)
+    #[must_use]
+    pub fn mark(&self, unit: u32) -> Option<UnitMark> {
+        let st = self.state.read().unwrap();
+        let r = &st.recording;
+        let i = unit as usize;
+        Some(UnitMark {
+            recorded: *r.recorded.get(i)?,
+            wanted: *r.wanted.get(i)?,
+            since: r.since.get(&unit).copied(),
+        })
     }
 
     /// The simulation as the toolbar shows it.  `to_ticks` converts writer
@@ -188,7 +317,7 @@ impl SvcdLive {
     ) -> Option<SimulationInfo> {
         // (copied out: `to_ticks` reads the status again, and the lock is
         // not taken twice on one thread)
-        let (reach, why, status) = {
+        let (reach, why, status, recording) = {
             let st = self.state.read().unwrap();
             let reach = match &st.reach {
                 Reach::None => return None,
@@ -199,7 +328,9 @@ impl SvcdLive {
                 },
                 Reach::Gone { pid } => Reach::Gone { pid: *pid },
             };
-            (reach, st.why.clone(), st.status.clone())
+            let r = &st.recording;
+            let recording = (!r.recorded.is_empty()).then_some((r.count, r.recorded.len() as u32));
+            (reach, st.why.clone(), st.status.clone(), recording)
         };
         let store = self.store.display();
         let none = |phase, at, why_not: String, detail: String| SimulationInfo {
@@ -209,12 +340,15 @@ impl SvcdLive {
             can_pause: false,
             can_step: false,
             can_run_until: false,
-            why_not: Some(why_not),
+            why_not: Some(why_not.clone()),
             why_not_pause: None,
             why_not_step: None,
             why_not_until: None,
             detail,
             live: true,
+            recording: None,
+            can_record: false,
+            why_not_record: Some(why_not.clone()),
         };
         match &reach {
             Reach::Remote { host, pid } => Some(none(
@@ -238,7 +372,13 @@ impl SvcdLive {
             // (Local: see above)
             _ => {
                 let s = status.as_ref()?;
-                Some(local_info(s, &to_ticks, reached, &store.to_string()))
+                Some(local_info(
+                    s,
+                    &to_ticks,
+                    reached,
+                    &store.to_string(),
+                    recording,
+                ))
             }
         }
     }
@@ -263,6 +403,7 @@ fn local_info(
     to_ticks: &impl Fn(u64) -> BigUint,
     reached: Option<BigUint>,
     store: &str,
+    recording: Option<(u32, u32)>,
 ) -> SimulationInfo {
     let mut detail = format!("{} pid {} on {}", s.dialect, s.pid, s.host);
     if let Some((pid, lease)) = s.by {
@@ -293,8 +434,14 @@ fn local_info(
         why_not_until: None,
         detail,
         live: true,
+        recording,
+        can_record: false,
+        why_not_record: None,
     };
     let cannot = |what: &str| Some(format!("This writer ({}) cannot {what}", s.dialect));
+    if recording.is_none() {
+        info.why_not_record = cannot("select what it records");
+    }
     if !s.can_pause {
         info.why_not_pause = cannot("pause");
     }
@@ -308,6 +455,7 @@ fn local_info(
         info.phase = SimulationPhase::ReadOnly;
         info.at = reached;
         info.why_not = Some("The run is another user's: status only".into());
+        info.why_not_record = info.why_not.clone();
         return info;
     }
     match s.state {
@@ -334,7 +482,8 @@ fn local_info(
             info.can_run = ok;
             info.can_step = ok && s.can_step;
             info.can_run_until = ok && s.can_until;
-            info.detail.push_str(&format!("; last step at {} (writer units)", s.t));
+            info.detail
+                .push_str(&format!("; last step at {} (writer units)", s.t));
             if let Some(n) = s.t_next {
                 info.detail.push_str(&format!(", next event at {n}"));
             }
@@ -357,6 +506,17 @@ fn local_info(
                 "The writer (pid {}) is gone; the store {store} was never closed",
                 s.pid
             ));
+        }
+    }
+    if info.recording.is_some() && info.why_not_record.is_none() {
+        let live = matches!(
+            info.phase,
+            SimulationPhase::Running | SimulationPhase::Pausing | SimulationPhase::Paused(_)
+        );
+        if live && !s.stopping {
+            info.can_record = true;
+        } else {
+            info.why_not_record = info.why_not.clone();
         }
     }
     info
@@ -445,6 +605,8 @@ impl SystemState {
         let enable_time_offset = self.enable_time_offset();
         let old_max = self.user.waves.as_ref().and_then(|w| w.max_timestamp());
         let (before, now) = live.refresh();
+        // (an offer on screen says what restoring does now)
+        self.live_session_refresh_offer();
         let keep_view = self.live_session.keep_view_on_pause;
         let Some(status) = now.as_ref() else {
             return;
@@ -543,6 +705,166 @@ impl SystemState {
                 info!("Run to cursor: the cursor ({c}) is not after the paused-at time ({at})");
             }
         }
+    }
+}
+
+/// What the item list's menu offers to a variable's recording: for the
+/// variables it acts on (the selection, if the clicked one is in it),
+/// Stop recording if any of them is recorded (or asked to be), Record if
+/// any is not.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecordingMenu {
+    pub variables: Vec<VariableRef>,
+    pub offer_stop: bool,
+    pub offer_record: bool,
+}
+
+/// What a scope's menu offers for recording: per entry (non-recursive,
+/// then recursive if the scope has scopes under it), Stop recording if
+/// any of its variables is recorded (or asked to be), Record if any is
+/// not.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScopeRecordingMenu {
+    /// (recursive, offer_stop, offer_record)
+    pub entries: Vec<(bool, bool, bool)>,
+}
+
+impl SystemState {
+    /// Records the variables `vars` from now on, or stops recording them
+    /// (`on` false): a selection sent to the live run (the store variables
+    /// behind them, aliases too).  The writer takes it in at the end of
+    /// the step under way, or at once while paused; the view follows.
+    pub(crate) fn set_recording(&mut self, vars: &[VariableRef], on: bool) {
+        let what = if on { "record" } else { "stop recording" };
+        let Some(w) = self.user.waves.as_ref().and_then(|w| w.inner.as_waves()) else {
+            return;
+        };
+        match w.simulation_info() {
+            Some(i) if i.can_record => {}
+            Some(i) => {
+                let why = i.why_not_record.unwrap_or_default();
+                warn!("Simulation {what}: {why}");
+                return;
+            }
+            None => {
+                warn!("Simulation {what}: no live run under control");
+                return;
+            }
+        }
+        let units = w.svcd_units_of_vars(vars);
+        if units.is_empty() {
+            warn!(
+                "Simulation {what}: the run does not record any of these variables \
+                 (only those declared when it started can be selected)"
+            );
+            return;
+        }
+        w.svcd_select(&units, on);
+        self.svcd_after_command();
+    }
+
+    /// The variables of `scope` (and of the scopes under it if
+    /// `recursive`)
+    pub(crate) fn variables_of_scope(&self, scope: &ScopeRef, recursive: bool) -> Vec<VariableRef> {
+        let Some(w) = self.user.waves.as_ref().and_then(|w| w.inner.as_waves()) else {
+            return vec![];
+        };
+        let mut vars = vec![];
+        let mut todo = vec![scope.clone()];
+        while let Some(s) = todo.pop() {
+            vars.extend(w.variables_in_scope(&s));
+            if recursive {
+                todo.extend(w.child_scopes(&s).unwrap_or_default());
+            }
+        }
+        vars
+    }
+
+    /// What the menu of `scope` offers for recording (None: nothing; no
+    /// run that can select, or no variable of the scope it can)
+    #[must_use]
+    pub(crate) fn scope_recording_menu(&self, scope: &ScopeRef) -> Option<ScopeRecordingMenu> {
+        if !self.can_record() {
+            return None;
+        }
+        let w = self.user.waves.as_ref()?.inner.as_waves()?;
+        let has_under = w.child_scopes(scope).is_ok_and(|c| !c.is_empty());
+        let entries: Vec<_> = [false, true]
+            .into_iter()
+            .filter(|&recursive| !recursive || has_under)
+            .filter_map(|recursive| {
+                let marks: Vec<_> = self
+                    .variables_of_scope(scope, recursive)
+                    .iter()
+                    .filter_map(|v| w.recording_mark(v))
+                    .collect();
+                (!marks.is_empty()).then(|| {
+                    (
+                        recursive,
+                        marks.iter().any(|m| m.wanted),
+                        marks.iter().any(|m| !m.wanted),
+                    )
+                })
+            })
+            .collect();
+        (!entries.is_empty()).then_some(ScopeRecordingMenu { entries })
+    }
+
+    /// Whether the variables of a live run can be recorded or not from
+    /// here (a local run of this user whose writer can select)
+    #[must_use]
+    pub(crate) fn can_record(&self) -> bool {
+        self.user
+            .waves
+            .as_ref()
+            .and_then(|w| w.inner.simulation_info())
+            .is_some_and(|i| i.can_record)
+    }
+
+    /// What the item list's menu of the item at `vidx` offers for
+    /// recording (None: nothing; not a variable, or no run that can
+    /// select)
+    #[must_use]
+    pub(crate) fn recording_menu(
+        &self,
+        vidx: crate::displayed_item_tree::VisibleItemIndex,
+    ) -> Option<RecordingMenu> {
+        if !self.can_record() {
+            return None;
+        }
+        let waves = self.user.waves.as_ref()?;
+        let w = waves.inner.as_waves()?;
+        let clicked = waves.items_tree.get_visible(vidx)?.item_ref;
+        let var_of = |r: &crate::displayed_item::DisplayedItemRef| match waves
+            .displayed_items
+            .get(r)
+        {
+            Some(crate::displayed_item::DisplayedItem::Variable(v)) => Some(v.variable_ref.clone()),
+            _ => None,
+        };
+        var_of(&clicked)?;
+        let selected: Vec<_> = waves
+            .items_tree
+            .iter_visible_selected()
+            .map(|n| n.item_ref)
+            .collect();
+        let variables: Vec<VariableRef> = if selected.contains(&clicked) {
+            selected.iter().filter_map(var_of).collect()
+        } else {
+            var_of(&clicked).into_iter().collect()
+        };
+        let marks: Vec<_> = variables
+            .iter()
+            .filter_map(|v| w.recording_mark(v))
+            .collect();
+        if marks.is_empty() {
+            return None;
+        }
+        Some(RecordingMenu {
+            offer_stop: marks.iter().any(|m| m.wanted),
+            offer_record: marks.iter().any(|m| !m.wanted),
+            variables,
+        })
     }
 }
 
