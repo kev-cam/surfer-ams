@@ -258,8 +258,13 @@ impl SystemState {
     pub fn with_params(mut self, args: StartupParams) -> Self {
         self.user.previous_waves = self.user.waves;
         self.user.waves = None;
+        // (nothing to load: no file, state file, commands or WCP client)
         #[cfg(all(not(windows), not(target_arch = "wasm32")))]
-        let no_file = args.waves.is_none();
+        let no_file = args.waves.is_none()
+            && args.wcp_initiate.is_none()
+            && args.startup_commands.is_empty()
+            && self.user.state_file.is_none()
+            && self.user.previous_waves.is_none();
 
         // we turn the waveform argument and any startup command file into batch commands
         self.batch_messages = VecDeque::new();

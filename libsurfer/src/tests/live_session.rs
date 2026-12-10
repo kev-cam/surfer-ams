@@ -9,7 +9,7 @@ use camino::Utf8PathBuf;
 use num::BigInt;
 use project_root::get_project_root;
 use svcd::ctl::testing::{DEAD_PID, FakePage, FakeStatus, fake_control, hostname};
-use svcd::ctl::{Cause, RunState, SVCD_CTL_F_LEASE, SVCD_CTL_PAUSE, SVCD_CTL_UNTIL};
+use svcd::ctl::{Cause, RunState, SVCD_CTL_F_LEASE, SVCD_CTL_PAUSE, SVCD_CTL_RUN, SVCD_CTL_UNTIL};
 use test_log::test;
 
 use crate::config::AutoLoad;
@@ -188,9 +188,15 @@ fn earlier_surfer_paused(f: &Fixture) -> Shown {
         .publish(&paused(120 * NS, Cause::Pause, Some((me(), true))), true);
     a.update(Message::SimulationChanged);
     let view = shown(&a);
-    // (resumed before the handle goes: no RUN for our lease on its drop)
     f.page().publish(&resumed(150 * NS), false);
+    let page = f.page();
+    let before = page.command().seq;
     drop(a);
+    // (the close of its handle sends a RUN for its lease, maybe a moment
+    // later from the control watcher's clone: wait for it, so it is not
+    // taken for a command of the next Surfer)
+    let c = wait_command(&page, 2000, |c| c.seq > before);
+    assert_eq!(c.cmd, SVCD_CTL_RUN, "{c:?}");
     f.edit_record(|r| {
         r.pid = DEAD_PID as u32;
         r.pid_start = 0;
@@ -393,8 +399,11 @@ fn run_until_is_offered_again_only_if_still_ahead() {
         LiveIntent::RunUntil { t: 300 * NS }
     );
     f.page().publish(&resumed(150 * NS), false);
+    let before = f.page().command().seq;
     drop(a);
     f.edit_record(|r| r.pid = DEAD_PID as u32);
+    // (the RUN its handle's close sends, as in earlier_surfer_paused)
+    wait_command(&f.page(), 2000, |c| c.seq > before);
 
     // 300 ns is ahead of the run (at 200 ns)
     let mut b = surfer(&f.sessions, None, Some(&f.store));
@@ -676,4 +685,183 @@ fn live_session_dialog() {
         );
         b
     });
+}
+
+#[test]
+fn another_controllers_command_since_is_left_in_force() {
+    let _rt = runtime();
+    let f = fixture(&paused(100 * NS, Cause::Steps, None));
+    let mut a = surfer(&f.sessions, None, Some(&f.store));
+    some_view(&mut a);
+    a.update(Message::RunSimulationUntil((300 * NS).into()));
+    // (taken in, then resumed before the handle goes: no RUN for our
+    // lease on its drop)
+    f.page().publish(
+        &FakeStatus {
+            state: RunState::Running,
+            t: 100 * NS,
+            until: Some(300 * NS),
+            by: Some((me(), true)),
+            ..Default::default()
+        },
+        true,
+    );
+    f.page().publish(&resumed(150 * NS), false);
+    let page = f.page();
+    let before = page.command().seq;
+    drop(a);
+    f.edit_record(|r| r.pid = DEAD_PID as u32);
+    // (the RUN its handle's close sends, as in earlier_surfer_paused)
+    let seq = wait_command(&page, 2000, |c| c.seq > before).seq;
+
+    // someone held the run since, at 150 ns (300 ns is still ahead): a
+    // run-until again would resume it against their hold
+    f.page()
+        .publish(&paused(150 * NS, Cause::Pause, Some((1, false))), true);
+    let mut b = surfer(&f.sessions, None, Some(&f.store));
+    let d = dialog(&b);
+    assert!(!d.can_control && d.can_view, "{d:?}");
+    assert!(
+        d.text
+            .contains("Another controller (pid 1) has given the run a command since"),
+        "{}",
+        d.text
+    );
+    b.update(Message::CloseLiveSessionDialog {
+        control: true,
+        view: true,
+        do_not_ask_again: false,
+    });
+    wait_loaded(&mut b);
+    let c = page.command();
+    assert_eq!(c.seq, seq, "no command over their hold: {c:?}");
+    drop(b);
+
+    // another live controller's leased run-until is in force: a pause of
+    // ours is not restored over it either (nor with Always)
+    earlier_surfer_paused(&f);
+    f.page().publish(
+        &FakeStatus {
+            state: RunState::Running,
+            t: 150 * NS,
+            until: Some(400 * NS),
+            by: Some((1, true)),
+            ..Default::default()
+        },
+        true,
+    );
+    let seq = page.command().seq;
+    let b = surfer(&f.sessions, None, Some(&f.store));
+    let d = dialog(&b);
+    assert!(!d.can_control && d.can_view, "{d:?}");
+    drop(b);
+    let mut b = surfer(&f.sessions, Some(AutoLoad::Always), Some(&f.store));
+    wait_loaded(&mut b);
+    let c = page.command();
+    assert_eq!(c.seq, seq, "{c:?}");
+}
+
+#[test]
+fn dont_ask_again_with_a_part_of_the_restore_is_not_remembered() {
+    let _rt = runtime();
+    let f = fixture(&paused(0, Cause::Start, None));
+    earlier_surfer_paused(&f);
+    let page = f.page();
+    let seq = page.command().seq;
+    let mut b = surfer(&f.sessions, None, Some(&f.store));
+    assert!(dialog(&b).can_control);
+    b.update(Message::CloseLiveSessionDialog {
+        control: false,
+        view: true,
+        do_not_ask_again: true,
+    });
+    wait_loaded(&mut b);
+    assert_eq!(page.command().seq, seq, "view only: no pause");
+    assert_eq!(b.live_session_restore(), AutoLoad::Ask);
+    drop(b);
+
+    // Restore both is remembered as Always
+    earlier_surfer_paused(&f);
+    let mut b = surfer(&f.sessions, None, Some(&f.store));
+    b.update(Message::CloseLiveSessionDialog {
+        control: true,
+        view: true,
+        do_not_ask_again: true,
+    });
+    assert_eq!(b.live_session_restore(), AutoLoad::Always);
+}
+
+#[test]
+fn starting_with_commands_or_a_state_file_offers_nothing() {
+    let _rt = runtime();
+    let f = fixture(&paused(0, Cause::Start, None));
+    earlier_surfer_paused(&f);
+    let start = |commands: Vec<String>, state_file: bool| {
+        let mut state = SystemState::new_default_config()
+            .unwrap()
+            .with_live_session_dir(Some(f.sessions.clone()));
+        if state_file {
+            state.user.state_file =
+                Some(Utf8PathBuf::from_path_buf(f.store.with_extension("ron")).unwrap());
+        }
+        state.with_params(StartupParams {
+            startup_commands: commands,
+            ..Default::default()
+        })
+    };
+    assert!(
+        start(vec!["show_about".into()], false)
+            .live_session_dialog
+            .is_none()
+    );
+    assert!(start(vec![], true).live_session_dialog.is_none());
+    assert!(start(vec![], false).live_session_dialog.is_some());
+}
+
+#[test]
+fn a_running_surfers_record_is_not_overwritten_by_a_watcher() {
+    let _rt = runtime();
+    let f = fixture(&paused(0, Cause::Start, None));
+    earlier_surfer_paused(&f);
+    // pid 1 (running) has the run under control
+    f.edit_record(|r| {
+        r.pid = 1;
+        r.pid_start = crate::live_session::proc_start(1).unwrap_or(0);
+    });
+    let mut b = surfer(&f.sessions, None, Some(&f.store));
+    assert!(b.live_session_dialog.is_none());
+    some_view(&mut b);
+    b.live_session_debounce_over();
+    b.live_session_tick(None);
+    b.update(Message::SimulationChanged);
+    b.live_session_on_exit();
+    let r = f.record().unwrap();
+    assert_eq!(r.pid, 1, "watching does not replace it");
+    assert_eq!(r.intent, LiveIntent::Paused { t: Some(120 * NS) });
+    // a command of ours is the one in force: our record then
+    b.update(Message::PauseSimulation);
+    assert_eq!(f.record().unwrap().pid, std::process::id());
+}
+
+#[test]
+fn a_record_of_a_surfer_on_another_host_is_left_alone() {
+    let _rt = runtime();
+    let f = fixture(&paused(0, Cause::Start, None));
+    earlier_surfer_paused(&f);
+    // (a shared home: its pid means nothing here)
+    f.edit_record(|r| r.surfer_host = "another-host".into());
+    let b = surfer(&f.sessions, None, Some(&f.store));
+    assert!(b.live_session_dialog.is_none());
+    drop(b);
+    assert!(
+        surfer(&f.sessions, None, None)
+            .live_session_dialog
+            .is_none()
+    );
+    assert_eq!(f.record().unwrap().surfer_host, "another-host");
+    // ... and its store, maybe on that host's disk, is not checked here
+    let gone = f.canonical().join("gone");
+    f.edit_record(|r| r.store = gone.clone());
+    surfer(&f.sessions, None, None);
+    assert!(read_record(&f.sessions, &gone).is_some());
 }

@@ -445,7 +445,12 @@ the last 24 h is still live, it says what happened ("paused at 2.48 ms
 (12 min ago). The run went on and is now at 4.10 ms.") and offers to
 pause again (or run until T again, if T is still ahead), to restore the
 view, both, or neither.  A finished run, a gone writer or a new run over
-the store gets the view only.  `live_session_restore = "Ask"` (default),
+the store gets the view only, and so does a run another controller gave a
+command since (a pause, hold, step or run-until: restoring ours would
+override it).  "Don't ask again" remembers Restore both (Always) or
+Neither (Never).  A Surfer that only watches a run does not overwrite the
+record of the Surfer controlling it, and records of a Surfer on another
+host (a shared home) are left alone.  `live_session_restore = "Ask"` (default),
 `"Always"` or `"Never"` in Surfer's config; the commands
 `restore_live_session` and `forget_live_session` act on demand.
 

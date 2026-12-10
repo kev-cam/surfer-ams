@@ -15,13 +15,20 @@
 //! - when: on every control command Surfer sends, on a status change
 //!   while the command in force is Surfer's, with the view (at most once
 //!   every 2 s while it changes) and on a clean exit.  Written to a
-//!   temporary file and renamed, so a crash leaves the old or the new one.
+//!   temporary file and renamed, so a crash leaves the old or the new one
+//!   (no fsync: a rename is enough for Surfer dying, and an fsync on the
+//!   UI thread can stall frames on a network home).  A record of another
+//!   Surfer still running (one controlling the run, while this one only
+//!   watches it) is not overwritten by one with no command in force.
 //!
 //! When a store is loaded and its record is of a Surfer that is no longer
 //! running, or when Surfer starts with no file and a run of the last 24 h
 //! is still live on this host, Surfer offers to restore the control state
 //! (pause again, or run until T again if T is still ahead), the view, both
-//! or neither, as `live_session_restore` says (Ask, Always, Never).
+//! or neither, as `live_session_restore` says (Ask, Always, Never).  The
+//! control state is not restored over another controller's command that
+//! is in force since.  Records of a Surfer on another host (a home shared
+//! between hosts) are neither offered nor removed here.
 use std::io::Write as _;
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
@@ -84,6 +91,9 @@ pub struct SessionRecord {
     /// The Surfer that wrote it, and its /proc start time (0: unknown)
     pub pid: u32,
     pub pid_start: u64,
+    /// The host that Surfer ran on (empty: this one)
+    #[serde(default)]
+    pub surfer_host: String,
     /// Unix time of the write, and since when `intent` has been in force
     pub wall: u64,
     pub since: u64,
@@ -272,7 +282,6 @@ pub fn write_record(dir: &Path, rec: &SessionRecord) -> std::io::Result<()> {
         .mode(0o600)
         .open(&tmp)?;
     f.write_all(text.as_bytes())?;
-    f.sync_all()?;
     drop(f);
     std::fs::rename(&tmp, &path).inspect_err(|_| {
         std::fs::remove_file(&tmp).ok();
@@ -324,8 +333,9 @@ pub fn sweep(dir: &Path, now: u64) {
         if path.extension().is_none_or(|x| x != RECORD_EXT) {
             continue;
         }
+        // (a store on another host's disk may not be seen from here)
         if let Some(r) = read_record_file(&path)
-            && (!r.store.exists() || now.saturating_sub(r.wall) > RECORD_MAX_AGE)
+            && ((is_local(&r) && !r.store.exists()) || now.saturating_sub(r.wall) > RECORD_MAX_AGE)
         {
             info!(
                 "Live sessions: removing the record of {}",
@@ -367,10 +377,39 @@ pub fn process_running(pid: u32, start: u64) -> bool {
     }
 }
 
+/// This host's name
+#[must_use]
+pub fn local_host() -> &'static str {
+    static HOST: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    HOST.get_or_init(|| {
+        let mut buf = [0u8; 256];
+        let r = unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len() - 1) };
+        if r != 0 {
+            return String::new();
+        }
+        let n = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+        String::from_utf8_lossy(&buf[..n]).into_owned()
+    })
+}
+
+/// Whether the Surfer of `rec` ran on this host (its pid means something
+/// here)
+fn is_local(rec: &SessionRecord) -> bool {
+    rec.surfer_host.is_empty() || rec.surfer_host == local_host()
+}
+
 /// Whether `rec` was written by this process
 fn written_by_us(rec: &SessionRecord) -> bool {
-    rec.pid == std::process::id()
+    is_local(rec)
+        && rec.pid == std::process::id()
         && (rec.pid_start == 0 || Some(rec.pid_start) == proc_start(rec.pid))
+}
+
+/// Whether the Surfer that wrote `rec` is gone: on this host, not this
+/// process, and no longer running.  (One on another host is taken as
+/// running: its pid cannot be checked from here.)
+fn surfer_gone(rec: &SessionRecord) -> bool {
+    is_local(rec) && !written_by_us(rec) && !process_running(rec.pid, rec.pid_start)
 }
 
 /// `t` writer units of `unit.0 x 10^unit.1` s as text in the largest unit
@@ -475,23 +514,39 @@ fn intent_of(s: &Status, me: i32, prev: &LiveIntent) -> LiveIntent {
     }
 }
 
+/// Whose command, other than ours (`me`) or the earlier Surfer's of
+/// `rec`, is in force now: `Some(Some(pid))` another controller's (one
+/// still there: its command did not lapse), `Some(None)` the writer's own
+/// pause (at start), None nobody else's
+fn others_in_force(rec: &SessionRecord, s: &Status, me: i32) -> Option<Option<i32>> {
+    let earlier = i32::try_from(rec.pid).ok().filter(|_| is_local(rec));
+    match s.by {
+        Some((p, _)) if p == me || Some(p) == earlier => None,
+        Some((p, _)) => (!s.lost).then_some(Some(p)),
+        None => (s.state == RunState::Paused).then_some(None),
+    }
+}
+
 /// What restoring the control state of `rec` would do now (None:
-/// nothing).  A run paused by someone else since is left as it is.
-fn control_restore(rec: &SessionRecord, s: &Status, now_t: u64) -> Option<ControlRestore> {
+/// nothing; `me`: our pid).  A command someone else gave since (a pause,
+/// hold, step, run or run-until) is left in force: commands replace one
+/// another, so restoring ours would override theirs.  A pause of the
+/// earlier Surfer still in place (its lease not yet seen to lapse) is
+/// taken over.
+fn control_restore(rec: &SessionRecord, s: &Status, now_t: u64, me: i32) -> Option<ControlRestore> {
     let live = matches!(
         s.state,
         RunState::Running | RunState::Pausing | RunState::Paused
     );
-    if !live || s.read_only || s.stopping {
+    if !live || s.read_only || s.stopping || others_in_force(rec, s, me).is_some() {
         return None;
     }
     match rec.intent {
         LiveIntent::Paused { .. } | LiveIntent::Steps { .. } => {
-            (s.can_pause && s.state != RunState::Paused).then_some(ControlRestore::Pause)
+            s.can_pause.then_some(ControlRestore::Pause)
         }
-        LiveIntent::RunUntil { t } => {
-            (s.can_until && t > now_t).then_some(ControlRestore::RunUntil(t))
-        }
+        LiveIntent::RunUntil { t } => (s.can_until && s.state != RunState::Paused && t > now_t)
+            .then_some(ControlRestore::RunUntil(t)),
         LiveIntent::Running | LiveIntent::Held { .. } | LiveIntent::None => None,
     }
 }
@@ -524,7 +579,8 @@ fn assess(rec: &SessionRecord, reach: &Reach) -> (Option<ControlRestore>, String
                 );
             }
             let now_t = run_time(&s, c.store());
-            let control = control_restore(rec, &s, now_t);
+            let me = std::process::id() as i32;
+            let control = control_restore(rec, &s, now_t, me);
             let ours_left = matches!(
                 rec.intent,
                 LiveIntent::Paused { .. } | LiveIntent::Steps { .. } | LiveIntent::RunUntil { .. }
@@ -551,6 +607,15 @@ fn assess(rec: &SessionRecord, reach: &Reach) -> (Option<ControlRestore>, String
             let past = match (rec.intent.clone(), control) {
                 (LiveIntent::RunUntil { t }, None) if t <= now_t && s.state != RunState::Closed => {
                     format!(" It is past {}.", fmt(t))
+                }
+                (_, None) if ours_left && s.state != RunState::Closed => {
+                    match others_in_force(rec, &s, me) {
+                        Some(Some(p)) => format!(
+                            " Another controller (pid {p}) has given the run a command since; \
+                             it stays in force."
+                        ),
+                        _ => String::new(),
+                    }
                 }
                 _ => String::new(),
             };
@@ -716,6 +781,14 @@ impl SystemState {
                 .map(|vp| (vp.left_edge_time(range), vp.right_edge_time(range)))
                 .collect()
         });
+        let store = canonical(live.store());
+        // (a record of another Surfer still running stays, unless a
+        // command of ours is in force: ours is the one in force then)
+        if self.live_session.intent == LiveIntent::None
+            && read_record(&dir, &store).is_some_and(|r| !written_by_us(&r) && !surfer_gone(&r))
+        {
+            return;
+        }
         let me = std::process::id();
         let now = now_wall();
         if self.live_session.since == 0 {
@@ -723,12 +796,13 @@ impl SystemState {
         }
         let rec = SessionRecord {
             version: RECORD_VERSION,
-            store: canonical(live.store()),
+            store,
             nonce: ctl.nonce(),
             writer_pid: s.pid,
             host: s.host.clone(),
             pid: me,
             pid_start: proc_start(me).unwrap_or(0),
+            surfer_host: local_host().to_string(),
             wall: now,
             since: self.live_session.since,
             unit: s.unit,
@@ -862,8 +936,7 @@ impl SystemState {
         let mut best: Option<(SessionRecord, Reach)> = None;
         for rec in list_records(dir) {
             if now.saturating_sub(rec.wall) > STARTUP_MAX_AGE
-                || written_by_us(&rec)
-                || process_running(rec.pid, rec.pid_start)
+                || !surfer_gone(&rec)
                 || !rec.store.exists()
                 || best.as_ref().is_some_and(|(b, _)| b.wall >= rec.wall)
             {
@@ -930,10 +1003,7 @@ impl SystemState {
         let Some(rec) = read_record(&dir, &store) else {
             return;
         };
-        if self.live_session.handled == Some(rec.key())
-            || written_by_us(&rec)
-            || process_running(rec.pid, rec.pid_start)
-        {
+        if self.live_session.handled == Some(rec.key()) || !surfer_gone(&rec) {
             return;
         }
         if let Some(offer) = make_offer(rec, &live.reach(), false, now_wall()) {
@@ -977,6 +1047,10 @@ impl SystemState {
     }
 
     /// The user's answer to the dialog
+    /// "Don't ask again" is taken for "Restore both" (or the one restore
+    /// offered) as Always, and for "Neither" as Never: Always restores all
+    /// that applies, so a part of it ("Control only", "View only") is not
+    /// remembered.
     pub(crate) fn live_session_answer(
         &mut self,
         control: bool,
@@ -984,17 +1058,25 @@ impl SystemState {
         do_not_ask_again: bool,
     ) {
         self.live_session_dialog = None;
+        let offer = self.live_session.offer.take();
         if do_not_ask_again {
-            let setting = AutoLoad::from_bool(control || view);
-            self.user.live_session_restore = Some(setting);
-            if let Some(path) = self.live_session.config_file.clone() {
-                match persist_config_value(&path, "live_session_restore", &setting.to_string()) {
-                    Ok(()) => info!("live_session_restore = \"{setting}\" in {}", path.display()),
-                    Err(e) => warn!("Cannot set live_session_restore in {}: {e}", path.display()),
+            let all = offer
+                .as_ref()
+                .is_none_or(|o| control == o.control.is_some() && view == o.view);
+            if control || view {
+                if all {
+                    self.live_session_remember(AutoLoad::Always);
+                } else {
+                    info!(
+                        "Live session: \"don't ask again\" is not taken with a part of the \
+                         restore (Always restores all that applies)"
+                    );
                 }
+            } else {
+                self.live_session_remember(AutoLoad::Never);
             }
         }
-        let Some(offer) = self.live_session.offer.take() else {
+        let Some(offer) = offer else {
             return;
         };
         if !control && !view {
@@ -1005,6 +1087,18 @@ impl SystemState {
             return;
         }
         self.live_session_apply(offer, control, view);
+    }
+
+    /// `live_session_restore` is `setting` from now on (this session, and
+    /// in the config file)
+    fn live_session_remember(&mut self, setting: AutoLoad) {
+        self.user.live_session_restore = Some(setting);
+        if let Some(path) = self.live_session.config_file.clone() {
+            match persist_config_value(&path, "live_session_restore", &setting.to_string()) {
+                Ok(()) => info!("live_session_restore = \"{setting}\" in {}", path.display()),
+                Err(e) => warn!("Cannot set live_session_restore in {}: {e}", path.display()),
+            }
+        }
     }
 
     /// Restores what was chosen of `offer`: at once if its store is on
@@ -1072,7 +1166,7 @@ impl SystemState {
             return false;
         }
         let now_t = run_time(&s, live.store());
-        match control_restore(rec, &s, now_t) {
+        match control_restore(rec, &s, now_t, std::process::id() as i32) {
             Some(ControlRestore::Pause) => {
                 info!("Live session: pausing the run again");
                 self.live_session_sent(LiveIntent::Paused { t: None });
@@ -1148,8 +1242,7 @@ impl SystemState {
             let now = now_wall();
             match self.svcd_live.clone() {
                 Some(live) => {
-                    let rec = read_record(&dir, &canonical(live.store()))
-                        .filter(|r| !written_by_us(r) && !process_running(r.pid, r.pid_start))?;
+                    let rec = read_record(&dir, &canonical(live.store())).filter(surfer_gone)?;
                     make_offer(rec, &live.reach(), false, now)
                 }
                 None if self.user.waves.is_none() => {
@@ -1272,6 +1365,7 @@ mod tests {
             host: "h".into(),
             pid: 1,
             pid_start: 0,
+            surfer_host: String::new(),
             wall: now_wall(),
             since: now_wall(),
             unit: (1, -15),

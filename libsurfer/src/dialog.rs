@@ -49,8 +49,9 @@ pub(crate) fn draw_live_session_dialog(
             ui.add_space(5.0);
             ui.checkbox(&mut do_not_ask_again, "Don't ask again")
                 .on_hover_text(
-                    "Sets live_session_restore in the config file: \"Always\" if you restore, \
-                     \"Never\" if not (restore_live_session still restores on demand)",
+                    "Sets live_session_restore in the config file: \"Always\" (restore all \
+                     that applies) if you restore, \"Never\" if not (restore_live_session \
+                     still restores on demand)",
                 );
             ui.add_space(14.0);
             ui.with_layout(Layout::right_to_left(Align::TOP), |ui| {
@@ -63,9 +64,16 @@ pub(crate) fn draw_live_session_dialog(
                 };
                 let mut buttons = vec![];
                 if dialog.can_control && dialog.can_view {
+                    // (Always restores both: a part is not remembered)
+                    let part = |ui: &mut egui::Ui, text| {
+                        ui.add_enabled(!do_not_ask_again, egui::Button::new(text))
+                            .on_disabled_hover_text(
+                                "\"Don't ask again\" remembers Restore both or Neither",
+                            )
+                    };
                     buttons.push((ui.button("Restore both"), close(true, true)));
-                    buttons.push((ui.button("Control only"), close(true, false)));
-                    buttons.push((ui.button("View only"), close(false, true)));
+                    buttons.push((part(ui, "Control only"), close(true, false)));
+                    buttons.push((part(ui, "View only"), close(false, true)));
                 } else if dialog.can_control {
                     buttons.push((ui.button("Restore control"), close(true, false)));
                 } else {
