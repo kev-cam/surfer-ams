@@ -264,6 +264,91 @@ reads from a store with those it reads from nvc's VCD of the same run
 and `svcd_store_from_nvc_as_vcd` render the two and must be the same
 picture.
 
+## Control channel
+
+A running simulation can be paused, stepped, run to a time, sealed and
+stopped from other processes on the same host, with `svcd` or (later)
+Surfer:
+
+    SVCD_PAUSE=start build/ctl_writer run.svcd 1000 --every 10 &   # a test writer
+    svcd step run.svcd 3          # three time steps
+    svcd run run.svcd --until 1us # to 1 us exactly (if the writer knows its next event)
+    svcd status run.svcd
+    svcd pause run.svcd --seal    # paused, and the open segment saved
+    svcd run run.svcd             # on to the end
+    svcd stop run.svcd            # or: end it now, store closed and whole
+
+A writer opts in with `svcd_writer_ctl_open()` after its schema and calls
+`svcd_writer_ctl_hold()` at the end of a time step when
+`svcd_ctl_pending()` says so (one relaxed load per step; nothing at all
+with `SVCD_CTL=0`).  `tests/ctl_writer.c` shows the whole protocol;
+nvc and the Verilator runtime are being wired up to it.
+
+**Files.**  The writer makes a 4 KiB page `control` in the store's key dir
+of the cache (`/dev/shm/svcd-UID/KEY`, or under `$SVCD_CACHE_DIR`; made for
+the page alone with `SVCD_CACHE=0`), mode 0644, and names it in
+`STORE/ctl`: `svcdctl1 NONCE HOST PID UID PAGE`.  Both go when the writer
+closes; a viewer that still has the page mapped reads `closed`.  The cache
+root and key dir must be directories of the writer's own (group and other
+write are cleared on them); otherwise the run goes on without a channel,
+after one warning.  A writer that died leaves its page, which is shown as
+`gone`, replaced by the next run of the store and removed by the cache's
+eviction like the rest of its files.
+
+**Paused at T** means: the thread that advances time is blocked at the end
+of step T; every record with time up to T is visible to readers (committed
+in the open segment, or saved); nothing after T has been computed.  A step
+is one settled nvc time step, or one Verilator dump that advances time.
+`svcd status` shows the time held (`t_hold`: the `--until` time itself when
+the writer knows nothing happens before its next event), the last step and
+the next event.  Times on the channel are in the writer's units (the page
+carries them); the CLI takes `102ns`, `1.5us` or raw units.
+
+A same-host viewer sees a pause without a seal (the commit has published
+T).  `--seal` on pause, step or run, or `svcd seal`, saves the open
+segment at once; with `SVCD_INTERVAL` set, or no live tail
+(`SVCD_CACHE=0`), every pause seals once by itself after 0.5 s, for
+readers that see only saved segments (other hosts).
+
+**Commands.**  Any process of the same user may send them (flock between
+controllers; the simulator never waits on one); the last one wins.
+Another user's run is shown read-only.  CLI commands never hold a lease,
+so a pause from the CLI stays until someone runs the simulation on.  A
+viewer's commands are leased: when the viewer dies, a pause it made is
+released within 100 ms, and a step or run-until it set no longer pauses
+(`svcd status --raw` shows `lost=1`).  A STOP ends the run gracefully (cause
+`stopped`); Ctrl-C while paused ends it within 100 ms, as without control
+(cause `interrupted`), for writers that pass their stop test to
+`svcd_writer_ctl_hold()`.
+
+    svcd status STORE [--raw]
+    svcd pause  STORE [--seal] [--timeout S] [--no-wait]   (default 10 s)
+    svcd step   STORE [N] [--seal] [--no-wait]
+    svcd run    STORE [--until T | --for D] [--seal] [--no-wait]  (or continue)
+    svcd seal   STORE
+    svcd stop   STORE [--no-wait]
+    svcd wait   STORE (--paused | --closed) [--timeout S]
+
+Exit status: 0 done, 1 error (also read-only, a command the writer
+cannot do, or a pause, step or run --until that another controller's
+command replaced before the run paused for it: "superseded by"), 2 usage, 3 not controllable (no channel, another host, writer
+gone), 4 the run finished first, 5 timeout.  A run on another host is not
+reached over the network; the CLI prints the `ssh HOST svcd ...` to use
+(the same command and arguments, with --seal for pause, step and run).
+`run --for D` counts from where the run is: the pause point, or while
+running the time the store has reached.
+
+**Environment.**  `SVCD_CTL=0`: no channel.  `SVCD_PAUSE=start`: pause
+after the first step; `SVCD_PAUSE=TIME`: run until TIME, then pause.
+`SVCD_RECORD`: for choosing what is recorded, not implemented yet (a
+warning).
+
+**Not controllable:** deferred Verilator tracing (`SVCD_DEFER=1`: dumps sit
+in worker blocks, so "paused at T" cannot be honoured; run with
+`SVCD_DEFER=0` for control) and the ldx preload for stock binaries.
+
+`tests/run-ctl.sh` checks all of this.
+
 ## Tests
 
 `tests/run-verilator.sh` runs Verilator's own tests that write VCD
@@ -280,6 +365,14 @@ comparison tool, hudson-trading/wavetools).
 (`test/regress`, option `wave`) with `--format=vcd` and with
 `--format=svcd` (256-byte segments), then requires every store to pass
 `svcd check` and its export to equal nvc's VCD (wavediff).
+
+`tests/run-ctl.sh` drives `tests/ctl_writer.c` (a controllable nvc-dialect
+writer) with the CLI: starting paused, step, run until (exact and in the
+past), a quiet step, pause and run, stop, leases, Ctrl-C, seals (asked
+for, and lazy with `SVCD_INTERVAL` or `SVCD_CACHE=0`), dead and stale
+writers, permissions, another host, eviction of a dead writer's page, a
+close while another thread is paused (`ctl_close_race.c`) and forked
+children.
 
 `tests/run-index.sh` starts a private Valkey (or Redis) on a unix socket
 and checks registration, segments announced by the savers, `find`,

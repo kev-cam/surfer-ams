@@ -9,6 +9,7 @@
 #include "svcd_index.h"
 
 #include <dirent.h>
+#include <errno.h>
 #include <sys/stat.h>
 #include <time.h>
 
@@ -29,6 +30,8 @@ static int usage(void)
             "       svcd find RUN TIME        (the segment of each slice holding TIME)\n"
             "       svcd find --failed [PREFIX]  (failed runs and how to open their waves)\n"
             "       svcd set RUN KEY=VALUE...\n"
+            "       svcd status STORE [--raw]   (a running simulation; see svcd help-control)\n"
+            "       svcd pause|step|run|continue|seal|stop|wait STORE ...\n"
             "       svcd version\n"
             "The index is at $SVCD_INDEX (unix:/path, host:port), or -x ADDR before the command.\n");
     return 2;
@@ -40,6 +43,497 @@ static svcd_store *open_store(const char *dir)
     svcd_store *s = svcd_store_open(dir, err, sizeof err);
     if (!s) fprintf(stderr, "%s\n", err);
     return s;
+}
+
+/*----------------------------------------------------------------------
+ * Control commands (README, Control channel): exit 0 target reached, 1
+ * error, 2 usage, 3 not controllable, 4 the run finished first, 5 timeout
+ */
+enum { CTL_EXIT_OK = 0, CTL_EXIT_ERR = 1, CTL_EXIT_USAGE = 2, CTL_EXIT_NOCTL = 3,
+       CTL_EXIT_FINISHED = 4, CTL_EXIT_TIMEOUT = 5 };
+
+static const char *ctl_state_name(uint32_t s)
+{
+    switch (s) {
+    case SVCD_CTL_RUNNING: return "running";
+    case SVCD_CTL_PAUSED: return "paused";
+    case SVCD_CTL_CLOSED: return "closed";
+    default: return "unknown";
+    }
+}
+
+static const char *ctl_cause_name(uint32_t c)
+{
+    switch (c) {
+    case SVCD_CTL_C_PAUSE: return "pause";
+    case SVCD_CTL_C_STEPS: return "steps";
+    case SVCD_CTL_C_UNTIL: return "until";
+    case SVCD_CTL_C_START: return "start";
+    case SVCD_CTL_C_FINISHED: return "finished";
+    case SVCD_CTL_C_STOPPED: return "stopped";
+    case SVCD_CTL_C_INTERRUPTED: return "interrupted";
+    case SVCD_CTL_C_FAILED: return "failed";
+    default: return "-";
+    }
+}
+
+static int64_t ctl_now_ns(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    return (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec;
+}
+
+static void ctl_fmt(const svcd_ctl_status *st, uint64_t t, char *buf, size_t n)
+{
+    svcd_time_format(t, st->time_mul, st->time_exp, buf, n);
+}
+
+static void ctl_comm(int32_t pid, char *buf, size_t n)
+{
+    char path[64];
+    snprintf(path, sizeof path, "/proc/%ld/comm", (long)pid);
+    FILE *f = fopen(path, "r");
+    buf[0] = 0;
+    if (f) {
+        if (!fgets(buf, (int)n, f)) buf[0] = 0;
+        fclose(f);
+    }
+    buf[strcspn(buf, "\n")] = 0;
+}
+
+/* A running writer publishes its status on transitions only: how far it
+ * has got is in the store (the open segment's t_last, or the last
+ * segment's end) */
+static void ctl_reached(const char *store, svcd_ctl_status *st)
+{
+    if (st->state != SVCD_CTL_RUNNING) return;
+    char err[512];
+    svcd_store *s = svcd_store_open(store, err, sizeof err);
+    if (!s) return;
+    uint64_t seq, c, t = 0;
+    size_t n = svcd_store_nsegs(s);
+    if (svcd_store_tail_at(s, &seq, &c, &t) != 0) t = n ? svcd_store_seg(s, n - 1)->t_last : 0;
+    if (t > st->t) st->t = t;
+    svcd_store_close(s);
+}
+
+/* The one-line summary: "paused at 102 ns (until; last step 100 ns, next
+ * event 105 ns)", "running (reached 1.204 ms); nvc pid 4242 on HOST",
+ * "finished at 2 ms (stopped)".  short_form: no detail. */
+static void ctl_line(const svcd_ctl_status *st, int short_form, char *out, size_t n)
+{
+    char a[48], b[48], c[48];
+    if (st->state == SVCD_CTL_PAUSED) {
+        ctl_fmt(st, st->t_hold, a, sizeof a);
+        if (short_form) {
+            snprintf(out, n, "paused at %s", a);
+            return;
+        }
+        ctl_fmt(st, st->t, b, sizeof b);
+        ctl_fmt(st, st->t_next, c, sizeof c);
+        int last = st->t_hold != st->t, next = st->t_next != SVCD_T_UNKNOWN;
+        snprintf(out, n, "paused at %s (%s%s%s%s%s%s)", a, ctl_cause_name(st->cause),
+                 last ? "; last step " : "", last ? b : "",
+                 next ? (last ? ", next event " : "; next event ") : "", next ? c : "", "");
+    } else if (st->state == SVCD_CTL_RUNNING) {
+        ctl_fmt(st, st->t, a, sizeof a);
+        if (short_form) {
+            snprintf(out, n, "running (reached %s)", a);
+            return;
+        }
+        char extra[128] = "";
+        if (st->steps_left)
+            snprintf(extra, sizeof extra, ", %llu step%s left", (unsigned long long)st->steps_left,
+                     st->steps_left == 1 ? "" : "s");
+        else if (st->until != SVCD_T_UNKNOWN) {
+            ctl_fmt(st, st->until, b, sizeof b);
+            snprintf(extra, sizeof extra, ", until %s", b);
+        }
+        if (st->st_flags & SVCD_CTL_SF_STOPPING)
+            snprintf(extra + strlen(extra), sizeof extra - strlen(extra), ", stopping");
+        snprintf(out, n, "running (reached %s%s); %s pid %ld on %s%s", a, extra,
+                 st->dialect[0] ? st->dialect : "writer", (long)st->pid, st->host,
+                 (st->st_flags & SVCD_CTL_SF_LOST) ? "; the viewer that paused it is gone" : "");
+    } else if (st->state == SVCD_CTL_CLOSED) {
+        ctl_fmt(st, st->t, a, sizeof a);
+        if (st->cause == SVCD_CTL_C_FINISHED || short_form)
+            snprintf(out, n, "finished at %s", a);
+        else
+            snprintf(out, n, "finished at %s (%s)", a, ctl_cause_name(st->cause));
+    } else {
+        snprintf(out, n, "starting");
+    }
+}
+
+static void ctl_print_raw(const svcd_ctl_status *st)
+{
+    char tn[32], un[32];
+    if (st->t_next == SVCD_T_UNKNOWN) snprintf(tn, sizeof tn, "-");
+    else snprintf(tn, sizeof tn, "%llu", (unsigned long long)st->t_next);
+    if (st->until == SVCD_T_UNKNOWN) snprintf(un, sizeof un, "-");
+    else snprintf(un, sizeof un, "%llu", (unsigned long long)st->until);
+    char unit[32];
+    if (st->time_mul == 1) snprintf(unit, sizeof unit, "1e%d", (int)st->time_exp);
+    else snprintf(unit, sizeof unit, "%ue%d", (unsigned)st->time_mul, (int)st->time_exp);
+    printf("state=%s cause=%s t=%llu t_hold=%llu t_next=%s unit=%s pid=%ld host=%s by=%ld "
+           "lease=%d recorded=%u/%u pending=%u seq=%llu lost=%d steps_left=%llu until=%s\n",
+           ctl_state_name(st->state), ctl_cause_name(st->cause), (unsigned long long)st->t,
+           (unsigned long long)st->t_hold, tn, unit, (long)st->pid, st->host, (long)st->by_pid,
+           (st->by_flags & SVCD_CTL_F_LEASE) ? 1 : 0, st->nunits, st->nunits, st->pending,
+           (unsigned long long)st->seq, (st->st_flags & SVCD_CTL_SF_LOST) ? 1 : 0,
+           (unsigned long long)st->steps_left, un);
+}
+
+static void ctl_print_human(const svcd_ctl_status *st)
+{
+    char line[512];
+    ctl_line(st, 0, line, sizeof line);
+    printf("%s\n", line);
+    if (st->state != SVCD_CTL_PAUSED) return;
+    char who[160], comm[32];
+    long ago = (long)((ctl_now_ns() - st->changed_ns) / 1000000000LL);
+    if (ago < 0) ago = 0;
+    if (st->by_pid > 0) {
+        ctl_comm(st->by_pid, comm, sizeof comm);
+        /* the sender's name while it lives (a CLI has usually exited) */
+        snprintf(who, sizeof who, "paused by %s%spid %ld %ld s ago", comm, comm[0] ? " " : "",
+                 (long)st->by_pid, ago);
+    } else {
+        snprintf(who, sizeof who, "paused by SVCD_PAUSE %ld s ago", ago);
+    }
+    char hold[96];
+    if (st->by_pid > 0 && (st->by_flags & SVCD_CTL_F_LEASE))
+        snprintf(hold, sizeof hold, "resumes when pid %ld exits", (long)st->by_pid);
+    else
+        snprintf(hold, sizeof hold, "stays paused until `svcd run`");
+    printf("  %s pid %ld on %s; %s; %s\n", st->dialect[0] ? st->dialect : "writer", (long)st->pid,
+           st->host, who, hold);
+}
+
+/* s quoted for a POSIX shell when it needs it */
+static void ctl_put_word(FILE *f, const char *s)
+{
+    int plain = *s != 0;
+    for (const char *q = s; *q && plain; ++q)
+        plain = (*q >= 'a' && *q <= 'z') || (*q >= 'A' && *q <= 'Z') || (*q >= '0' && *q <= '9')
+                || strchr("/._-+=:,@%", *q);
+    if (plain) {
+        fputs(s, f);
+        return;
+    }
+    fputc('\'', f);
+    for (const char *q = s; *q; ++q) {
+        if (*q == '\'') fputs("'\\''", f);
+        else fputc(*q, f);
+    }
+    fputc('\'', f);
+}
+
+/* "not controllable: ..." for a store that has no usable channel.  For a
+ * run on another host, the command to paste: the same command and
+ * arguments with the absolute store path, plus --seal for pause, step and
+ * run (argv[0] the command, argv[1] the store). */
+static int ctl_not_controllable(const char *store, int why, const char *err, int argc,
+                                char **argv, int seal, FILE *f)
+{
+    if (why == SVCD_CTL_REMOTE) {
+        svcd_ctl_where w;
+        char abs[4096];
+        if (!realpath(store, abs)) snprintf(abs, sizeof abs, "%s", store);
+        if (svcd_ctl_where_of(store, &w) == 0) {
+            const char *cmd = argv[0];
+            int run_cmd = !strcmp(cmd, "pause") || !strcmp(cmd, "step") || !strcmp(cmd, "run")
+                          || !strcmp(cmd, "continue");
+            fprintf(f, "not controllable: the run is on host %s (pid %ld): ssh ", w.host,
+                    (long)w.pid);
+            ctl_put_word(f, w.host);
+            fprintf(f, " svcd %s ", cmd);
+            ctl_put_word(f, abs);
+            for (int i = 2; i < argc; ++i) {
+                fputc(' ', f);
+                ctl_put_word(f, argv[i]);
+            }
+            fprintf(f, "%s\n", run_cmd && !seal ? " --seal" : "");
+            return CTL_EXIT_NOCTL;
+        }
+    }
+    fprintf(f, "not controllable: %s\n", err);
+    return CTL_EXIT_NOCTL;
+}
+
+static int ctl_send_failed(const char *store, const char *what)
+{
+    if (errno == EROFS)
+        fprintf(stderr, "svcd: %s: the run belongs to another user (read-only)\n", store);
+    else if (errno == ENOTSUP)
+        fprintf(stderr, "svcd: %s: this writer cannot %s\n", store, what);
+    else
+        fprintf(stderr, "svcd: %s: %s: %s\n", store, what, strerror(errno));
+    return CTL_EXIT_ERR;
+}
+
+/* After a wait that did not reach its target: the run ended or went */
+static int ctl_ended(svcd_ctl *c, const char *store)
+{
+    svcd_ctl_status st;
+    svcd_ctl_status_get(c, &st);
+    if (st.state == SVCD_CTL_CLOSED) {
+        char line[512];
+        ctl_line(&st, 0, line, sizeof line);
+        printf("%s\n", line);
+        return CTL_EXIT_FINISHED;
+    }
+    fprintf(stderr, "svcd: %s: the writer (pid %ld) is gone; the store was never closed\n", store,
+            (long)st.pid);
+    return CTL_EXIT_NOCTL;
+}
+
+/* After svcd_ctl_wait() returned 2: another controller's command
+ * replaced ours before the run paused for it */
+static int ctl_superseded(svcd_ctl *c, const char *store, const char *what)
+{
+    svcd_ctl_status st;
+    svcd_ctl_status_get(c, &st);
+    char comm[32] = "", line[512];
+    if (st.by_pid > 0) ctl_comm(st.by_pid, comm, sizeof comm);
+    ctl_reached(store, &st);
+    ctl_line(&st, 1, line, sizeof line);
+    fprintf(stderr, "svcd: %s: the %s was superseded by %s%spid %ld's command (%s)\n", store,
+            what, comm, comm[0] ? " " : "", (long)st.by_pid, line);
+    return CTL_EXIT_ERR;
+}
+
+static int ctl_usage(void)
+{
+    fprintf(stderr,
+            "usage: svcd status STORE [--raw]\n"
+            "       svcd pause  STORE [--seal] [--timeout S] [--no-wait]\n"
+            "       svcd step   STORE [N] [--seal] [--no-wait]\n"
+            "       svcd run    STORE [--until T | --for D] [--seal] [--no-wait]  (or continue)\n"
+            "       svcd seal   STORE\n"
+            "       svcd stop   STORE [--no-wait]\n"
+            "       svcd wait   STORE (--paused | --closed) [--timeout S]\n"
+            "Times: 102ns, 1.5us, or a whole number of the writer's units.\n");
+    return CTL_EXIT_USAGE;
+}
+
+static int is_ctl_cmd(const char *s)
+{
+    return !strcmp(s, "status") || !strcmp(s, "pause") || !strcmp(s, "step") || !strcmp(s, "run")
+           || !strcmp(s, "continue") || !strcmp(s, "seal") || !strcmp(s, "stop")
+           || !strcmp(s, "wait");
+}
+
+static int ctl_main(int argc, char **argv)
+{
+    const char *cmd = argv[0];
+    if (argc < 2 || argv[1][0] == '-') return ctl_usage();
+    const char *store = argv[1];
+    int raw = 0, seal = 0, nowait = 0, wpaused = 0, wclosed = 0;
+    double timeout_s = -1;
+    const char *until_s = NULL, *for_s = NULL;
+    uint64_t nsteps = 1;
+    int have_n = 0;
+    for (int i = 2; i < argc; ++i) {
+        const char *a = argv[i];
+        if (!strcmp(cmd, "status") && !strcmp(a, "--raw")) raw = 1;
+        else if (!strcmp(a, "--seal") && (!strcmp(cmd, "pause") || !strcmp(cmd, "step")
+                                          || !strcmp(cmd, "run") || !strcmp(cmd, "continue")))
+            seal = 1;
+        else if (!strcmp(a, "--no-wait") && strcmp(cmd, "status") && strcmp(cmd, "seal")
+                 && strcmp(cmd, "wait"))
+            nowait = 1;
+        else if (!strcmp(a, "--timeout") && i + 1 < argc
+                 && (!strcmp(cmd, "pause") || !strcmp(cmd, "wait"))) {
+            char *end;
+            timeout_s = strtod(argv[++i], &end);
+            if (*end || timeout_s < 0) return ctl_usage();
+        } else if (!strcmp(cmd, "wait") && !strcmp(a, "--paused")) wpaused = 1;
+        else if (!strcmp(cmd, "wait") && !strcmp(a, "--closed")) wclosed = 1;
+        else if ((!strcmp(cmd, "run") || !strcmp(cmd, "continue")) && !strcmp(a, "--until")
+                 && i + 1 < argc && !for_s)
+            until_s = argv[++i];
+        else if ((!strcmp(cmd, "run") || !strcmp(cmd, "continue")) && !strcmp(a, "--for")
+                 && i + 1 < argc && !until_s)
+            for_s = argv[++i];
+        else if (!strcmp(cmd, "step") && !have_n && a[0] >= '0' && a[0] <= '9') {
+            char *end;
+            nsteps = strtoull(a, &end, 10);
+            if (*end || !nsteps) return ctl_usage();
+            have_n = 1;
+        } else
+            return ctl_usage();
+    }
+    if (!strcmp(cmd, "wait") && wpaused + wclosed != 1) return ctl_usage();
+    FILE *nf = !strcmp(cmd, "status") ? stdout : stderr;
+
+    int why = 0;
+    char err[1024] = "";
+    svcd_ctl *c = svcd_ctl_open(store, &why, err, sizeof err);
+    if (!c) return ctl_not_controllable(store, why, err, argc, argv, seal, nf);
+
+    int rc = CTL_EXIT_OK;
+    svcd_ctl_status st;
+    svcd_ctl_status_get(c, &st);
+    char line[512];
+    const uint32_t flags = seal ? SVCD_CTL_F_SEAL : 0;
+    uint32_t seq = 0;
+
+    if (!strcmp(cmd, "status")) {
+        if (raw) ctl_print_raw(&st);
+        else {
+            ctl_reached(store, &st);
+            ctl_print_human(&st);
+        }
+    } else if (!strcmp(cmd, "pause")) {
+        if (svcd_ctl_send(c, SVCD_CTL_PAUSE, 0, flags, &seq)) rc = ctl_send_failed(store, "pause");
+        else if (nowait) printf("pause requested\n");
+        else {
+            if (timeout_s < 0) timeout_s = 10;
+            int r = svcd_ctl_wait(c, SVCD_CTL_W_PAUSED, seq, (int)(timeout_s * 1000));
+            if (r == 0) {
+                svcd_ctl_status_get(c, &st);
+                ctl_line(&st, 0, line, sizeof line);
+                printf("%s\n", line);
+            } else if (r == 1) {
+                printf("pause requested; the simulation has not finished a time step in %g s\n",
+                       timeout_s);
+                rc = CTL_EXIT_TIMEOUT;
+            } else if (r == 2)
+                rc = ctl_superseded(c, store, "pause");
+            else
+                rc = ctl_ended(c, store);
+        }
+    } else if (!strcmp(cmd, "step")) {
+        if (svcd_ctl_send(c, SVCD_CTL_STEP, nsteps, flags, &seq)) rc = ctl_send_failed(store, "step");
+        else if (nowait) printf("step requested\n");
+        else {
+            int r = svcd_ctl_wait(c, SVCD_CTL_W_PAUSED, seq, -1);
+            if (r == 0) {
+                svcd_ctl_status_get(c, &st);
+                ctl_line(&st, 0, line, sizeof line);
+                printf("%s\n", line);
+            } else if (r == 2)
+                rc = ctl_superseded(c, store, "step");
+            else
+                rc = ctl_ended(c, store);
+        }
+    } else if (!strcmp(cmd, "run") || !strcmp(cmd, "continue")) {
+        if (until_s || for_s) {
+            uint64_t t;
+            if (svcd_time_parse(until_s ? until_s : for_s, st.time_mul, st.time_exp, &t)) {
+                char unit[48];
+                ctl_fmt(&st, 1, unit, sizeof unit);
+                fprintf(stderr, "svcd: '%s' is not a time in whole writer units (%s)\n",
+                        until_s ? until_s : for_s, unit);
+                rc = CTL_EXIT_ERR;
+            } else {
+                if (for_s) {
+                    /* While running, the page's t is the last transition's:
+                     * count from what the store has reached */
+                    if (st.state == SVCD_CTL_RUNNING) ctl_reached(store, &st);
+                    const uint64_t base = st.state == SVCD_CTL_PAUSED ? st.t_hold : st.t;
+                    t = base + t < base ? SVCD_T_UNKNOWN - 1 : base + t;
+                }
+                if (svcd_ctl_send(c, SVCD_CTL_UNTIL, t, flags, &seq))
+                    rc = ctl_send_failed(store, "run until a time");
+                else if (nowait) printf("run until requested\n");
+                else {
+                    int r = svcd_ctl_wait(c, SVCD_CTL_W_PAUSED, seq, -1);
+                    if (r == 0) {
+                        svcd_ctl_status_get(c, &st);
+                        if (st.t_hold > t) {
+                            char a[48], b[48];
+                            ctl_fmt(&st, st.t_hold, a, sizeof a);
+                            ctl_fmt(&st, t, b, sizeof b);
+                            printf("paused at %s (already past %s)\n", a, b);
+                        } else {
+                            ctl_line(&st, 0, line, sizeof line);
+                            printf("%s\n", line);
+                        }
+                    } else if (r == 2)
+                        rc = ctl_superseded(c, store, "run until a time");
+                    else
+                        rc = ctl_ended(c, store);
+                }
+            }
+        } else if (svcd_ctl_send(c, SVCD_CTL_RUN, 0, flags, &seq))
+            rc = ctl_send_failed(store, "run");
+        else if (nowait) printf("run requested\n");
+        else {
+            int r = svcd_ctl_wait(c, SVCD_CTL_W_ACK, seq, 5000);
+            if (r == 0) {
+                svcd_ctl_status_get(c, &st);
+                ctl_reached(store, &st);
+                ctl_line(&st, 0, line, sizeof line);
+                printf("%s\n", line);
+            } else if (r == 1) {
+                printf("run requested; the simulation has not taken it in within 5 s\n");
+                rc = CTL_EXIT_TIMEOUT;
+            } else
+                rc = ctl_ended(c, store);
+        }
+    } else if (!strcmp(cmd, "seal")) {
+        if (svcd_ctl_seal(c, &seq)) rc = ctl_send_failed(store, "seal");
+        else {
+            int r = svcd_ctl_wait(c, SVCD_CTL_W_SEALED, seq, 5000);
+            if (r == 0) {
+                svcd_ctl_status_get(c, &st);
+                char a[48];
+                ctl_fmt(&st, st.t, a, sizeof a);
+                printf("sealed at %s\n", a);
+            } else if (r == 1) {
+                printf("seal requested; the simulation has not finished a time step in 5 s\n");
+                rc = CTL_EXIT_TIMEOUT;
+            } else
+                rc = ctl_ended(c, store);
+        }
+    } else if (!strcmp(cmd, "stop")) {
+        if (svcd_ctl_send(c, SVCD_CTL_STOP, 0, 0, &seq)) rc = ctl_send_failed(store, "stop");
+        else if (nowait) printf("stop requested\n");
+        else if (svcd_ctl_wait(c, SVCD_CTL_W_CLOSED, 0, -1) == 0) {
+            svcd_ctl_status_get(c, &st);
+            ctl_line(&st, 0, line, sizeof line);
+            printf("%s\n", line);
+        } else
+            rc = ctl_ended(c, store);
+    } else if (!strcmp(cmd, "wait")) {
+        int ms = timeout_s < 0 ? -1 : (int)(timeout_s * 1000);
+        int r;
+        if (wpaused) {
+            /* Paused after whatever command is in force; one that a newer
+             * command replaces before it pauses is followed by that one */
+            struct timespec t0, t1;
+            clock_gettime(CLOCK_MONOTONIC, &t0);
+            uint32_t want = st.cmd_seq;
+            for (;;) {
+                int left = ms;
+                if (ms >= 0) {
+                    clock_gettime(CLOCK_MONOTONIC, &t1);
+                    long el = (long)(t1.tv_sec - t0.tv_sec) * 1000
+                              + (t1.tv_nsec - t0.tv_nsec) / 1000000;
+                    left = el >= ms ? 0 : (int)(ms - el);
+                }
+                r = svcd_ctl_wait(c, SVCD_CTL_W_PAUSED, want, left);
+                if (r != 2) break;
+                svcd_ctl_status_get(c, &st);
+                want = st.cmd_seq;
+            }
+        } else
+            r = svcd_ctl_wait(c, SVCD_CTL_W_CLOSED, 0, ms);
+        if (r == 0) {
+            svcd_ctl_status_get(c, &st);
+            ctl_line(&st, 0, line, sizeof line);
+            printf("%s\n", line);
+        } else if (r == 1) {
+            printf("still %s after %g s\n", ctl_state_name(st.state), timeout_s);
+            rc = CTL_EXIT_TIMEOUT;
+        } else
+            rc = ctl_ended(c, store);
+    }
+    svcd_ctl_close(c);
+    return rc;
 }
 
 /*----------------------------------------------------------------------
@@ -462,6 +956,11 @@ int main(int argc, char **argv)
             return index_main(addr, argc - a, argv + a);
         if (a != 1) return usage();
     }
+    if (argc >= 2 && !strcmp(argv[1], "help-control")) {
+        ctl_usage();
+        return 0;
+    }
+    if (argc >= 2 && is_ctl_cmd(argv[1])) return ctl_main(argc - 1, argv + 1);
     if (argc < 3) return usage();
     const char *cmd = argv[1], *dir = argv[2];
     char err[512] = "";
@@ -508,6 +1007,19 @@ int main(int argc, char **argv)
             else
                 fprintf(stderr, "%s\n", err);
         }
+        {
+            int why;
+            svcd_ctl *c = svcd_ctl_open(dir, &why, NULL, 0);
+            if (c) {
+                svcd_ctl_status st;
+                char line[512];
+                svcd_ctl_status_get(c, &st);
+                ctl_reached(dir, &st);
+                ctl_line(&st, 1, line, sizeof line);
+                printf("control   %s\n", line);
+                svcd_ctl_close(c);
+            }
+        }
     } else if (!strcmp(cmd, "cache")) {
         size_t n = svcd_store_nsegs(s);
         uint64_t bytes = 0;
@@ -536,9 +1048,13 @@ int main(int argc, char **argv)
         const volatile uint32_t *state;
         svcd_view *v;
         if (svcd_store_map_open(s, &seq, &log, &cap, &committed, &state, &v) == 0) {
-            printf("open      segment %llu, %llu bytes committed (%s)\n", (unsigned long long)seq,
-                   (unsigned long long)*committed, *state == 1 ? "open" : "saving");
+            const int open = *state == 1;
             svcd_view_release(v);
+            uint64_t c = 0, t_last = 0;
+            if (svcd_store_tail_at(s, &seq, &c, &t_last) == 0)
+                printf("open      segment %llu, %llu bytes committed through t %llu (%s)\n",
+                       (unsigned long long)seq, (unsigned long long)c,
+                       (unsigned long long)t_last, open ? "open" : "saving");
         }
     } else if (!strcmp(cmd, "check")) {
         rc = svcd_store_check(s, err, sizeof err);
