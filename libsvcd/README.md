@@ -333,6 +333,7 @@ while running is `interrupted` too); otherwise the end is `finished`.
     svcd seal   STORE
     svcd stop   STORE [--no-wait]
     svcd wait   STORE (--paused | --closed) [--timeout S]
+    svcd select STORE [+GLOB | -GLOB | +all | -all | --all | --none]... [--list] [--no-wait]
 
 Exit status: 0 done, 1 error (also read-only, a command the writer
 cannot do, or a pause, step or run --until that another controller's
@@ -349,8 +350,55 @@ saved segment's end, when that is later).
 
 **Environment.**  `SVCD_CTL=0`: no channel.  `SVCD_PAUSE=start`: pause
 after the first step; `SVCD_PAUSE=TIME`: run until TIME, then pause.
-`SVCD_RECORD`: for choosing what is recorded, not implemented yet (a
-warning).
+`SVCD_RECORD=none`: start with nothing recorded (see below; `all`, the
+default, is accepted too; anything else, or `none` for a writer that
+cannot select or without a channel, e.g. with `SVCD_CTL=0`, is a warning
+and ignored: every variable is recorded).
+
+**Selecting what is recorded.**  A writer that can change what it
+records (nvc; not the Verilator runtime) lets controllers switch each
+variable it declared at the start on and off while the run is live:
+
+    svcd select run.svcd -'top.cpu.*' +top.cpu.pc   # in order: the last one wins
+    svcd select run.svcd -cnt                       # a name without a dot: the last name
+    svcd select run.svcd --all --list               # everything again; + recorded, - not
+    svcd status run.svcd                            # "recording 118 of 3400 variables (since 96 ns)"
+
+Globs are `fnmatch` patterns on the dotted paths of the store's header
+(`*` crosses dots); a path's trailing bit range is optional (`*.cnt`
+matches `t1.u.cnt[7:0]`).  An alias (one signal in several scopes) is one
+variable: selecting it changes every alias.  The change applies at the
+end of the step under way, or at once while paused; `select` waits for it
+(5 s) and prints what is recorded.  `status --raw` has
+`recorded=N/M`.  What is not recorded reads as the VCD unknown, from the
+step after it was selected out until it is selected back (then its value
+at that step is recorded): `x`, `bxx..x` for vectors, `rnan` for reals, an
+empty string for strings, in `svcd export-vcd` and in Surfer alike.  A
+real X looks the same.  `svcd info` counts the spans (`not recorded: N
+spans`); stores that never select anything out are byte for byte what
+they were.  `SVCD_RECORD=none` records every variable's value at the
+first step only (so "declare broadly, record narrowly" costs keyframes
+that cover every declared variable, but nothing per step).
+
+For writers: open the channel with `SVCD_CTL_CAP_SELECT` and `nunits`
+(the number of variables) in `svcd_ctl_opts`.  `svcd_writer_ctl_hold()`
+then returns `SVCD_HOLD_SELECT` when the selection changes (and, with
+`SVCD_RECORD=none`, at the first step): read the wanted bitmap with
+`svcd_writer_ctl_want()`, stop recording the variables turned off (their
+`SVCD_NVC_M_OFF` record is written at the end of the next step, after a
+TIME record: they are exact through the step they were turned off at;
+turned back on before that, nothing is written), record the current value
+of those turned on, commit through the step, call
+`svcd_writer_ctl_selected()` and hold again.  A keyframe made while a
+variable's M_OFF is in force carries the off-bitmap.  `svcd.h` and
+`svcd_nvc.h` have the details; `tests/ctl_writer.c --select` is the
+reference (nvc's `wave.c` does the same with its taps).  Controllers:
+`svcd_ctl_select()`, `svcd_ctl_select_all()`, `svcd_ctl_select_masks()`,
+`svcd_ctl_wanted()`, `svcd_ctl_recorded()`, and
+`svcd_ctl_wait(SVCD_CTL_W_SELECTED)`; from Rust, `Control::select`,
+`Control::recorded` and `Snapshot::var_of_signal` (a viewer's signal to
+the store variable).  Only variables declared at the start can be
+selected (`--include`/`--exclude`/`--dump-scope` in nvc).
 
 **Verilator.**  The drop-in runtime opens the channel when it starts a
 store (in-process tracing), with the trace resolution as its unit.  A
@@ -418,7 +466,15 @@ past), a quiet step, pause and run, stop, leases, Ctrl-C, seals (asked
 for, and lazy with `SVCD_INTERVAL` or `SVCD_CACHE=0`), dead and stale
 writers, permissions, another host, eviction of a dead writer's page, a
 close while another thread is paused (`ctl_close_race.c`) and forked
-children.
+children; and selecting what is recorded (`--select`): variables selected
+out and back while paused, across seals (long keyframes), a continuation
+segment after a seal while paused (also of the step that turned the
+variable off, several in a row, and still in the open segment), and
+`SVCD_RECORD=none`, each export compared with one made from an
+uncontrolled run, and replayed segment by segment (`tests/nvc_parts.c`,
+as Surfer does) to the same as whole.
+`tests/make-select-fixture.sh` remakes `rust/tests/data/select.svcd`, the
+store the Rust tests read unknown spans from.
 
 `tests/run-vlt-ctl.sh` builds a small model with its own main loop against
 the drop-in and drives it with the CLI: starting paused, step (the dump

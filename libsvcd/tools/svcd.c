@@ -10,6 +10,7 @@
 
 #include <dirent.h>
 #include <errno.h>
+#include <fnmatch.h>
 #include <sys/stat.h>
 #include <time.h>
 
@@ -31,7 +32,7 @@ static int usage(void)
             "       svcd find --failed [PREFIX]  (failed runs and how to open their waves)\n"
             "       svcd set RUN KEY=VALUE...\n"
             "       svcd status STORE [--raw]   (a running simulation; see svcd help-control)\n"
-            "       svcd pause|step|run|continue|seal|stop|wait STORE ...\n"
+            "       svcd pause|step|run|continue|seal|stop|wait|select STORE ...\n"
             "       svcd version\n"
             "The index is at $SVCD_INDEX (unix:/path, host:port), or -x ADDR before the command.\n");
     return 2;
@@ -166,8 +167,9 @@ static void ctl_line(const svcd_ctl_status *st, int short_form, char *out, size_
     }
 }
 
-/* reached: as the human status's time (ctl_reached); t stays the page's */
-static void ctl_print_raw(const char *store, const svcd_ctl_status *st)
+/* reached: as the human status's time (ctl_reached); t stays the page's.
+ * nrec: units recorded now */
+static void ctl_print_raw(const char *store, const svcd_ctl_status *st, uint32_t nrec)
 {
     svcd_ctl_status r = *st;
     ctl_reached(store, &r);
@@ -184,16 +186,31 @@ static void ctl_print_raw(const char *store, const svcd_ctl_status *st)
            "reached=%llu\n",
            ctl_state_name(st->state), ctl_cause_name(st->cause), (unsigned long long)st->t,
            (unsigned long long)st->t_hold, tn, unit, (long)st->pid, st->host, (long)st->by_pid,
-           (st->by_flags & SVCD_CTL_F_LEASE) ? 1 : 0, st->nunits, st->nunits, st->pending,
+           (st->by_flags & SVCD_CTL_F_LEASE) ? 1 : 0, nrec, st->nunits, st->pending,
            (unsigned long long)st->seq, (st->st_flags & SVCD_CTL_SF_LOST) ? 1 : 0,
            (unsigned long long)st->steps_left, un, (unsigned long long)r.t);
 }
 
-static void ctl_print_human(const svcd_ctl_status *st)
+/* "recording 118 of 3400 variables (since 96 ns)" */
+static void ctl_recording(const svcd_ctl_status *st, uint32_t nrec, const char *indent)
+{
+    if (!st->nunits) return;
+    char since[64] = "";
+    if (st->sel_t != SVCD_T_UNKNOWN) {
+        char a[48];
+        ctl_fmt(st, st->sel_t, a, sizeof a);
+        snprintf(since, sizeof since, " (since %s)", a);
+    }
+    printf("%srecording %u of %u variable%s%s\n", indent, nrec, st->nunits,
+           st->nunits == 1 ? "" : "s", since);
+}
+
+static void ctl_print_human(const svcd_ctl_status *st, uint32_t nrec)
 {
     char line[512];
     ctl_line(st, 0, line, sizeof line);
     printf("%s\n", line);
+    if (st->state == SVCD_CTL_RUNNING) ctl_recording(st, nrec, "  ");
     if (st->state != SVCD_CTL_PAUSED) return;
     char who[160], comm[32];
     long ago = (long)((ctl_now_ns() - st->changed_ns) / 1000000000LL);
@@ -213,6 +230,7 @@ static void ctl_print_human(const svcd_ctl_status *st)
         snprintf(hold, sizeof hold, "stays paused until `svcd run`");
     printf("  %s pid %ld on %s; %s; %s\n", st->dialect[0] ? st->dialect : "writer", (long)st->pid,
            st->host, who, hold);
+    ctl_recording(st, nrec, "  ");
 }
 
 /* s quoted for a POSIX shell when it needs it */
@@ -318,7 +336,14 @@ static int ctl_usage(void)
             "       svcd seal   STORE\n"
             "       svcd stop   STORE [--no-wait]\n"
             "       svcd wait   STORE (--paused | --closed) [--timeout S]\n"
-            "Times: 102ns, 1.5us, or a whole number of the writer's units.\n");
+            "       svcd select STORE [+GLOB | -GLOB | +all | -all | --all | --none]... [--list]\n"
+            "                   [--no-wait]\n"
+            "Times: 102ns, 1.5us, or a whole number of the writer's units.\n"
+            "select: +GLOB records the variables whose dotted path (or the path without\n"
+            "a trailing [range]; for a GLOB without a dot, also the last name) matches\n"
+            "GLOB (fnmatch: * crosses dots), -GLOB stops recording them, in order (the\n"
+            "last one wins); --list shows + recorded, - not, * changing.  A variable\n"
+            "not recorded reads as x (nvc stores).\n");
     return CTL_EXIT_USAGE;
 }
 
@@ -326,13 +351,206 @@ static int is_ctl_cmd(const char *s)
 {
     return !strcmp(s, "status") || !strcmp(s, "pause") || !strcmp(s, "step") || !strcmp(s, "run")
            || !strcmp(s, "continue") || !strcmp(s, "seal") || !strcmp(s, "stop")
-           || !strcmp(s, "wait");
+           || !strcmp(s, "wait") || !strcmp(s, "select");
+}
+
+/*----------------------------------------------------------------------
+ * svcd select
+ */
+typedef struct sel_name {
+    char *path;
+    uint32_t var;
+} sel_name;
+
+typedef struct sel_names {
+    sel_name *v;
+    size_t n, cap;
+    int oom;
+} sel_names;
+
+static void sel_name_cb(void *user, const char *path, uint32_t var, uint32_t handle)
+{
+    sel_names *ns = (sel_names *)user;
+    (void)handle;
+    if (ns->n == ns->cap) {
+        size_t cap = ns->cap ? 2 * ns->cap : 256;
+        sel_name *v = (sel_name *)realloc(ns->v, cap * sizeof *v);
+        if (!v) {
+            ns->oom = 1;
+            return;
+        }
+        ns->v = v;
+        ns->cap = cap;
+    }
+    if (!(ns->v[ns->n].path = strdup(path))) {
+        ns->oom = 1;
+        return;
+    }
+    ns->v[ns->n++].var = var;
+}
+
+/* GLOB against the path, or the path without a trailing [range]; a GLOB
+ * without a dot also against the last name of the path */
+static int sel_match1(const char *glob, const char *path)
+{
+    if (fnmatch(glob, path, 0) == 0) return 1;
+    const size_t n = strlen(path);
+    const char *b = strrchr(path, '[');
+    if (!n || path[n - 1] != ']' || !b || b == path || (strrchr(path, '.') > b)) return 0;
+    char *bare = strndup(path, (size_t)(b - path));
+    int m = bare && fnmatch(glob, bare, 0) == 0;
+    free(bare);
+    return m;
+}
+
+static int sel_match(const char *glob, const char *path)
+{
+    if (sel_match1(glob, path)) return 1;
+    if (strchr(glob, '.')) return 0;
+    /* the last name: after the last dot outside a [range] */
+    const char *leaf = path;
+    int depth = 0;
+    for (const char *q = path; *q; ++q) {
+        if (*q == '[') ++depth;
+        else if (*q == ']' && depth) --depth;
+        else if (*q == '.' && !depth) leaf = q + 1;
+    }
+    return leaf != path && sel_match1(glob, leaf);
+}
+
+static int ctl_select_main(int argc, char **argv)
+{
+    const char *store = argv[1];
+    int list = 0, nowait = 0, nops = 0;
+    for (int i = 2; i < argc; ++i) {
+        const char *a = argv[i];
+        if (!strcmp(a, "--list")) list = 1;
+        else if (!strcmp(a, "--no-wait")) nowait = 1;
+        else if (!strcmp(a, "--all") || !strcmp(a, "--none")) ++nops;
+        else if ((a[0] == '+' || (a[0] == '-' && a[1] != '-')) && a[1]) ++nops;
+        else return ctl_usage();
+    }
+    int why = 0;
+    char err[1024] = "";
+    svcd_ctl *c = svcd_ctl_open(store, &why, err, sizeof err);
+    if (!c) return ctl_not_controllable(store, why, err, argc, argv, 1, stderr);
+    svcd_ctl_status st;
+    svcd_ctl_status_get(c, &st);
+    int rc = CTL_EXIT_OK;
+    sel_names ns = {NULL, 0, 0, 0};
+    uint8_t *on = NULL, *off = NULL;
+    svcd_store *s = NULL;
+    if (!(st.caps & SVCD_CTL_CAP_SELECT) || !st.nunits) {
+        fprintf(stderr, "svcd: %s: this writer cannot change what it records\n", store);
+        rc = CTL_EXIT_ERR;
+        goto done;
+    }
+    if (st.read_only) {
+        fprintf(stderr, "svcd: %s: the run belongs to another user (read-only)\n", store);
+        if (nops) {
+            rc = CTL_EXIT_ERR;
+            goto done;
+        }
+    }
+    if (!(s = svcd_store_open(store, err, sizeof err))
+        || svcd_nvc_names(s, sel_name_cb, &ns, err, sizeof err)) {
+        fprintf(stderr, "svcd: %s: %s\n", store, err);
+        rc = CTL_EXIT_ERR;
+        goto done;
+    }
+    if (ns.oom) {
+        fprintf(stderr, "svcd: out of memory\n");
+        rc = CTL_EXIT_ERR;
+        goto done;
+    }
+    for (size_t k = 0; k < ns.n; ++k)
+        if (ns.v[k].var >= st.nunits) {
+            fprintf(stderr, "svcd: %s: the store has more variables than its control page\n",
+                    store);
+            rc = CTL_EXIT_ERR;
+            goto done;
+        }
+    if (nops) {
+        /* what each argument asks for, in order: the last one wins */
+        const size_t nb = ((size_t)st.nunits + 7) / 8;
+        signed char *act = (signed char *)calloc(st.nunits, 1);
+        on = (uint8_t *)calloc(nb, 1);
+        off = (uint8_t *)calloc(nb, 1);
+        if (!act || !on || !off) {
+            free(act);
+            fprintf(stderr, "svcd: out of memory\n");
+            rc = CTL_EXIT_ERR;
+            goto done;
+        }
+        for (int i = 2; i < argc && rc == CTL_EXIT_OK; ++i) {
+            const char *a = argv[i];
+            if (!strcmp(a, "--list") || !strcmp(a, "--no-wait")) continue;
+            const int plus = !strcmp(a, "--all") || a[0] == '+';
+            const char *glob = a[0] == '-' && a[1] == '-' ? "all" : a + 1;
+            int hit = 0;
+            if (!strcmp(glob, "all")) {
+                memset(act, plus ? 1 : -1, st.nunits);
+                hit = 1;
+            } else {
+                for (size_t k = 0; k < ns.n; ++k)
+                    if (sel_match(glob, ns.v[k].path)) {
+                        act[ns.v[k].var] = (signed char)(plus ? 1 : -1);
+                        hit = 1;
+                    }
+            }
+            if (!hit) {
+                fprintf(stderr, "svcd: %s: no variable matches '%s'\n", store, glob);
+                rc = CTL_EXIT_ERR;
+            }
+        }
+        for (uint32_t u = 0; u < st.nunits; ++u) {
+            if (act[u] > 0) on[u / 8] |= (uint8_t)(1u << (u % 8));
+            if (act[u] < 0) off[u / 8] |= (uint8_t)(1u << (u % 8));
+        }
+        free(act);
+        if (rc != CTL_EXIT_OK) goto done;
+        uint32_t gen = 0;
+        if (svcd_ctl_select_masks(c, on, off, &gen)) {
+            rc = ctl_send_failed(store, "change what it records");
+            goto done;
+        }
+        if (nowait) {
+            printf("selection requested\n");
+            goto listing;
+        }
+        int r = svcd_ctl_wait(c, SVCD_CTL_W_SELECTED, gen, 5000);
+        if (r == 1) {
+            printf("selection requested; the simulation has not finished a time step in 5 s\n");
+            rc = CTL_EXIT_TIMEOUT;
+            goto listing;
+        } else if (r != 0) {
+            rc = ctl_ended(c, store);
+            goto done;
+        }
+    }
+    svcd_ctl_status_get(c, &st);
+    ctl_recording(&st, svcd_ctl_recorded_count(c), "");
+listing:
+    if (list)
+        for (size_t k = 0; k < ns.n; ++k) {
+            const int wnt = svcd_ctl_wanted(c, ns.v[k].var), got = svcd_ctl_recorded(c, ns.v[k].var);
+            printf("%c %s\n", wnt != got ? '*' : got ? '+' : '-', ns.v[k].path);
+        }
+done:
+    for (size_t k = 0; k < ns.n; ++k) free(ns.v[k].path);
+    free(ns.v);
+    free(on);
+    free(off);
+    if (s) svcd_store_close(s);
+    svcd_ctl_close(c);
+    return rc;
 }
 
 static int ctl_main(int argc, char **argv)
 {
     const char *cmd = argv[0];
     if (argc < 2 || argv[1][0] == '-') return ctl_usage();
+    if (!strcmp(cmd, "select")) return ctl_select_main(argc, argv);
     const char *store = argv[1];
     int raw = 0, seal = 0, nowait = 0, wpaused = 0, wclosed = 0;
     double timeout_s = -1;
@@ -385,10 +603,11 @@ static int ctl_main(int argc, char **argv)
     uint32_t seq = 0;
 
     if (!strcmp(cmd, "status")) {
-        if (raw) ctl_print_raw(store, &st);
+        const uint32_t nrec = svcd_ctl_recorded_count(c);
+        if (raw) ctl_print_raw(store, &st, nrec);
         else {
             ctl_reached(store, &st);
-            ctl_print_human(&st);
+            ctl_print_human(&st, nrec);
         }
     } else if (!strcmp(cmd, "pause")) {
         if (svcd_ctl_send(c, SVCD_CTL_PAUSE, 0, flags, &seq)) rc = ctl_send_failed(store, "pause");
@@ -1006,11 +1225,15 @@ int main(int argc, char **argv)
         }
         if (!strcmp(svcd_store_dialect(s), SVCD_NVC_DIALECT)) {
             svcd_nvc_counts c;
-            if (svcd_nvc_count(s, &c, err, sizeof err) == 0)
+            if (svcd_nvc_count(s, &c, err, sizeof err) == 0) {
                 printf("changes   %llu of %llu variables in %llu time steps, %llu delta cycles\n",
                        (unsigned long long)c.values, (unsigned long long)c.vars,
                        (unsigned long long)c.steps, (unsigned long long)c.deltas);
-            else
+                if (c.offs)
+                    printf("not recorded: %llu span%s (%llu keyframe%s with an off-bitmap)\n",
+                           (unsigned long long)c.offs, c.offs == 1 ? "" : "s",
+                           (unsigned long long)c.kf_bitmaps, c.kf_bitmaps == 1 ? "" : "s");
+            } else
                 fprintf(stderr, "%s\n", err);
         }
         {

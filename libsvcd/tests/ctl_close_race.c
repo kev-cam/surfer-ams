@@ -79,7 +79,7 @@ int main(int argc, char **argv)
     }
     /* any schema: the store is not read back */
     if (svcd_writer_put_schema(w, "test", "schema", 6)) return 1;
-    svcd_ctl_opts o = {1, -9, 0, SVCD_CTL_CAP_PAUSE | SVCD_CTL_CAP_STEP | SVCD_CTL_CAP_STOP};
+    svcd_ctl_opts o = {1, -9, 0, SVCD_CTL_CAP_PAUSE | SVCD_CTL_CAP_STEP | SVCD_CTL_CAP_STOP, 0};
     if (svcd_writer_ctl_open(w, &o) != 0) {
         printf("FAILED: no control channel\n");
         return 1;

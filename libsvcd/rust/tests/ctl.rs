@@ -477,3 +477,160 @@ fn real_writer_start_paused_step_run() {
     assert!(matches!(svcd::control(&store), Reach::None));
     drop(c);
 }
+
+#[test]
+fn fake_select_round_trips() {
+    let d = tempfile::tempdir().unwrap();
+    let st = FakeStatus { state: RunState::Paused, cause: Some(Cause::Pause), units: 10, unrecorded: vec![5], ..FakeStatus::default() };
+    let page = fake_control(d.path(), &st);
+    let fp = FakePage::open(&page);
+    let c = local(d.path());
+    let s = c.status();
+    assert!(s.can_select);
+    assert_eq!((s.units, s.selected_at), (10, None));
+    assert_eq!(c.recorded_count(), 9);
+    assert_eq!((c.recorded(5), c.wanted(5)), (Some(false), Some(false)));
+    assert_eq!((c.recorded(3), c.wanted(3)), (Some(true), Some(true)));
+    assert_eq!((c.recorded(10), c.wanted(10)), (None, None), "out of range");
+
+    // off: wanted at once, recorded once the writer applies it
+    let g = c.select(&[3, 9], false).unwrap();
+    assert_eq!(g, 1);
+    assert_eq!(fp.sel_gen(), 1);
+    assert!(!fp.wanted(3) && !fp.wanted(9) && fp.wanted(4) && !fp.wanted(5));
+    assert_eq!((c.wanted(3), c.recorded(3)), (Some(false), Some(true)));
+    assert_eq!(c.wait(Wait::Selected, g, Some(Duration::from_millis(100))), Waited::Timeout);
+    let fp_page = page.clone();
+    let applier = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(100));
+        FakePage::open(&fp_page).apply_selection(40);
+    });
+    assert_eq!(c.wait(Wait::Selected, g, Some(Duration::from_secs(10))), Waited::Done);
+    applier.join().unwrap();
+    assert_eq!((c.recorded(3), c.recorded(9), c.recorded(4)), (Some(false), Some(false), Some(true)));
+    assert_eq!(c.recorded_count(), 7);
+    assert_eq!(c.status().selected_at, Some(40));
+    // applied again with nothing changed: still the time of the change
+    fp.apply_selection(45);
+    assert_eq!(c.status().selected_at, Some(40));
+
+    // on again, and all
+    let g = c.select(&[3], true).unwrap();
+    assert_eq!(g, 2);
+    assert!(fp.wanted(3));
+    assert_eq!(c.select_all(true).unwrap(), 3);
+    assert!((0..10).all(|u| fp.wanted(u)));
+    fp.apply_selection(50);
+    assert_eq!(c.recorded_count(), 10);
+    assert_eq!(c.select_all(false).unwrap(), 4);
+    assert!((0..10).all(|u| !fp.wanted(u)));
+
+    // a variable out of range changes nothing
+    let e = c.select(&[1, 10], true).unwrap_err();
+    assert!(e.0.contains("bad argument"), "{e}");
+    assert_eq!(fp.sel_gen(), 4);
+    assert!(!fp.wanted(1));
+    // a selection is not a command
+    assert_eq!(fp.command().seq, 0);
+
+    // a writer without SELECT, and a read-only handle
+    let d2 = tempfile::tempdir().unwrap();
+    fake_control(d2.path(), &FakeStatus::default());
+    let c2 = local(d2.path());
+    assert!(!c2.status().can_select && c2.status().units == 0);
+    let e = c2.select(&[0], false).unwrap_err();
+    assert!(e.0.contains("does not support"), "{e}");
+    assert_eq!(c2.recorded(0), None);
+    let d3 = tempfile::tempdir().unwrap();
+    fake_control(d3.path(), &FakeStatus { units: 4, read_only: true, ..FakeStatus::default() });
+    let c3 = local(d3.path());
+    assert!(!c3.status().can_select);
+    assert_eq!(c3.recorded(0), Some(true));
+    assert!(c3.select(&[0], false).unwrap_err().0.contains("read-only"));
+}
+
+#[test]
+fn real_writer_select() {
+    let Some(writer) = ctl_writer() else {
+        eprintln!("skipped: no ctl_writer (build libsvcd, or set SVCD_CTL_WRITER)");
+        return;
+    };
+    let d = tempfile::tempdir().unwrap();
+    let store = d.path().join("s.svcd");
+    let child = Command::new(&writer)
+        .arg(&store)
+        .arg("30")
+        .arg("--select")
+        .env("SVCD_PAUSE", "start")
+        .env("SVCD_CACHE_DIR", d.path().join("shm"))
+        .env_remove("SVCD_CTL")
+        .env_remove("SVCD_CACHE")
+        .env_remove("SVCD_INTERVAL")
+        .env_remove("SVCD_RECORD")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap_or_else(|e| panic!("{}: {e}", writer.display()));
+    let mut child = Kill(child);
+    let t0 = Instant::now();
+    let c = loop {
+        if let Reach::Local(c) = svcd::control(&store)
+            && c.status().state == RunState::Paused
+        {
+            break c;
+        }
+        assert!(t0.elapsed() < Duration::from_secs(10), "the writer did not pause at the start");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let s = c.status();
+    assert!(s.can_select);
+    assert_eq!((s.units, c.recorded_count()), (8, 8));
+
+    // v3 out while paused at 40: applied at once
+    let seq = c.run_until(40).unwrap();
+    assert_eq!(c.wait(Wait::Paused, seq, Some(Duration::from_secs(10))), Waited::Done);
+    let h = Arc::new(svcd::read_header(&store, &wellen::LoadOptions::default()).unwrap().hierarchy);
+    let snap = Snapshot::open(&store, h.clone()).unwrap();
+    let v3 = h.all_vars().find(|&r| h[r].full_name(&h) == "top.v3").map(|r| h[r].signal_ref()).unwrap();
+    let var = snap.var_of_signal(v3).unwrap();
+    assert_eq!(var, 3);
+    let g = c.select(&[var], false).unwrap();
+    assert_eq!(c.wait(Wait::Selected, g, Some(Duration::from_secs(10))), Waited::Done);
+    assert_eq!(c.recorded(3), Some(false));
+    assert_eq!(c.status().selected_at, Some(40));
+
+    // on to 90: unknown from 50 in the open segment already
+    let seq = c.run_until(90).unwrap();
+    assert_eq!(c.wait(Wait::Paused, seq, Some(Duration::from_secs(10))), Waited::Done);
+    let snap = match snap.update().unwrap() {
+        Update::Grew(s) => s,
+        _ => panic!("no growth to 90"),
+    };
+    let table = snap.time_table();
+    let sig = snap.load_signals(&[v3]).unwrap().pop().unwrap();
+    let vals: Vec<(u64, String)> =
+        sig.iter_changes().map(|(i, v)| (table[i as usize], v.to_bit_string().unwrap())).collect();
+    assert_eq!(vals.last(), Some(&(50, "xxxxxxxx".to_string())), "{vals:?}");
+
+    // back on at 90, run to the end
+    let g = c.select(&[var], true).unwrap();
+    assert_eq!(c.wait(Wait::Selected, g, Some(Duration::from_secs(10))), Waited::Done);
+    assert_eq!(c.recorded_count(), 8);
+    let seq = c.run().unwrap();
+    assert_eq!(c.wait(Wait::Ack, seq, Some(Duration::from_secs(10))), Waited::Done);
+    assert_eq!(c.wait(Wait::Closed, 0, Some(Duration::from_secs(20))), Waited::Done);
+    let out = std::mem::replace(&mut child.0, Command::new("true").spawn().unwrap())
+        .wait_with_output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    drop(c);
+
+    let snap = Snapshot::open(&store, h).unwrap();
+    let table = snap.time_table();
+    let sig = snap.load_signals(&[v3]).unwrap().pop().unwrap();
+    let vals: Vec<(u64, String)> =
+        sig.iter_changes().map(|(i, v)| (table[i as usize], v.to_bit_string().unwrap())).collect();
+    let i = vals.iter().position(|v| v.0 == 50).unwrap();
+    assert_eq!(vals[i].1, "xxxxxxxx");
+    assert_eq!(vals[i + 1], (90, "00111011".to_string()), "{vals:?}");
+}

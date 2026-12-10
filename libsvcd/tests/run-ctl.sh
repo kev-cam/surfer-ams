@@ -3,7 +3,8 @@
 # The control channel: pause, step, run until, seal and stop a running
 # writer (tests/ctl_writer.c, nvc dialect) with the svcd CLI; leases,
 # Ctrl-C, dead and stale writers, permissions, other hosts, eviction, a
-# close while another thread is paused, forked children.
+# close while another thread is paused, forked children; selecting what is
+# recorded.
 # tests/run-ctl.sh [WORK]
 set -u
 here=$(cd "$(dirname "$0")/.." && pwd)
@@ -15,6 +16,10 @@ for t in ctl_writer ctl_lease ctl_close_race; do
     cc ${SVCD_CFLAGS:-} -O1 -g -Wall -Wextra -pthread -I"$here/include" -o "$W/$t" "$here/tests/$t.c" \
        "$B/libsvcd.a" || exit 1
 done
+cc ${SVCD_CFLAGS:-} -O1 -g -Wall -Wextra -I"$here/include" -o "$W/nvc_parts" "$here/tests/nvc_parts.c" \
+   "$B/libsvcd.a" || exit 1
+# STORE: replayed whole and segment by segment (as Surfer does), the same
+parts() { "$W/nvc_parts" "$1" > "$1.parts" 2>&1; echo $?; }
 cw=$W/ctl_writer
 unset SVCD_INDEX SVCD_SEGMENT SVCD_INTERVAL SVCD_CACHE SVCD_CTL SVCD_PAUSE SVCD_RECORD SVCD_DEFER
 export SVCD_CACHE_DIR=$W/shm
@@ -406,6 +411,192 @@ sv step "$S" 4 > /dev/null
 check "14: --threads: step from another thread than main" $(eq "$(raw "$S" t)" 40)
 sv run "$S" > /dev/null; wait_w $wp; rc=$?
 check "14: --threads: finished (exit $rc)" $(eq "$rc $(tail -1 "$S.out")" "0 steps=30 seals=1")
+
+# Selecting what is recorded (nvc dialect; ctl_writer --select does what
+# nvc's wave.c does).  Exports are compared as sorted "time id value"
+# lines with an expected one made from an uncontrolled run's export: a
+# variable not recorded is x from the step after it was selected out
+# until the value recorded when it is selected back.
+canon() { # VCD: its value changes, one "time id value" line each, sorted
+    awk '/^\$enddefinitions/ { d = 1; next } !d { next } /^#/ { t = substr($0, 2); next }
+         /^\$/ { next } NF == 2 { print t, $2, $1; next } { print t, substr($0, 2), substr($0, 1, 1) }' \
+        "$1" | sort -k1,1n -k2,2 -s
+}
+# xspan ID FROM TO < CANON: ID not recorded from FROM until TO ("end": to
+# the end): bxxxxxxxx at FROM, its values dropped, its value at TO
+xspan() {
+    awk -v id="$1" -v from="$2" -v to="$3" '
+        $2 != id { print; next }
+        { t = $1 + 0 }
+        t < from + 0 { last = $3; print; next }
+        to == "end" || t < to + 0 { last = $3; next }
+        t == to + 0 { at_to = 1 }
+        { print }
+        END { print from, id, "bxxxxxxxx"; if (to != "end" && !at_to) print to, id, last }'
+}
+sortc() { sort -k1,1n -k2,2 -s; }
+# The uncontrolled run every select case is compared with (30 steps)
+SVCD_CTL=0 "$cw" "$W/sref.svcd" 30 > /dev/null 2>&1
+"$svcd" export-vcd "$W/sref.svcd" -o "$W/sref.vcd"
+canon "$W/sref.vcd" > "$W/sref.canon"
+# v3 ($) off at 40 (x from 50), back at 90; v5 (&) off from 50 to the end
+xspan '$' 50 90 < "$W/sref.canon" | xspan '&' 50 end | sortc > "$W/s35.expect"
+
+# 15 (spec 14). Select while paused: -v3 -v5 at 40, run to 90, +v3, run;
+# -v1 then +v1 in the same pause cancels (no unknown span)
+S=$W/c15.svcd
+SVCD_PAUSE=start start "$S" 30 --select
+wait_ctl "$S"; sv wait "$S" --paused --timeout 5 > /dev/null
+check "15: a select-capable writer: recorded=8/8" $(eq "$(raw "$S" recorded)" 8/8)
+sv run "$S" --until 40 > /dev/null
+sv select "$S" -v3 -'top.v5' --list > "$W/c15.sel"; rc=$?
+check "15: select -v3 -top.v5 (exit $rc)" \
+    $([ $rc = 0 ] && grep -qx 'recording 6 of 8 variables (since 40 ns)' "$W/c15.sel" \
+      && grep -qx -- '- top.v3' "$W/c15.sel" && grep -qx -- '- top.v5' "$W/c15.sel" \
+      && grep -qx '+ top.v4' "$W/c15.sel"; echo $?)
+sv select "$S" -v1 > /dev/null && sv select "$S" '+top.v*1' > /dev/null; rc=$?
+check "15: -v1 then +top.v*1 while paused: recorded=6/8 (exit $rc)" $(eq "$rc $(raw "$S" recorded)" "0 6/8")
+"$svcd" status "$S" > "$W/c15.status"
+check "15: status shows what is recorded" \
+    $(grep -qx '  recording 6 of 8 variables (since 40 ns)' "$W/c15.status"; echo $?)
+sv select "$S" -nosuch > "$W/c15.none" 2>&1; rc=$?
+check "15: a glob that matches nothing: exit 1, nothing sent (exit $rc)" \
+    $([ $rc = 1 ] && grep -q "no variable matches 'nosuch'" "$W/c15.none" \
+      && [ "$(raw "$S" recorded)" = 6/8 ]; echo $?)
+sv run "$S" --until 90 > /dev/null
+sv select "$S" -v3 > "$W/c15.same"; rc=$?
+check "15: -v3 again at 90 changes nothing: still since 40 (exit $rc)" \
+    $([ $rc = 0 ] && grep -qx 'recording 6 of 8 variables (since 40 ns)' "$W/c15.same"; echo $?)
+sv select "$S" +v3 > "$W/c15.back"; rc=$?
+check "15: +v3 at 90 (exit $rc)" \
+    $([ "$rc $(raw "$S" recorded)" = "0 7/8" ] \
+      && grep -qx 'recording 7 of 8 variables (since 90 ns)' "$W/c15.back"; echo $?)
+sv run "$S" > /dev/null
+wait_w $wp; rc=$?
+check "15: the writer finishes (exit $rc)" $(eq "$rc $(tail -1 "$S.out")" "0 steps=30 seals=1")
+check "15: svcd check" $("$svcd" check "$S" > /dev/null 2>&1; echo $?)
+"$svcd" info "$S" > "$W/c15.info"
+check "15: info: not recorded: 2 spans" $(grep -q '^not recorded: 2 spans' "$W/c15.info"; echo $?)
+"$svcd" export-vcd "$S" -o "$W/c15.vcd"
+canon "$W/c15.vcd" > "$W/c15.canon"
+check "15: the export: v3 x from 50 until 90, v5 x from 50 on, the rest as without control" \
+    $(cmp -s "$W/c15.canon" "$W/s35.expect"; echo $?)
+check "15: ... v3 is bxxxxxxxx at #50" \
+    $(awk '/^#/ { t = $0 } t == "#50" && $0 == "bxxxxxxxx $" { f = 1 } END { exit !f }' "$W/c15.vcd"; echo $?)
+S=$W/c15n.svcd
+SVCD_PAUSE=start start "$S" 30
+wait_ctl "$S"; sv wait "$S" --paused --timeout 5 > /dev/null
+sv select "$S" -v3 > "$W/c15n.out" 2>&1; rc=$?
+check "15: a writer without SELECT: exit 1 (exit $rc)" \
+    $([ $rc = 1 ] && grep -q 'this writer cannot change what it records' "$W/c15n.out"; echo $?)
+sv run "$S" > /dev/null; wait_w $wp
+
+# 16 (spec 15). The same across seals (every 3 steps): long keyframes
+S=$W/c16.svcd
+SVCD_PAUSE=start start "$S" 30 --select --seal-every 3
+wait_ctl "$S"; sv wait "$S" --paused --timeout 5 > /dev/null
+sv run "$S" --until 40 > /dev/null
+sv select "$S" -v3 -v5 > /dev/null
+sv run "$S" --until 90 > /dev/null
+sv select "$S" +v3 > /dev/null
+sv run "$S" > /dev/null
+wait_w $wp; rc=$?
+check "16: the writer finishes (exit $rc)" $(eq "$rc" 0)
+check "16: svcd check" $("$svcd" check "$S" > /dev/null 2>&1; echo $?)
+"$svcd" info "$S" > "$W/c16.info"
+check "16: keyframes with an off-bitmap ($(grep '^not recorded' "$W/c16.info"))" \
+    $(grep -Eq '^not recorded: 2 spans \([1-9][0-9]* keyframes? with an off-bitmap\)' "$W/c16.info"; echo $?)
+"$svcd" export-vcd "$S" -o "$W/c16.vcd"
+canon "$W/c16.vcd" > "$W/c16.canon"
+check "16: the export is the same as without seals" $(cmp -s "$W/c16.canon" "$W/s35.expect"; echo $?)
+check "16: segment-wise replay is the same as whole" $(parts "$S")
+
+# 17 (spec 16). Continuation: sealed while paused at 90, then v3 selected
+# back: the next segment starts with TIME 90 again
+S=$W/c17.svcd
+SVCD_PAUSE=start start "$S" 30 --select
+wait_ctl "$S"; sv wait "$S" --paused --timeout 5 > /dev/null
+sv run "$S" --until 40 > /dev/null
+sv select "$S" -v3 > /dev/null
+sv run "$S" --until 90 > /dev/null
+sv seal "$S" > /dev/null
+sv select "$S" +v3 > /dev/null
+sv run "$S" > /dev/null
+wait_w $wp; rc=$?
+check "17: the writer finishes (exit $rc)" $(eq "$rc" 0)
+check "17: a segment starts at the time the one before ends (90)" \
+    $(sort -k2,2n "$S/manifest" | awk 'NR > 1 && $3 == p && p == 90 { c = 1 } { p = $4 } END { exit !c }'; echo $?)
+check "17: svcd check" $("$svcd" check "$S" > /dev/null 2>&1; echo $?)
+"$svcd" export-vcd "$S" -o "$W/c17.vcd"
+check "17: no time twice in the export" $([ -z "$(grep '^#' "$W/c17.vcd" | sort | uniq -d)" ]; echo $?)
+canon "$W/c17.vcd" > "$W/c17.canon"
+xspan '$' 50 90 < "$W/sref.canon" | sortc > "$W/c17.expect"
+check "17: the export: v3 x from 50 until 90" $(cmp -s "$W/c17.canon" "$W/c17.expect"; echo $?)
+check "17: segment-wise replay is the same as whole" $(parts "$S")
+# A continuation of the step that wrote the M_OFF: -v3 at 40 (M_OFF at
+# 50), sealed at 50, +v3 there: v3 is never x.  Then seals in a row while
+# paused at 50 (+v5, +v6 each in a continuation segment of its own), -v1
+# at 50 and +v1 after a seal at 60.  Checked while the continuation is
+# still in the open segment, once saved, and at the end.
+S=$W/c17c.svcd
+SVCD_PAUSE=start start "$S" 30 --select
+wait_ctl "$S"; sv wait "$S" --paused --timeout 5 > /dev/null
+sv run "$S" --until 40 > /dev/null
+sv select "$S" -v3 -v5 -v6 > /dev/null
+sv run "$S" --until 50 > /dev/null
+sv seal "$S" > /dev/null
+sv select "$S" +v3 > /dev/null
+check "17: continuation still open: segment-wise replay is the same as whole" $(parts "$S")
+check "17: ... and v3 is not x at 50" $(! grep -q '^V 4 bx' "$S.parts"; echo $?)
+sv seal "$S" > /dev/null
+check "17: continuation saved: the same" $(parts "$S")
+sv select "$S" +v5 > /dev/null
+sv seal "$S" > /dev/null
+sv select "$S" +v6 -v1 > /dev/null
+sv run "$S" --until 60 > /dev/null
+sv seal "$S" > /dev/null
+sv select "$S" +v1 > /dev/null
+sv run "$S" > /dev/null
+wait_w $wp; rc=$?
+check "17: the writer finishes (exit $rc)" $(eq "$rc" 0)
+check "17: continuations in a row: svcd check" $("$svcd" check "$S" > /dev/null 2>&1; echo $?)
+check "17: ... three segments start at 50, one at 60" \
+    $([ "$(cut -d' ' -f3 "$S/manifest" | grep -cx 50)" = 3 ] \
+      && [ "$(cut -d' ' -f3 "$S/manifest" | grep -cx 60)" = 1 ]; echo $?)
+check "17: ... segment-wise replay is the same as whole" $(parts "$S")
+"$svcd" export-vcd "$S" -o "$W/c17c.vcd"
+canon "$W/c17c.vcd" > "$W/c17c.canon"
+sortc < "$W/sref.canon" > "$W/c17c.expect"
+check "17: ... the export is the same as without control" $(cmp -s "$W/c17c.canon" "$W/c17c.expect"; echo $?)
+
+# 18 (spec 17). SVCD_RECORD=none: every variable x from the second step
+# (10) until selected; +all (as --all) at 40 brings them back
+S=$W/c18.svcd
+SVCD_RECORD=none SVCD_PAUSE=start start "$S" 30 --select
+wait_ctl "$S"; sv wait "$S" --paused --timeout 5 > /dev/null
+check "18: SVCD_RECORD=none: recorded=0/8 at the start" $(eq "$(raw "$S" recorded)" 0/8)
+sv run "$S" --until 40 > /dev/null
+sv select "$S" --all > /dev/null; rc=$?
+check "18: --all (exit $rc)" $(eq "$rc $(raw "$S" recorded)" "0 8/8")
+sv run "$S" > /dev/null
+wait_w $wp; rc=$?
+check "18: the writer finishes, no warning (exit $rc)" $([ $rc = 0 ] && ! grep -q SVCD_RECORD "$S.err"; echo $?)
+check "18: svcd check" $("$svcd" check "$S" > /dev/null 2>&1; echo $?)
+"$svcd" export-vcd "$S" -o "$W/c18.vcd"
+canon "$W/c18.vcd" > "$W/c18.canon"
+cp "$W/sref.canon" "$W/c18.e0"
+for id in '!' '"' '#' '$' '%' '&' "'" '('; do xspan "$id" 10 40 < "$W/c18.e0" > "$W/c18.e1"; mv "$W/c18.e1" "$W/c18.e0"; done
+sortc < "$W/c18.e0" > "$W/c18.expect"
+check "18: the export: every variable x from 10 until 40" $(cmp -s "$W/c18.canon" "$W/c18.expect"; echo $?)
+SVCD_RECORD=none "$cw" "$W/c18w.svcd" 5 > /dev/null 2> "$W/c18w.err"
+check "18: SVCD_RECORD=none without SELECT: a warning" \
+    $(grep -q 'SVCD_RECORD=none: this writer cannot change what it records; ignored' "$W/c18w.err"; echo $?)
+SVCD_CTL=0 SVCD_RECORD=none "$cw" "$W/c18c.svcd" 5 --select > /dev/null 2> "$W/c18c.err"
+check "18: SVCD_RECORD=none with SVCD_CTL=0: a warning" \
+    $(grep -q 'SVCD_RECORD=none: no control channel (SVCD_CTL=0); every variable is recorded' "$W/c18c.err"; echo $?)
+SVCD_RECORD=some SVCD_PAUSE= "$cw" "$W/c18x.svcd" 5 --select > /dev/null 2> "$W/c18x.err"
+check "18: SVCD_RECORD=some: a warning" \
+    $(grep -q "SVCD_RECORD=some is neither 'none' nor 'all'; ignored" "$W/c18x.err"; echo $?)
 
 echo "run-ctl: $pass passed, $fail failed"
 [ $fail = 0 ]

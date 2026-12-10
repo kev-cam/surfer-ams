@@ -16,6 +16,14 @@
 //! Every time on the channel is in the writer's units, `unit.0 x
 //! 10^unit.1` s ([`Status::unit`]); [`Control::to_units`] and
 //! [`Control::to_ticks`] convert from and to a viewer's ticks.
+//!
+//! A writer that can change what it records ([`Status::can_select`];
+//! nvc) has [`Status::units`] variables to choose from: [`Control::select`]
+//! turns them on and off, [`Control::recorded`] says what the writer
+//! records now.  A variable is a store variable (see
+//! [`crate::Snapshot::var_of`] for a viewer's signals): every alias of a
+//! signal changes with it.  Readers show what was not recorded as the VCD
+//! unknown.
 
 use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_char, c_int};
@@ -78,6 +86,7 @@ const SVCD_CTL_GONE: c_int = 3;
 const SVCD_CTL_W_ACK: c_int = 1;
 const SVCD_CTL_W_PAUSED: c_int = 2;
 const SVCD_CTL_W_CLOSED: c_int = 3;
+const SVCD_CTL_W_SELECTED: c_int = 4;
 const SVCD_CTL_W_SEALED: c_int = 5;
 
 // Offsets in the page (src/svcd_internal.h, svcd_ctl_page)
@@ -136,13 +145,15 @@ struct RawStatus {
     by_flags: u32,
     host: [c_char; 64],
     dialect: [c_char; 16],
+    sel_t: u64,
 }
 
 // The C layouts (include/svcd.h)
 const _: () = assert!(std::mem::size_of::<RawWhere>() == 4176);
-const _: () = assert!(std::mem::size_of::<RawStatus>() == 224);
+const _: () = assert!(std::mem::size_of::<RawStatus>() == 232);
 const _: () = assert!(std::mem::offset_of!(RawStatus, t) == 72);
 const _: () = assert!(std::mem::offset_of!(RawStatus, host) == 140);
+const _: () = assert!(std::mem::offset_of!(RawStatus, sel_t) == 224);
 
 unsafe extern "C" {
     fn svcd_ctl_where_of(store: *const c_char, w: *mut RawWhere) -> c_int;
@@ -158,6 +169,17 @@ unsafe extern "C" {
     fn svcd_ctl_alive(c: *mut RawCtl) -> c_int;
     fn svcd_ctl_send(c: *mut RawCtl, cmd: u32, arg: u64, flags: u32, seq: *mut u32) -> c_int;
     fn svcd_ctl_seal(c: *mut RawCtl, generation: *mut u32) -> c_int;
+    fn svcd_ctl_select(
+        c: *mut RawCtl,
+        units: *const u32,
+        n: usize,
+        on: c_int,
+        generation: *mut u32,
+    ) -> c_int;
+    fn svcd_ctl_select_all(c: *mut RawCtl, on: c_int, generation: *mut u32) -> c_int;
+    fn svcd_ctl_wanted(c: *const RawCtl, unit: u32) -> c_int;
+    fn svcd_ctl_recorded(c: *const RawCtl, unit: u32) -> c_int;
+    fn svcd_ctl_recorded_count(c: *const RawCtl) -> u32;
     fn svcd_ctl_wait(c: *mut RawCtl, what: c_int, seq: u32, timeout_ms: c_int) -> c_int;
     // shared helpers of src/svcd_ctl.c (svcd_internal.h)
     fn svcd_futex_wait(addr: *mut u32, val: u32, ms: c_int);
@@ -165,6 +187,8 @@ unsafe extern "C" {
     fn svcd_futex_wake(addr: *mut u32);
     #[cfg(any(test, feature = "testing"))]
     fn svcd_proc_start(pid: i32) -> u64;
+    #[cfg(any(test, feature = "testing"))]
+    fn svcd_ctl_page_size(nunits: u32) -> usize;
 }
 
 fn cstr_of(chars: &[c_char]) -> &[u8] {
@@ -198,10 +222,11 @@ fn where_of(store: &CStr) -> Option<Where> {
     })
 }
 
-/// A shared mapping of the first 4 KiB of a page: the futex words and
-/// the command block, read without the C handle
+/// A shared mapping of a page (its head: the futex words and the command
+/// block; then the selection bitmaps), read without the C handle
 pub(crate) struct PageMap {
     ptr: *mut u8,
+    len: usize,
 }
 
 unsafe impl Send for PageMap {}
@@ -219,17 +244,18 @@ impl PageMap {
             .open(path)
             .ok()?;
         let m = f.metadata().ok()?;
-        if !m.is_file() || (m.len() as usize) < PAGE_HEAD {
+        let len = usize::try_from(m.len()).ok()?;
+        if !m.is_file() || len < PAGE_HEAD {
             return None;
         }
         let prot = libc::PROT_READ | if write { libc::PROT_WRITE } else { 0 };
         let p = unsafe {
-            libc::mmap(std::ptr::null_mut(), PAGE_HEAD, prot, libc::MAP_SHARED, f.as_raw_fd(), 0)
+            libc::mmap(std::ptr::null_mut(), len, prot, libc::MAP_SHARED, f.as_raw_fd(), 0)
         };
         if p == libc::MAP_FAILED {
             return None;
         }
-        let map = PageMap { ptr: p.cast() };
+        let map = PageMap { ptr: p.cast(), len };
         let magic = unsafe { std::slice::from_raw_parts(map.ptr.add(OFF_MAGIC), 8) };
         if magic != MAGIC || map.u64_at(OFF_NONCE).load(Ordering::Relaxed) != nonce {
             return None;
@@ -238,19 +264,26 @@ impl PageMap {
     }
 
     pub(crate) fn u32_at(&self, off: usize) -> &AtomicU32 {
-        assert!(off % 4 == 0 && off + 4 <= PAGE_HEAD);
+        assert!(off.is_multiple_of(4) && off + 4 <= PAGE_HEAD);
         unsafe { &*self.ptr.add(off).cast::<AtomicU32>() }
     }
 
     pub(crate) fn u64_at(&self, off: usize) -> &AtomicU64 {
-        assert!(off % 8 == 0 && off + 8 <= PAGE_HEAD);
+        assert!(off.is_multiple_of(8) && off + 8 <= PAGE_HEAD);
         unsafe { &*self.ptr.add(off).cast::<AtomicU64>() }
     }
 
     #[cfg(any(test, feature = "testing"))]
     pub(crate) fn bytes_mut(&self, off: usize, len: usize) -> *mut u8 {
-        assert!(off + len <= PAGE_HEAD);
+        assert!(off + len <= self.len);
         unsafe { self.ptr.add(off) }
+    }
+
+    /// A byte of the page (the selection bitmaps)
+    #[cfg(any(test, feature = "testing"))]
+    pub(crate) fn u8_at(&self, off: usize) -> &std::sync::atomic::AtomicU8 {
+        assert!(off < self.len);
+        unsafe { &*self.ptr.add(off).cast::<std::sync::atomic::AtomicU8>() }
     }
 
     pub(crate) fn word_ptr(&self, off: usize) -> *mut u32 {
@@ -260,7 +293,7 @@ impl PageMap {
 
 impl Drop for PageMap {
     fn drop(&mut self) {
-        unsafe { libc::munmap(self.ptr.cast(), PAGE_HEAD) };
+        unsafe { libc::munmap(self.ptr.cast(), self.len) };
     }
 }
 
@@ -375,6 +408,11 @@ pub struct Status {
     pub can_select: bool,
     pub can_seal: bool,
     pub can_stop: bool,
+    /// The variables the writer can switch on and off (0: none); see
+    /// [`Control::select`]
+    pub units: u32,
+    /// The step the recorded set was last changed at, if it was
+    pub selected_at: Option<u64>,
     /// The writer's time unit: `unit.0 x 10^unit.1` s
     pub unit: (u32, i32),
     pub host: String,
@@ -395,6 +433,8 @@ pub enum Wait {
     Closed,
     /// The seal `seq` was done
     Sealed,
+    /// The selection `seq` (from [`Control::select`]) is in force
+    Selected,
 }
 
 /// How [`Control::wait`] ended
@@ -611,6 +651,8 @@ impl Control {
             can_select: can(SVCD_CTL_CAP_SELECT) && st.nunits > 0,
             can_seal: can(SVCD_CTL_CAP_SEAL),
             can_stop: can(SVCD_CTL_CAP_STOP),
+            units: if st.caps & SVCD_CTL_CAP_SELECT != 0 { st.nunits } else { 0 },
+            selected_at: (st.sel_t != T_UNKNOWN && st.nunits > 0).then_some(st.sel_t),
             unit: (st.time_mul, st.time_exp),
             host: String::from_utf8_lossy(cstr_of(&st.host)).into_owned(),
             pid: st.pid,
@@ -702,6 +744,53 @@ impl Control {
         self.send(SVCD_CTL_STOP, 0, 0, "stop")
     }
 
+    /// Record the variables `vars` (store variables, < [`Status::units`])
+    /// from now on, or stop recording them (`on` false).  The writer
+    /// applies it at the end of the step under way, or at once while
+    /// paused.  Gives the selection's number (for [`Wait::Selected`]).
+    pub fn select(&self, vars: &[u32], on: bool) -> Result<u32> {
+        let mut g = 0u32;
+        let rc = unsafe {
+            svcd_ctl_select(self.0.raw, vars.as_ptr(), vars.len(), c_int::from(on), &mut g)
+        };
+        if rc != 0 {
+            return Err(os_err("select"));
+        }
+        Ok(g)
+    }
+
+    /// [`Control::select`] for every variable.
+    pub fn select_all(&self, on: bool) -> Result<u32> {
+        let mut g = 0u32;
+        if unsafe { svcd_ctl_select_all(self.0.raw, c_int::from(on), &mut g) } != 0 {
+            return Err(os_err("select"));
+        }
+        Ok(g)
+    }
+
+    /// Whether the writer records variable `var` now (None: no such
+    /// variable, or a writer that cannot select).
+    pub fn recorded(&self, var: u32) -> Option<bool> {
+        match unsafe { svcd_ctl_recorded(self.0.raw, var) } {
+            r if r < 0 => None,
+            r => Some(r != 0),
+        }
+    }
+
+    /// Whether controllers asked for variable `var` to be recorded (it
+    /// differs from [`Control::recorded`] until the writer applies it).
+    pub fn wanted(&self, var: u32) -> Option<bool> {
+        match unsafe { svcd_ctl_wanted(self.0.raw, var) } {
+            r if r < 0 => None,
+            r => Some(r != 0),
+        }
+    }
+
+    /// How many variables the writer records now (of [`Status::units`]).
+    pub fn recorded_count(&self) -> u32 {
+        unsafe { svcd_ctl_recorded_count(self.0.raw) }
+    }
+
     /// Wait until the status generation differs from `generation` (true), or
     /// `timeout` (false).  A futex wait on the page: no polling.
     pub fn wait_gen(&self, generation: u32, timeout: Duration) -> bool {
@@ -730,6 +819,7 @@ impl Control {
             Wait::Paused => SVCD_CTL_W_PAUSED,
             Wait::Closed => SVCD_CTL_W_CLOSED,
             Wait::Sealed => SVCD_CTL_W_SEALED,
+            Wait::Selected => SVCD_CTL_W_SELECTED,
         };
         let ms = timeout.map_or(-1, |t| t.as_millis().min(c_int::MAX as u128) as c_int);
         match unsafe { svcd_ctl_wait(self.0.raw, w, seq, ms) } {
@@ -843,6 +933,11 @@ pub mod testing {
         /// The page names another user: a read-only handle
         pub read_only: bool,
         pub dialect: String,
+        /// Variables the writer can select (adds SVCD_CTL_CAP_SELECT to
+        /// the caps when > 0)
+        pub units: u32,
+        /// Of those, the ones not wanted and not recorded at the start
+        pub unrecorded: Vec<u32>,
     }
 
     impl Default for FakeStatus {
@@ -868,6 +963,8 @@ pub mod testing {
                 host: None,
                 read_only: false,
                 dialect: "nvc".into(),
+                units: 0,
+                unrecorded: Vec::new(),
             }
         }
     }
@@ -896,7 +993,9 @@ pub mod testing {
     const OFF_UID: usize = 28;
     const OFF_TIME_MUL: usize = 32;
     const OFF_TIME_EXP: usize = 36;
+    const OFF_NUNITS: usize = 40;
     const OFF_SEL_OFF: usize = 44;
+    const OFF_SEL_BYTES: usize = 48;
     const OFF_PID_START: usize = 56;
     const OFF_CREATED: usize = 64;
     const OFF_DIALECT: usize = 72;
@@ -905,11 +1004,13 @@ pub mod testing {
     const OFF_CMD_FLAGS: usize = 204;
     const OFF_ARG: usize = 208;
     const OFF_CTL_PID: usize = 216;
+    const OFF_SEL_GEN: usize = 220;
     const OFF_SEAL_GEN: usize = 232;
     const OFF_ST_SEQ: usize = 324;
     const OFF_STATE: usize = 328;
     const OFF_CAUSE: usize = 332;
     const OFF_CMD_ACKED: usize = 336;
+    const OFF_SEL_APPLIED: usize = 340;
     const OFF_ST_FLAGS: usize = 348;
     const OFF_T: usize = 352;
     const OFF_T_HOLD: usize = 360;
@@ -919,6 +1020,12 @@ pub mod testing {
     const OFF_CHANGED: usize = 400;
     const OFF_BY_PID: usize = 408;
     const OFF_BY_FLAGS: usize = 412;
+    const OFF_SEL_T: usize = 416;
+
+    /// Bytes of each selection bitmap for `units` variables
+    fn sel_bytes(units: u32) -> usize {
+        (units as usize).div_ceil(64) * 8
+    }
 
     /// This host's name as the C side reads it
     pub fn hostname() -> String {
@@ -982,13 +1089,25 @@ pub mod testing {
             ^ (u64::from(me as u32) << 32)
             | 1;
 
-        let mut b = vec![0u8; PAGE_HEAD];
+        let mut b = vec![0u8; unsafe { svcd_ctl_page_size(st.units) }];
         let put = |b: &mut Vec<u8>, off: usize, v: u64, w: usize| {
             b[off..off + w].copy_from_slice(&v.to_le_bytes()[..w]);
         };
         b[OFF_MAGIC..OFF_MAGIC + 8].copy_from_slice(MAGIC);
         put(&mut b, OFF_VERSION, 1, 4);
-        put(&mut b, OFF_CAPS, u64::from(st.caps), 4);
+        let caps = if st.units > 0 { st.caps | SVCD_CTL_CAP_SELECT } else { st.caps };
+        put(&mut b, OFF_CAPS, u64::from(caps), 4);
+        let sb = sel_bytes(st.units);
+        put(&mut b, OFF_NUNITS, u64::from(st.units), 4);
+        put(&mut b, OFF_SEL_BYTES, sb as u64, 4);
+        put(&mut b, OFF_SEL_T, T_UNKNOWN, 8);
+        for u in 0..st.units {
+            if !st.unrecorded.contains(&u) {
+                let (i, bit) = (u as usize / 8, 1u8 << (u % 8));
+                b[PAGE_HEAD + i] |= bit; // want
+                b[PAGE_HEAD + sb + i] |= bit; // recorded
+            }
+        }
         put(&mut b, OFF_NONCE, nonce, 8);
         put(&mut b, OFF_PID, pid as u32 as u64, 4);
         put(&mut b, OFF_UID, u64::from(if st.read_only { uid.wrapping_add(1) } else { uid }), 4);
@@ -1097,6 +1216,51 @@ pub mod testing {
         pub fn bump_gen(&self) {
             self.map.u32_at(OFF_ST_GEN).fetch_add(1, Ordering::Release);
             unsafe { svcd_futex_wake(self.map.word_ptr(OFF_ST_GEN)) };
+        }
+
+        /// The selection generation (sel_gen: +1 per change of want[])
+        pub fn sel_gen(&self) -> u32 {
+            self.map.u32_at(OFF_SEL_GEN).load(Ordering::Acquire)
+        }
+
+        /// Whether controllers want variable `var` recorded
+        pub fn wanted(&self, var: u32) -> bool {
+            let (i, bit) = (PAGE_HEAD + var as usize / 8, var % 8);
+            self.map.u8_at(i).load(Ordering::Relaxed) >> bit & 1 != 0
+        }
+
+        /// Apply the selection as a writer does at the end of step `t`:
+        /// want[] becomes the recorded set, sel_applied the current
+        /// sel_gen (and `t` sel_t if the set changed), published with a
+        /// wake.
+        pub fn apply_selection(&self, t: u64) {
+            let m = &self.map;
+            let units = m.u32_at(OFF_NUNITS).load(Ordering::Relaxed);
+            let sb = m.u32_at(OFF_SEL_BYTES).load(Ordering::Relaxed) as usize;
+            let (g, changed) = loop {
+                let s1 = m.u32_at(OFF_CMD_GEN).load(Ordering::Acquire);
+                let g = m.u32_at(OFF_SEL_GEN).load(Ordering::Relaxed);
+                let want: Vec<u8> = (0..sb).map(|i| m.u8_at(PAGE_HEAD + i).load(Ordering::Relaxed)).collect();
+                std::sync::atomic::fence(Ordering::Acquire);
+                if s1 & 1 == 0 && m.u32_at(OFF_CMD_GEN).load(Ordering::Relaxed) == s1 {
+                    let mut changed = false;
+                    for (i, w) in want.into_iter().enumerate().take((units as usize).div_ceil(8)) {
+                        let r = m.u8_at(PAGE_HEAD + sb + i);
+                        changed |= r.swap(w, Ordering::Relaxed) != w;
+                    }
+                    break (g, changed);
+                }
+                std::thread::yield_now();
+            };
+            let seq = m.u32_at(OFF_ST_SEQ);
+            seq.fetch_add(1, Ordering::AcqRel);
+            m.u32_at(OFF_SEL_APPLIED).store(g, Ordering::Relaxed);
+            // (as the writer: the time of the last change)
+            if changed {
+                m.u64_at(OFF_SEL_T).store(t, Ordering::Relaxed);
+            }
+            seq.fetch_add(1, Ordering::Release);
+            self.bump_gen();
         }
 
         /// Write raw bytes into the page head (for odd cases)

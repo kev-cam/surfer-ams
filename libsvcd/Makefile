@@ -28,7 +28,10 @@ build/svcd: tools/svcd.c build/libsvcd.a
 build/ctl_%: tests/ctl_%.c build/libsvcd.a include/svcd.h include/svcd_nvc.h
 	$(CC) $(CFLAGS) -pthread -o $@ $< build/libsvcd.a
 
-test: all $(CTL_TESTS)
+build/nvc_parts: tests/nvc_parts.c build/libsvcd.a include/svcd.h include/svcd_nvc.h
+	$(CC) $(CFLAGS) -o $@ $< build/libsvcd.a
+
+test: all $(CTL_TESTS) build/nvc_parts
 	tests/run-ctl.sh
 	tests/run-vlt-ctl.sh
 	tests/run-live.sh

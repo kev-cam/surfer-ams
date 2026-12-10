@@ -9,6 +9,10 @@
 //! with wellen's own VCD reader, so the hierarchy is the one a VCD of the
 //! same run would give.  [`read_body`] replays the store into wellen's
 //! encoder: the time table and a [`wellen::SignalSource`].
+//!
+//! A variable that was not recorded for a while (selected out of a live
+//! run, see [`ctl`]) reads as the VCD unknown over that span: `x` bits,
+//! NaN for a real, an empty string for a string.
 
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::path::{Path, PathBuf};
@@ -44,6 +48,7 @@ const _: () = assert!(std::mem::size_of::<SegInfo>() == 64);
 
 type TimeFn = extern "C" fn(*mut c_void, u64, c_int);
 type ValueFn = extern "C" fn(*mut c_void, u32, *const c_char, usize);
+type NameFn = extern "C" fn(*mut c_void, *const c_char, u32, u32);
 
 unsafe extern "C" {
     fn svcd_store_open(dir: *const c_char, err: *mut c_char, errlen: usize) -> *mut RawStore;
@@ -75,6 +80,20 @@ unsafe extern "C" {
         text: *mut *const c_char,
         len: *mut usize,
         max_handle: *mut u32,
+        err: *mut c_char,
+        errlen: usize,
+    ) -> c_int;
+    fn svcd_nvc_var_of_handles(
+        s: *mut RawStore,
+        out: *mut u32,
+        n: usize,
+        err: *mut c_char,
+        errlen: usize,
+    ) -> c_int;
+    fn svcd_nvc_names(
+        s: *mut RawStore,
+        f: NameFn,
+        user: *mut c_void,
         err: *mut c_char,
         errlen: usize,
     ) -> c_int;
@@ -185,6 +204,49 @@ impl Store {
         }
         let bytes = unsafe { std::slice::from_raw_parts(text.cast::<u8>(), len) }.to_vec();
         Ok((bytes, maxh))
+    }
+
+    /// The store variable of each FST handle up to `max_handle` (index =
+    /// handle): the unit a live writer records or not
+    /// ([`Control::select`]); None for handles not in the store.
+    pub fn var_of_handles(&self, max_handle: u32) -> Result<Vec<Option<u32>>> {
+        self.need_nvc()?;
+        let n = max_handle as usize + 1;
+        let mut out = vec![u32::MAX; n];
+        let mut err = [0u8; 512];
+        let rc = unsafe {
+            svcd_nvc_var_of_handles(self.raw, out.as_mut_ptr(), n, err.as_mut_ptr().cast(), err.len())
+        };
+        if rc != 0 {
+            return Err(Error(err_string(&err)));
+        }
+        Ok(out.into_iter().map(|v| (v != u32::MAX).then_some(v)).collect())
+    }
+
+    /// Every variable path of the schema's header ("t1.u.cnt[7:0]"), with
+    /// its store variable and handle; aliases once per path.
+    pub fn names(&self) -> Result<Vec<(String, u32, u32)>> {
+        self.need_nvc()?;
+        extern "C" fn on_name(user: *mut c_void, path: *const c_char, var: u32, handle: u32) {
+            let v = unsafe { &mut *user.cast::<Vec<(String, u32, u32)>>() };
+            let p = unsafe { CStr::from_ptr(path) }.to_string_lossy().into_owned();
+            v.push((p, var, handle));
+        }
+        let mut v: Vec<(String, u32, u32)> = Vec::new();
+        let mut err = [0u8; 512];
+        let rc = unsafe {
+            svcd_nvc_names(
+                self.raw,
+                on_name,
+                (&mut v as *mut Vec<(String, u32, u32)>).cast(),
+                err.as_mut_ptr().cast(),
+                err.len(),
+            )
+        };
+        if rc != 0 {
+            return Err(Error(err_string(&err)));
+        }
+        Ok(v)
     }
 
     /// Replay with values as VCD tokens: `time(t)` for every time step,
@@ -574,6 +636,8 @@ struct Lazy {
     hierarchy: Arc<Hierarchy>,
     map: HandleMap,
     ident: Ident,
+    /// The store variable of each handle
+    var_of: Vec<Option<u32>>,
 }
 
 /// The times of what one snapshot covers.
@@ -632,6 +696,7 @@ impl Snapshot {
         let store = Store::open(&path)?;
         let (_, max_handle) = store.vcd_header()?;
         let map = HandleMap::new(&hierarchy, max_handle);
+        let var_of = store.var_of_handles(max_handle)?;
         drop(store);
         let empty = Snapshot {
             lazy: Arc::new(Lazy {
@@ -639,6 +704,7 @@ impl Snapshot {
                 hierarchy,
                 map,
                 ident,
+                var_of,
             }),
             covered: Arc::new(Covered {
                 segs: Vec::new(),
@@ -678,6 +744,17 @@ impl Snapshot {
     /// the last saved segment.  None for an empty store.
     pub fn reached(&self) -> Option<u64> {
         self.covered.reached
+    }
+
+    /// The store variable of FST handle `handle`: what a live writer
+    /// records or not ([`Control::select`], [`Control::recorded`]).
+    pub fn var_of(&self, handle: u32) -> Option<u32> {
+        self.lazy.var_of.get(handle as usize).copied().flatten()
+    }
+
+    /// The store variable of a signal of [`Snapshot::hierarchy`].
+    pub fn var_of_signal(&self, signal: SignalRef) -> Option<u32> {
+        self.var_of(self.lazy.map.handle(signal)?)
     }
 
     /// Takes in what the store has gained since this snapshot.

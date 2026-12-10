@@ -4,7 +4,7 @@
  * A controllable nvc-dialect writer for the control channel tests:
  *
  *   ctl_writer DIR NSTEPS [--every MS] [--vars N] [--seal-every K] [--fork] [--threads]
- *              [--chdir]
+ *              [--chdir] [--select]
  *
  * N F_INT variables (4-byte elements, 8 bits; default 8) under scope top,
  * unit 1 ns.  Step k is at t = 10k; variable i changes at every (i+1)th
@@ -21,6 +21,14 @@
  * (prints "fork: ok"); the parent then replaces the PAUSE with a RUN.
  * --threads: the steps run on a second thread.  --chdir: change to / after
  * opening the store (a relative DIR then no longer names it).
+ *
+ * --select: the variables can be selected (SVCD_CTL_CAP_SELECT), and the
+ * writer does what nvc's wave.c does: a variable selected out stops being
+ * recorded at once and is "pending"; its SVCD_NVC_M_OFF goes into the log
+ * at the end of the next step; one selected back records its value at the
+ * step it is selected at (or, if still pending, just cancels the M_OFF);
+ * keyframes carry the off-bitmap while a variable is off.  Every
+ * variable's value still changes (the keyframes hold the live values).
  *
  * After SIGINT it also prints "sigint_to_close_ms=N": from the signal to
  * the return of svcd_writer_close (CLOCK_MONOTONIC, in-process).
@@ -87,20 +95,35 @@ static void vcd_id(char *buf, uint32_t value)
 }
 
 static const char *dir;
-static int nsteps, every_ms, nvars = 8, seal_every, do_fork;
+static int nsteps, every_ms, nvars = 8, seal_every, do_fork, do_select;
 static svcd_writer *w;
 static char *wp;
 static int mark = 1;      /* the next record needs a TIME */
 static uint64_t first_t;  /* first record of the segment */
+static uint64_t cur_t;    /* the time of the last TIME in the log */
 static uint32_t *vals;
 static int seals, steps_done, was_stopped;
+/* --select, per variable (as wave.c's tap, svcd_off and svcd_pending):
+ * recorded (tapped), its M_OFF is in the log, its M_OFF is due */
+static uint8_t *rec_on, *rec_off, *rec_pend;
+static int npend, noff;
 
 static void seal_at(uint64_t t)
 {
-    size_t kflen = 8 + 4 * (size_t)nvars;
-    char *kf = (char *)malloc(kflen);
+    const size_t bm = noff ? 4 * (((size_t)nvars + 31) / 32) : 0;
+    size_t kflen = 8 + 4 * (size_t)nvars + bm;
+    char *kf = (char *)calloc(1, kflen);
     memcpy(kf, &t, 8);
     memcpy(kf + 8, vals, 4 * (size_t)nvars);
+    /* the long form: bit i of u32 word i / 32 = var i not recorded */
+    for (int i = 0; bm && i < nvars; ++i)
+        if (rec_off[i]) {
+            uint32_t word;
+            char *q = kf + 8 + 4 * (size_t)nvars + 4 * (size_t)(i / 32);
+            memcpy(&word, q, 4);
+            word |= 1u << (i % 32);
+            memcpy(q, &word, 4);
+        }
     if (wp != svcd_writer_log_begin(w)) ++seals;
     if (svcd_writer_seal(w, wp, first_t, t, kf, kflen)) {
         fprintf(stderr, "ctl_writer: seal failed\n");
@@ -120,6 +143,76 @@ static void put_time(uint64_t t)
     wp += 16;
     if (mark) first_t = t;
     mark = 0;
+    cur_t = t;
+}
+
+/* A record at t follows a TIME t in the same log */
+static void need_time(uint64_t t)
+{
+    if (mark || cur_t != t) put_time(t);
+}
+
+static void put_value(int i)
+{
+    uint32_t tag = (uint32_t)i;
+    memcpy(wp, &tag, 4);
+    memcpy(wp + 4, &vals[i], 4);
+    wp += 8;
+}
+
+/* wave.c's svcd_flush_off: the M_OFFs of the variables selected out at
+ * the step before, at the end of step t */
+static void flush_off(uint64_t t)
+{
+    wp = svcd_writer_grow(w, wp, 16 + 8 * (size_t)nvars);
+    need_time(t);
+    for (int i = 0; i < nvars; ++i) {
+        if (!rec_pend[i]) continue;
+        uint32_t tag = SVCD_NVC_M_OFF, v = (uint32_t)i;
+        memcpy(wp, &tag, 4);
+        memcpy(wp + 4, &v, 4);
+        wp += 8;
+        rec_pend[i] = 0;
+        rec_off[i] = 1;
+        ++noff;
+    }
+    npend = 0;
+}
+
+/* wave.c's svcd_apply_select, paused or not, at the end of step t */
+static void apply_select(uint64_t t)
+{
+    uint32_t n = 0;
+    const uint8_t *want = svcd_writer_ctl_want(w, &n);
+    if (!want || n != (uint32_t)nvars) {
+        fprintf(stderr, "ctl_writer: SELECT without a selection\n");
+        exit(1);
+    }
+    wp = svcd_writer_grow(w, wp, 16 + 8 * (size_t)nvars);
+    for (int i = 0; i < nvars; ++i) {
+        const int on = (want[i / 8] >> (i % 8)) & 1;
+        if (on && !rec_on[i]) {
+            /* the new tap records the value now (a pending M_OFF is
+             * cancelled: the value is the one recorded last) */
+            if (rec_pend[i]) {
+                rec_pend[i] = 0;
+                --npend;
+            }
+            if (rec_off[i]) {
+                rec_off[i] = 0;
+                --noff;
+            }
+            rec_on[i] = 1;
+            need_time(t);
+            put_value(i);
+        } else if (!on && rec_on[i]) {
+            rec_on[i] = 0;
+            rec_pend[i] = 1;
+            ++npend;
+        }
+    }
+    svcd_writer_commit(w, (size_t)(wp - svcd_writer_log_begin(w)), t);
+    svcd_writer_ctl_selected(w, t);
 }
 
 /* Hand the end of step t to the control channel, as nvc's svcd_end_step:
@@ -134,8 +227,12 @@ static int control(const svcd_ctl_poll *poll, uint64_t t, uint64_t t_next)
             if (wp != svcd_writer_log_begin(w)) seal_at(t);
             continue;
         case SVCD_HOLD_SELECT:
-            fprintf(stderr, "ctl_writer: SELECT without the cap\n");
-            exit(1);
+            if (!do_select) {
+                fprintf(stderr, "ctl_writer: SELECT without the cap\n");
+                exit(1);
+            }
+            apply_select(t);
+            continue;
         case SVCD_HOLD_STOP:
             return 1;
         default:
@@ -156,15 +253,14 @@ static void *run(void *arg)
             int any = 0;
             for (int i = 0; i < nvars; ++i) {
                 if (k && k % (i + 1)) continue;
-                if (!any) put_time(t);
-                any = 1;
                 vals[i] = (uint32_t)(k * 7 + i) & 0xff;
-                uint32_t tag = (uint32_t)i;
-                memcpy(wp, &tag, 4);
-                memcpy(wp + 4, &vals[i], 4);
-                wp += 8;
+                if (!rec_on[i]) continue; /* selected out: not recorded */
+                if (!any) need_time(t);
+                any = 1;
+                put_value(i);
             }
         }
+        if (npend) flush_off(t);
         size_t used = (size_t)(wp - svcd_writer_log_begin(w));
         if (svcd_writer_due(w, used) || (seal_every && k % seal_every == seal_every - 1))
             seal_at(t);
@@ -247,6 +343,7 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--fork")) do_fork = 1;
         else if (!strcmp(argv[i], "--threads")) threads = 1;
         else if (!strcmp(argv[i], "--chdir")) do_chdir = 1;
+        else if (!strcmp(argv[i], "--select")) do_select = 1;
         else return 2;
     }
     if (nvars < 1) nvars = 1;
@@ -283,12 +380,20 @@ int main(int argc, char **argv)
         return 1;
     }
     if (svcd_writer_put_schema(w, SVCD_NVC_DIALECT, blob.p, blob.len)) return 1;
-    svcd_ctl_opts o = {1, -9, 0,
+    svcd_ctl_opts o = {1, -9, do_select ? (uint32_t)nvars : 0,
                        SVCD_CTL_CAP_PAUSE | SVCD_CTL_CAP_STEP | SVCD_CTL_CAP_UNTIL
-                           | SVCD_CTL_CAP_SEAL | SVCD_CTL_CAP_STOP | SVCD_CTL_CAP_TNEXT};
+                           | SVCD_CTL_CAP_SEAL | SVCD_CTL_CAP_STOP | SVCD_CTL_CAP_TNEXT
+                           | (do_select ? SVCD_CTL_CAP_SELECT : 0),
+                       0};
     svcd_writer_ctl_open(w, &o);
     if (do_chdir && (do_fork || chdir("/") != 0)) return 2;
     vals = (uint32_t *)calloc((size_t)nvars, 4);
+    rec_on = (uint8_t *)malloc((size_t)nvars);
+    rec_off = (uint8_t *)calloc((size_t)nvars, 1);
+    rec_pend = (uint8_t *)calloc((size_t)nvars, 1);
+    /* every variable is tapped at the start, SVCD_RECORD or not: with
+     * none, the first hold's SELECT frees them after the first step */
+    memset(rec_on, 1, (size_t)nvars);
     wp = svcd_writer_log_begin(w);
 
     if (threads) {
@@ -313,6 +418,9 @@ int main(int argc, char **argv)
     if (interrupted) printf("interrupted\n");
     printf("steps=%d seals=%d\n", steps_done, seals);
     free(vals);
+    free(rec_on);
+    free(rec_off);
+    free(rec_pend);
     free(hdr.p);
     free(vars.p);
     free(blob.p);
