@@ -1240,6 +1240,10 @@ bool VerilatedVcd::svStart(const std::string& flushed) {
     const std::string info = std::string{"VerilatedVcd Super-VCD drop-in; Verilator "}
                              + Verilated::productVersion();
     put(SVCD_VLT_S_INFO, info.data(), info.size());
+    // The store unit: the time resolution, as the control channel's
+    // (svCtlOpen).  Outside the units a store can have the schema says
+    // "not declared".  The Verilator dialect never sets a segment time.
+    svcd_writer_set_unit(writerp, 1, static_cast<int32_t>(std::lround(std::log10(timeRes()))));
     if (svcd_writer_put_schema(writerp, SVCD_VLT_DIALECT, blob.data(), blob.size()) != 0) {
         VL_PRINTF_MT("%%Warning: svcd: cannot write %s/schema; writing plain VCD\n",
                      m_svDir.c_str());

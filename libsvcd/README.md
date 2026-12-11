@@ -20,6 +20,182 @@ OR Artistic-2.0) and compiles libsvcd in, so a runtime built from it is GPL.
 
 No link dependencies: zstd is loaded with dlopen (raw segments if absent).
 
+## Format 2
+
+`svcd version` says what a build writes and reads: `svcd (Super-VCD) format
+2 (reads 1-2; nvc records r1-r2)`.  Two numbers are kept apart:
+
+- the **store format** (1 or 2) is the layout of `schema`, `NNNNNN.seg`
+  and the cache files, and belongs to this library.  This library writes
+  format 2 always and reads both; `svcd info` shows `format    2`.
+- the **records** are the layout of a dialect's log and keyframe, and
+  belong to the dialect (the nvc dialect declares them in its schema,
+  `SVCD_NVC_S_FORMAT`; absent means r1).  A format 2 store may hold r1
+  records: that is what nvc, `tests/ctl_writer.c` and the Verilator
+  runtime write when built against this library, with their own record
+  encoders unchanged.  r2 records (below) need a format 2 store.
+
+What format 2 adds to a store:
+
+| | Format 1 | Format 2 |
+|---|---|---|
+| `schema` magic | `SVCDSCH1` | `SVCDSCH2` (kept by later formats: from 2 on the version is compared) |
+| `schema` head | 32 bytes | 48: also `head_len` (the dialect name starts there), and the **store unit** `unit_mul` x 10^`unit_exp` s (`svcd_writer_set_unit`; multiplier 0: not declared) |
+| segment head, bytes 40..63 | reserved | the segment's **time base**, a 128-bit count `base_hi:base_lo` of 10^`time_exp` s (`time_exp` -21..0, or `SVCD_EXP_NONE`: no segment time), and flags (0) |
+| cache file head, bytes 88..111 | unused | the same base, for the open segment as soon as its writer sets it |
+
+The store unit is the unit of every 64-bit time outside a log: a
+segment's `t_first`/`t_last`, `svcd_writer_commit`, the manifest, the
+index, the control channel.  It is fixed for a run.  A segment's time base
+(`svcd_writer_seg_time`, once per segment) is for dialects whose logs hold
+offsets from it in a unit of the segment's own, down to 1 zs: time needs a
+high dynamic range over a run, but one segment spans little of it.  The
+64-bit numbers are then an index (the floor in store units); the base plus
+the offsets are the truth.  r1 nvc records and Verilator records carry
+absolute times themselves and set no base.
+
+`svcd_time` (`svcd.h`) is an exact time, a 128-bit count x 10^exp s, with
+helpers to compare, rescale, convert to and from store units, parse
+(`"1.5us"`, `"250as"`) and print.  `svcd_analog_eval()` is the value of a
+real signal's event (a level, or a level and a slope per second) at a
+time: `level + slope * dt`, with `dt` and the three operations defined so
+that every reader gets the same bits (`tests/golden/eval-vectors*.txt`).
+
+Old and new on one host:
+
+- A format 1 program (an `svcd` built before, nvc's vendored copy) refuses
+  a format 2 store with `schema missing or not a schema`: it never
+  compared the version, so the magic had to change.
+- This library refuses a later format with `... is a format N store; this
+  svcd reads formats 1 to 2 (update svcd)`, and `svcd check` names a
+  segment whose head does not fit the schema (`000002.seg has format 1,
+  the schema says 2`).
+- The cache files and the control page keep their magic and layout: a
+  format 1 process never evicts a running format 2 writer's open segment,
+  and `svcd pause|step|run|seal|stop` of either format drive a writer of
+  the other.
+
+### Real signals as events (records r2)
+
+Whatever the simulator, a real-valued signal is a sequence of events, each
+a **level** or a **level and a slope**: from the time `t_event` the event
+began, `value(t) = level + slope * (t - t_event)`, slope per second.  A
+level is the slope-0 case and has no beginning.  Both are native kinds of
+the nvc dialect's records 2 (`include/svcd_nvc.h`); integers, bit vectors,
+enums and the rest are recorded as before.  Nothing about how a signal is
+drawn is stored; its physical unit (`V`, `A`) is data and can be.
+
+| | r1 | r2 |
+|---|---|---|
+| time records | `TIME` u64 + delta, `END` u64: absolute | `TIME2` uvarint dt + delta, `END2` uvarint dt: ticks of the segment's unit since the segment's base (less than 2^64 of them: a writer seals to move the base) |
+| a real | `F_REAL`: the double, a level per record | `F_ANALOG`: a form byte, the level, and if it has one the slope; `F_REAL` stays valid |
+| keyframe | u64 time, state, off-bitmap | exact time (24 bytes), state, off-bitmap; the time is the time reached at the seal, which can be later than the log's last step |
+| end of the run after a seal | a `TIME`, then `END` | `END2` alone in its segment: the events do not depend on where the run was cut |
+
+**Exact by default.**  The writer is given doubles.  A level or a slope is
+stored as binary32 when the double survives the round trip through `float`
+bit for bit (`svcd_fits32`: `0.5`, `-0.0`, an infinity; not `0.1`, not a
+NaN), else as binary64 -- each on its own, so an event takes 5 to 17 bytes
+after its tag.  A variable the producer declares low-precision
+(`SVCD_NVC_AF_LOWPREC` in its schema entry) is always stored as binary32,
+and what is stored is then its value for every reader.  A slope that
+would be stored as `+0.0` is not stored: the event is a level.  Anything
+else (`-0.0`, NaN payloads) comes back as it was given.
+
+**Nothing is re-based.**  The state of an analog variable (40 bytes,
+`svcd_nvc_astate`: in keyframes, and what a record leaves) is the event as
+it was recorded: level, slope and the exact time it began, with that
+time's own exponent; for a level the level alone.  A reader that starts
+at a keyframe evaluates the same event as one that read the run from its
+start, so it gets the same bits (`svcd_analog_eval`), and `svcd check`
+stays a comparison of bytes.  A variable selected back on is recorded
+with its event as it stands (form bit `PAST` and the original `t_event`
+if it has a slope).  "Not recorded" is the `M_OFF` state, never a value:
+readers of events get a flag, the token API says `rnan`, and forms with
+neither use the NaN `SVCD_NVC_NAN_UNRECORDED`.
+
+Reading (`include/svcd_nvc.h`):
+
+- `svcd_nvc_xreplay`, `_xreplay_segments`, `_xreplay_tail` are the
+  replays with exact times (`svcd_time`, in the unit of their segment)
+  and, for real variables, events (`svcd_nvc_event`: level, slope,
+  `t_event`, flags) instead of text.  Per time step a variable gives at
+  most one event, its state at the end of the step; a level given again is
+  dropped as a repeat, a slope given again at a later step is an event
+  (the line starts again there).  They read r1 stores too: times with the
+  header's `$timescale`, `F_REAL` values as levels with the record's exact
+  double (the tokens' `%.16g` does not round-trip one).
+- `svcd_nvc_reals_at` gives the event in force at a time for each real
+  variable, from the keyframe before the segment holding the time.
+- The token functions (`svcd_nvc_replay*`) are unchanged for r1.  For r2
+  their times are store units and a real is `r%.16g` of its level, so a
+  change of slope alone is not seen there; they refuse a store with a
+  segment finer than its unit (`replay: this store has steps finer than
+  its unit (use svcd_nvc_xreplay)`).
+
+Writing: a simulator encodes its own records with the header-only
+encoders of `svcd_nvc.h` (`svcd_nvc_put_time2`, `svcd_nvc_put_analog`,
+`svcd_nvc_put_analog_past`, `svcd_nvc_put_end2`; no allocation, no library
+call).  For tests, importers and other producers `include/svcd_nvcw.h` is
+a writer that does everything by itself -- schema, time records, each
+variable's state, keyframes, seals, `M_OFF` -- from calls like
+`svcd_nvcw_time(w, &t)`, `svcd_nvcw_slope(w, v, level, slope)`,
+`svcd_nvcw_end_step(w)`.  A segment takes the unit of the time its first
+step was given with; a step given with another exponent starts a new
+segment.
+
+The tool:
+
+- `svcd export-events STORE [-o FILE] [--reals] [--parts]` writes the
+  store as lossless text, one fact per line, times canonical (a count and
+  a power of ten), so the text depends neither on how the run was cut
+  into segments nor on the units the segments used.  Two runs of a design
+  are equal exactly when their texts are (`cmp`).  Everything after ` # `
+  is a comment for people.
+
+      svcd-events 1
+      unit 1e-9                               the store unit ("unit -": none)
+      var 1 real 0 V top.v                    handle, real|other, analog flags, unit|-, path
+      T 4000001 -9 S                          a time step: count, exponent, F(irst) S(tep) E(nd)
+      L 1 3fe0000000000000 # 0.5              a level: the bits of the double
+      S 1 4000000000000000 426d1a94a2000000 4000001 -9 # 2 1000000000000
+                                              level, slope, and when the event began
+      U 1                                     not recorded from this step
+      V 2 b0101                               a handle that is not real: its token
+
+  `--reals` leaves out the `V` lines and the other variables; `--parts`
+  replays segment by segment, each from the keyframe before it, as a
+  viewer does (the text is the same).  Both take in the committed bytes of
+  a segment a running writer still has open.
+- `svcd eval STORE TIME [GLOB...] [--from-start]` prints the value of each
+  real variable at TIME (`15ns`, `1.5us`, `250as`): `path bits value L`,
+  `path bits value S count exp` (when its event began), or `path
+  7ff8000000000002 nan U`.  It starts from the keyframe before the segment
+  holding TIME; `--from-start` replays the whole store instead and prints
+  the same lines.  Nothing is printed for a time before the first step.
+- `svcd info` adds, where they apply, the exact extent of the run next to
+  the store units, the segments' units when they are not all the store's,
+  and what is stored how:
+
+      time      0 .. 6000000  (0s .. 6ms)
+      units     1 ns x 1 segment, 1 as x 4, 1 ns x 1
+      reals     2 variables (0 low-precision): 2008 events, 2001 with a slope; narrow: 2008 levels, 1 slopes
+
+- `svcd check` also checks, per segment: the base is the segment's start
+  and not before the end of the segment before; the keyframe's time is
+  not before the log's last time; every `PAST` time is a time some segment
+  so far can hold; a low-precision variable has only binary32 forms; and,
+  as before, that replay reaches the keyframe's state.
+- `svcd export-vcd` cannot keep a slope: a real is one `r%.16g` line per
+  event whose level differs from the last one written, the level at the
+  event's time, and nothing between events.  When the store has events
+  with a slope the file starts with `$comment svcd: N events with a slope
+  written as levels; svcd export-events has them $end` and the sentence
+  goes to stderr.  Times are store units, the header's `$timescale`, never
+  rescaled: a store with a segment finer than its unit, or with a unit
+  below 1 fs, is refused (use `export-events`).  Stores without slopes
+  export what they did.
+
 ## Verilator
 
 `verilator/include/verilated_vcd_c.{h,cpp}` replace Verilator's VCD writer
@@ -109,6 +285,12 @@ sealed, with the signals' values as the keyframe.
 FST writer formats them, a handle written when its value is not the one
 written last (FST drops repeats), delta cycles folded into their time
 step.  `svcd check` replays each segment from the previous keyframe.
+
+nvc writes r1 records (its vendored copy of this library is format 1
+until it is vendored again; then format 2 with r1 records, unless its
+`wave.c` is changed to write r2: see "Real signals as events").  Every
+store it has written stays readable, and `svcd export-events` and the
+exact replays give its reals as the doubles they are.
 
 ## Index
 
@@ -509,7 +691,8 @@ segment after a seal while paused (also of the step that turned the
 variable off, several in a row, and still in the open segment), and
 `SVCD_RECORD=none`, each export compared with one made from an
 uncontrolled run, and replayed segment by segment (`tests/nvc_parts.c`,
-as Surfer does) to the same as whole.
+as Surfer does) to the same as whole, and several segments in one call
+(from every segment: two, and up to 64) to the same as one by one.
 `tests/make-select-fixture.sh` remakes `rust/tests/data/select.svcd`, the
 store the Rust tests read unknown spans from.
 
@@ -520,6 +703,40 @@ and on one), pause while running, a seal while paused, stop while paused
 and while running (the loop ends at `gotFinish()`), a close from another
 thread while paused, and deferred tracing (no channel).  The exports of
 controlled runs must equal an uncontrolled run's and the plain VCD.
+
+`tests/run-ams.sh` is format 2 and the analog records.  It checks exact
+time, the evaluation rule and the record encoders against the hand-kept
+vectors (`tests/eval_vectors.c`, `tests/golden/*-vectors.txt`; once more
+with the library's 128-bit arithmetic in its portable form) and the
+format 2 store layer through the plain writer and reader
+(`tests/store2.c`).  Then the seven stores of `tests/ams_gen.c`, written
+with `svcd_nvcw` from numbers made without libm (`ramp`, `tri`, `widths`,
+`integ`, `burst`, `far`, `select`: slopes and jumps, every narrow and wide
+form, a slow integrator, a burst of 250 as steps inside a run of ns steps,
+times past 2^64 zs, variables selected out and back): each must pass
+`svcd check` and export the committed golden (`tests/golden/ams-*.events`)
+whole and by parts, and so must the same case cut into other segments (a
+256-byte segment size, a seal every 3 steps and every step, no
+compression, the end alone in a segment); `svcd eval` from a keyframe,
+`svcd eval --from-start` and the golden `.eval` must agree at each of
+those; values worked out by hand are in the script.  Further: a reader
+following a writer (the open segment, a step whose bytes are not
+committed yet), logs cut at every length (`nvc_parts --truncate`),
+replays of several segments that start in the rest of a time step
+(`nvc_parts --range`), the VCD export of slopes, the refusals (a later format, records r3, stores
+written wrong by hand: `ams_gen bad-*`), and that the format 1 fixtures
+export the VCD the v1 `svcd` exported (`tests/golden/v1-*.vcd`).
+`tests/make-ams-fixtures.sh` remakes the fixtures the Rust and Surfer
+tests read (`rust/tests/data/ams-*.svcd`, `../examples/svcd/ams-*.svcd`)
+and the goldens (also copied to `rust/tests/data/golden`).
+
+`tests/run-compat.sh` builds the last format 1 tree from git (commit
+39c22d3c: library, `svcd`, `ctl_writer`) and runs it beside this one: v1
+stores read by v2 (sealed, and live while v2 steps the v1 writer), v2
+stores (r1 records from `ctl_writer`, r2 from `ams_gen`) refused by v1,
+each side's cache files used by the other, an eviction by either side
+that leaves the other's open segment, and the v1 CLI driving a v2
+writer.  Skipped without the git history.
 
 `tests/run-index.sh` starts a private Valkey (or Redis) on a unix socket
 and checks registration, segments announced by the savers, `find`,

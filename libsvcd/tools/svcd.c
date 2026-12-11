@@ -25,6 +25,8 @@ static int usage(void)
             "       svcd check STORE       (files, hashes, keyframe replay)\n"
             "       svcd cache STORE       (map every segment through the cache; the open one)\n"
             "       svcd export-vcd STORE [-o FILE]  (-o needed for an nvc store)\n"
+            "       svcd export-events STORE [-o FILE] [--reals] [--parts]  (lossless text, exact times)\n"
+            "       svcd eval STORE TIME [GLOB...] [--from-start]  (real variables at TIME, e.g. 15ns)\n"
             "       svcd reindex [--clear] PATH...  (every store under the paths)\n"
             "       svcd find                 (runs, newest first; -n N, default 50)\n"
             "       svcd find RUN             (its slices and segments)\n"
@@ -1163,10 +1165,225 @@ static int index_main(const char *addr, int argc, char **argv)
     return rc;
 }
 
+/* info: "units     1 ns x 1 segment, 1 as x 4, 1 ns x 1": runs of equal
+ * segment units, in order; nothing if every segment has the store's unit
+ * (or none) */
+static void info_units(svcd_store *s)
+{
+    const size_t n = svcd_store_nsegs(s);
+    uint32_t umul = 0;
+    int32_t uexp = 0;
+    int differ = 0, first = 1;
+    const int have_unit = svcd_store_unit(s, &umul, &uexp) == 0;
+    for (size_t i = 0; i < n; ++i) {
+        const int32_t e = svcd_store_seg(s, i)->time_exp;
+        if (e != SVCD_EXP_NONE && !(have_unit && umul == 1 && e == uexp)) differ = 1;
+    }
+    if (!differ) return;
+    printf("units     ");
+    for (size_t i = 0; i < n;) {
+        const int32_t e = svcd_store_seg(s, i)->time_exp;
+        size_t j = i;
+        while (j < n && svcd_store_seg(s, j)->time_exp == e) ++j;
+        if (!first) printf(", ");
+        if (e == SVCD_EXP_NONE)
+            printf("none");
+        else {
+            svcd_time one;
+            char unit[64];
+            svcd_time_set(&one, 1, 0, e);
+            svcd_time_format_exact(&one, unit, sizeof unit);
+            size_t nd = strspn(unit, "0123456789.");
+            printf("%.*s %s", (int)nd, unit, unit + nd);
+        }
+        printf(" x %zu", j - i);
+        if (first) printf(" segment%s", j - i == 1 ? "" : "s");
+        first = 0;
+        i = j;
+    }
+    printf("\n");
+}
+
+/*----------------------------------------------------------------------
+ * svcd eval STORE TIME [GLOB...] [--from-start]: the value of each real
+ * variable at TIME.  From the keyframe before the segment holding TIME
+ * (svcd_nvc_reals_at), or with --from-start from a replay of the whole
+ * store: the same lines, bit for bit.
+ */
+typedef struct eval_ctx {
+    svcd_time t;
+    svcd_nvc_event *ev; /* [handle]: the event in force */
+    uint8_t *have;
+    size_t n;
+    int past; /* --from-start: the replay has passed TIME */
+} eval_ctx;
+
+static void eval_event(void *user, const svcd_nvc_event *ev)
+{
+    eval_ctx *c = (eval_ctx *)user;
+    if (c->past || ev->handle >= c->n) return;
+    c->ev[ev->handle] = *ev;
+    c->have[ev->handle] = 1;
+}
+
+static void eval_time(void *user, const svcd_time *t, int kind)
+{
+    eval_ctx *c = (eval_ctx *)user;
+    (void)kind;
+    if (svcd_time_cmp(t, &c->t) > 0) c->past = 1;
+}
+
+/* A 128-bit count in decimal */
+static const char *eval_count(const svcd_time *t, char *buf, size_t n)
+{
+    char *p = buf + n;
+    uint64_t hi = t->hi, lo = t->lo;
+    *--p = 0;
+    do {
+        /* (hi:lo) / 10 by 32-bit limbs */
+        uint64_t limb[4] = {hi >> 32, hi & 0xffffffffu, lo >> 32, lo & 0xffffffffu}, r = 0;
+        for (int i = 0; i < 4; ++i) {
+            const uint64_t x = (r << 32) | limb[i];
+            limb[i] = x / 10;
+            r = x % 10;
+        }
+        hi = (limb[0] << 32) | limb[1];
+        lo = (limb[2] << 32) | limb[3];
+        *--p = (char)('0' + r);
+    } while ((hi | lo) && p > buf);
+    return p;
+}
+
+static int eval_by_handle(const void *a, const void *b)
+{
+    const sel_name *x = (const sel_name *)a, *y = (const sel_name *)b;
+    return x->var < y->var ? -1 : x->var > y->var; /* (var holds the handle here) */
+}
+
+static void eval_name_cb(void *user, const char *path, uint32_t var, uint32_t handle)
+{
+    (void)var;
+    sel_name_cb(user, path, handle, handle);
+}
+
+static int eval_main(svcd_store *s, int argc, char **argv)
+{
+    char err[512] = "";
+    eval_ctx c;
+    sel_names ns = {NULL, 0, 0, 0};
+    const char *when = NULL;
+    int from_start = 0, rc = 1, nglobs = 0;
+    uint8_t *want = NULL, *match = NULL; /* per handle; per name */
+    uint32_t records = 0, maxh = 0;
+    const char *text;
+    size_t tlen;
+    memset(&c, 0, sizeof c);
+    for (int i = 3; i < argc; ++i) {
+        if (!strcmp(argv[i], "--from-start")) from_start = 1;
+        else if (!when) when = argv[i];
+        else ++nglobs;
+    }
+    if (!when) return usage();
+    if (strcmp(svcd_store_dialect(s), SVCD_NVC_DIALECT)) {
+        fprintf(stderr, "svcd: eval: dialect '%s' has no real events (nvc stores only)\n",
+                svcd_store_dialect(s));
+        return 1;
+    }
+    if (svcd_nvc_schema_info(s, &records, NULL, NULL, err, sizeof err)
+        || svcd_nvc_vcd_header(s, &text, &tlen, &maxh, err, sizeof err)) {
+        fprintf(stderr, "%s\n", err);
+        return 1;
+    }
+    if (records != 2) {
+        fprintf(stderr, "eval: this store has r1 records\n");
+        return 1;
+    }
+    if (svcd_time_parse_exact(when, &c.t)) {
+        fprintf(stderr, "svcd: eval: '%s' is not a time (102ns, 1.5us, 250as, 0)\n", when);
+        return 1;
+    }
+    c.n = (size_t)maxh + 1;
+    c.ev = (svcd_nvc_event *)calloc(c.n, sizeof *c.ev);
+    c.have = (uint8_t *)calloc(c.n, 1);
+    if (!c.ev || !c.have || svcd_nvc_names(s, eval_name_cb, &ns, err, sizeof err) || ns.oom) {
+        fprintf(stderr, "svcd: eval: %s\n", *err ? err : "out of memory");
+        goto done;
+    }
+    qsort(ns.v, ns.n, sizeof *ns.v, eval_by_handle);
+    /* With GLOBs only the handles of the paths they match are asked for */
+    if (nglobs) {
+        if (!(want = (uint8_t *)calloc(c.n, 1)) || !(match = (uint8_t *)calloc(ns.n + 1, 1))) {
+            fprintf(stderr, "svcd: eval: out of memory\n");
+            goto done;
+        }
+        for (size_t i = 0; i < ns.n; ++i)
+            for (int a = 3; a < argc && !match[i]; ++a)
+                if (strcmp(argv[a], "--from-start") && argv[a] != when
+                    && sel_match(argv[a], ns.v[i].path)) {
+                    match[i] = 1;
+                    if (ns.v[i].var < c.n) want[ns.v[i].var] = 1;
+                }
+    }
+    if (from_start) {
+        svcd_nvc_sink k;
+        k.time = eval_time;
+        k.value = NULL;
+        k.event = eval_event;
+        k.user = &c;
+        if (svcd_nvc_xreplay(s, want, want ? c.n : 0, &k, err, sizeof err)) {
+            fprintf(stderr, "%s\n", err);
+            goto done;
+        }
+    } else if (svcd_nvc_reals_at(s, &c.t, want, want ? c.n : 0, eval_event, &c, err, sizeof err)) {
+        fprintf(stderr, "%s\n", err);
+        goto done;
+    }
+    /* One line per path of a real variable, in handle order */
+    for (size_t i = 0; i < ns.n; ++i) {
+        const uint32_t h = ns.v[i].var;
+        if (h >= c.n || !c.have[h]) continue;
+        if (match && !match[i]) continue;
+        const svcd_nvc_event *ev = &c.ev[h];
+        if (ev->flags & SVCD_NVC_EV_UNRECORDED) {
+            printf("%s %016llx nan U\n", ns.v[i].path, (unsigned long long)SVCD_NVC_NAN_UNRECORDED);
+            continue;
+        }
+        const int has_slope = (ev->flags & SVCD_NVC_EV_SLOPE) != 0;
+        const double v = svcd_analog_eval(ev->level, ev->slope, has_slope, &c.t, &ev->t_event);
+        uint64_t bits;
+        char g[40];
+        memcpy(&bits, &v, 8);
+        /* (one spelling for every NaN: its bits are in the hex) */
+        if ((bits & UINT64_C(0x7fffffffffffffff)) > UINT64_C(0x7ff0000000000000))
+            snprintf(g, sizeof g, "nan");
+        else
+            snprintf(g, sizeof g, "%.17g", v);
+        if (has_slope) {
+            svcd_time te = ev->t_event;
+            char num[64];
+            svcd_time_canon(&te);
+            printf("%s %016llx %s S %s %d\n", ns.v[i].path, (unsigned long long)bits, g,
+                   eval_count(&te, num, sizeof num), (int)te.exp);
+        } else
+            printf("%s %016llx %s L\n", ns.v[i].path, (unsigned long long)bits, g);
+    }
+    rc = 0;
+
+done:
+    for (size_t i = 0; i < ns.n; ++i) free(ns.v[i].path);
+    free(ns.v);
+    free(c.ev);
+    free(c.have);
+    free(want);
+    free(match);
+    return rc;
+}
+
 int main(int argc, char **argv)
 {
     if (argc >= 2 && !strcmp(argv[1], "version")) {
-        printf("svcd (Super-VCD) format %d\n", SVCD_FORMAT_VERSION);
+        printf("svcd (Super-VCD) format %d (reads %d-%d; nvc records r1-r2)\n", SVCD_FORMAT_VERSION,
+               SVCD_FORMAT_MIN, SVCD_FORMAT_VERSION);
         return 0;
     }
     {
@@ -1194,6 +1411,8 @@ int main(int argc, char **argv)
     int rc = 0;
     if (!strcmp(cmd, "info")) {
         uint64_t raw = 0, stored = 0, files = 0;
+        svcd_nvc_counts nvc_reals;
+        memset(&nvc_reals, 0, sizeof nvc_reals);
         size_t n = svcd_store_nsegs(s);
         for (size_t i = 0; i < n; ++i) {
             const svcd_seg_info *g = svcd_store_seg(s, i);
@@ -1202,14 +1421,51 @@ int main(int argc, char **argv)
             files += g->file_bytes;
         }
         printf("dialect   %s\n", svcd_store_dialect(s));
+        {
+            /* The store format, and for the nvc dialect its records (the
+             * Verilator dialect has one layout in every format) */
+            uint32_t records = 0, umul;
+            int32_t uexp;
+            if (!strcmp(svcd_store_dialect(s), SVCD_NVC_DIALECT)
+                && svcd_nvc_schema_info(s, &records, NULL, NULL, NULL, 0) != 0)
+                records = 0;
+            if (records)
+                printf("format    %d, records r%u\n", svcd_store_format(s), records);
+            else
+                printf("format    %d\n", svcd_store_format(s));
+            if (svcd_store_unit(s, &umul, &uexp) == 0) {
+                /* "1 ns", "10 ps", "250 as": exact, down to zs */
+                svcd_time one;
+                char unit[64];
+                svcd_time_from_units(&one, 1, umul, uexp);
+                svcd_time_format_exact(&one, unit, sizeof unit);
+                size_t nd = strspn(unit, "0123456789.");
+                printf("unit      %.*s %s\n", (int)nd, unit, unit + nd);
+            }
+        }
         svcd_ident id;
         if (svcd_ident_read(dir, &id) == 0)
             printf("run       %s, slice %s (%s, pid %lld on %s)\n", id.run, id.slice, id.state,
                    id.pid, id.host);
         printf("segments  %zu\n", n);
-        if (n)
-            printf("time      %llu .. %llu\n", (unsigned long long)svcd_store_seg(s, 0)->t_first,
+        if (n) {
+            /* Store units; with segment time bases also exact: the first
+             * base .. the time reached at the last seal */
+            const svcd_seg_info *g0 = svcd_store_seg(s, 0);
+            svcd_time t0, t1;
+            printf("time      %llu .. %llu", (unsigned long long)g0->t_first,
                    (unsigned long long)svcd_store_seg(s, n - 1)->t_last);
+            if (g0->time_exp != SVCD_EXP_NONE && !strcmp(svcd_store_dialect(s), SVCD_NVC_DIALECT)
+                && svcd_nvc_seg_end(s, n - 1, &t1, NULL, 0) == 0) {
+                char a[64], b[64];
+                svcd_time_set(&t0, g0->base_lo, g0->base_hi, g0->time_exp);
+                svcd_time_format_exact(&t0, a, sizeof a);
+                svcd_time_format_exact(&t1, b, sizeof b);
+                printf("  (%s .. %s)", a, b);
+            }
+            printf("\n");
+            info_units(s);
+        }
         printf("raw       %llu bytes\n", (unsigned long long)raw);
         printf("on disk   %llu bytes (%.2fx)\n", (unsigned long long)files,
                files ? (double)raw / (double)files : 0.0);
@@ -1233,6 +1489,7 @@ int main(int argc, char **argv)
                     printf("not recorded: %llu span%s (%llu keyframe%s with an off-bitmap)\n",
                            (unsigned long long)c.offs, c.offs == 1 ? "" : "s",
                            (unsigned long long)c.kf_bitmaps, c.kf_bitmaps == 1 ? "" : "s");
+                nvc_reals = c;
             } else
                 fprintf(stderr, "%s\n", err);
         }
@@ -1249,6 +1506,13 @@ int main(int argc, char **argv)
                 svcd_ctl_close(c);
             }
         }
+        if (nvc_reals.reals)
+            printf("reals     %llu variable%s (%llu low-precision): %llu events, %llu with a slope; "
+                   "narrow: %llu levels, %llu slopes\n",
+                   (unsigned long long)nvc_reals.reals, nvc_reals.reals == 1 ? "" : "s",
+                   (unsigned long long)nvc_reals.lowprec, (unsigned long long)nvc_reals.events,
+                   (unsigned long long)nvc_reals.slopes, (unsigned long long)nvc_reals.level32,
+                   (unsigned long long)nvc_reals.slope32);
     } else if (!strcmp(cmd, "cache")) {
         size_t n = svcd_store_nsegs(s);
         uint64_t bytes = 0;
@@ -1310,6 +1574,37 @@ int main(int argc, char **argv)
             fprintf(stderr, "%s\n", err);
             rc = 1;
         }
+    } else if (!strcmp(cmd, "export-events")) {
+        const char *out = NULL;
+        unsigned flags = 0;
+        for (int i = 3; i < argc; ++i)
+            if (!strcmp(argv[i], "-o") && i + 1 < argc) out = argv[++i];
+            else if (!strcmp(argv[i], "--reals")) flags |= SVCD_NVC_XE_REALS;
+            else if (!strcmp(argv[i], "--parts")) flags |= SVCD_NVC_XE_PARTS;
+            else { svcd_store_close(s); return usage(); }
+        if (strcmp(svcd_store_dialect(s), SVCD_NVC_DIALECT)) {
+            fprintf(stderr, "svcd: export-events: dialect '%s' has no events (nvc stores only)\n",
+                    svcd_store_dialect(s));
+            rc = 1;
+        } else {
+            FILE *f = out ? fopen(out, "wb") : stdout;
+            if (!f) {
+                fprintf(stderr, "svcd: cannot write %s\n", out);
+                rc = 1;
+            } else {
+                if (svcd_nvc_export_events(s, f, flags, err, sizeof err)) {
+                    fprintf(stderr, "%s\n", err);
+                    rc = 1;
+                }
+                if ((out ? fclose(f) : fflush(f)) != 0 && !rc) {
+                    fprintf(stderr, "svcd: cannot write %s\n", out ? out : "the output");
+                    rc = 1;
+                }
+            }
+        }
+    } else if (!strcmp(cmd, "eval")) {
+        rc = eval_main(s, argc, argv);
+        if (rc == 2) { svcd_store_close(s); return 2; }
     } else {
         rc = usage();
     }

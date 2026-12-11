@@ -2,16 +2,19 @@
 # Super-VCD (libsvcd).  `make`, `make test`.
 CC ?= cc
 CFLAGS ?= -O2 -g
-CFLAGS += -Wall -Wextra -fPIC -Iinclude -Isrc
+# -ffp-contract=off: the value of a real signal's event (svcd_analog_eval)
+# is a multiply and an add, each rounded on its own; every reader must get
+# the same bits
+CFLAGS += -Wall -Wextra -fPIC -Iinclude -Isrc -ffp-contract=off
 PREFIX ?= /usr/local
-SRCS = src/svcd_util.c src/svcd_cache.c src/svcd_ctl.c src/svcd_writer.c src/svcd_reader.c src/svcd_vlt.c src/svcd_nvc.c src/svcd_ring.c src/svcd_index.c
+SRCS = src/svcd_util.c src/svcd_cache.c src/svcd_ctl.c src/svcd_writer.c src/svcd_reader.c src/svcd_vlt.c src/svcd_nvc.c src/svcd_nvcw.c src/svcd_ring.c src/svcd_index.c
 OBJS = $(SRCS:src/%.c=build/%.o)
 
 CTL_TESTS = build/ctl_writer build/ctl_lease build/ctl_close_race
 
 all: build/libsvcd.a build/libsvcd.so build/svcd
 
-build/%.o: src/%.c include/svcd.h include/svcd_vlt.h include/svcd_ring.h include/svcd_nvc.h include/svcd_index.h src/svcd_internal.h
+build/%.o: src/%.c include/svcd.h include/svcd_vlt.h include/svcd_ring.h include/svcd_nvc.h include/svcd_nvcw.h include/svcd_index.h src/svcd_internal.h
 	@mkdir -p build
 	$(CC) $(CFLAGS) -c -o $@ $<
 
@@ -21,7 +24,7 @@ build/libsvcd.a: $(OBJS)
 build/libsvcd.so: $(OBJS)
 	$(CC) -shared -o $@ $^
 
-build/svcd: tools/svcd.c build/libsvcd.a
+build/svcd: tools/svcd.c build/libsvcd.a include/svcd.h include/svcd_vlt.h include/svcd_nvc.h include/svcd_index.h
 	$(CC) $(CFLAGS) -o $@ $< build/libsvcd.a
 
 # Control channel test helpers (tests/run-ctl.sh builds its own copies)
@@ -31,11 +34,30 @@ build/ctl_%: tests/ctl_%.c build/libsvcd.a include/svcd.h include/svcd_nvc.h
 build/nvc_parts: tests/nvc_parts.c build/libsvcd.a include/svcd.h include/svcd_nvc.h
 	$(CC) $(CFLAGS) -o $@ $< build/libsvcd.a
 
-test: all $(CTL_TESTS) build/nvc_parts
+# Exact time, the evaluation rule and the record encoders against
+# tests/golden/*-vectors.txt (tests/run-ams.sh); the second one has the
+# library's 128-bit arithmetic in its portable form, which no compiler
+# here would otherwise build
+build/eval_vectors: tests/eval_vectors.c build/libsvcd.a include/svcd.h include/svcd_nvc.h
+	$(CC) $(CFLAGS) -ffp-contract=off -o $@ $< build/libsvcd.a
+build/eval_vectors_2limb: tests/eval_vectors.c src/svcd_util.c include/svcd.h include/svcd_nvc.h src/svcd_internal.h
+	$(CC) $(CFLAGS) -ffp-contract=off -DSVCD_NO_INT128 -o $@ tests/eval_vectors.c src/svcd_util.c
+
+# The stores of the analog tests (tests/run-ams.sh, tests/make-ams-fixtures.sh)
+build/ams_gen: tests/ams_gen.c build/libsvcd.a include/svcd.h include/svcd_nvc.h include/svcd_nvcw.h
+	$(CC) $(CFLAGS) -ffp-contract=off -o $@ $< build/libsvcd.a
+
+# The store layer of format 2 (tests/run-ams.sh)
+build/store2: tests/store2.c build/libsvcd.a include/svcd.h
+	$(CC) $(CFLAGS) -o $@ $< build/libsvcd.a
+
+test: all $(CTL_TESTS) build/nvc_parts build/ams_gen build/eval_vectors build/eval_vectors_2limb build/store2
 	tests/run-ctl.sh
 	tests/run-vlt-ctl.sh
 	tests/run-live.sh
 	tests/run-cache.sh
+	tests/run-ams.sh
+	tests/run-compat.sh
 	tests/run-index.sh
 	tests/run-verilator.sh
 

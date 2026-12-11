@@ -1,0 +1,5 @@
+format    2, records r2
+unit      1 ns
+segments  6
+time      0 .. 190  (0s .. 190ns)
+reals     3 variables (0 low-precision): 24 events, 8 with a slope; narrow: 24 levels, 8 slopes

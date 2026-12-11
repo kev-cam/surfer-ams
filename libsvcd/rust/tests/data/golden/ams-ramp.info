@@ -1,0 +1,6 @@
+format    2, records r2
+unit      1 fs
+segments  1
+time      0 .. 1000000000  (0s .. 1us)
+units     1 ns x 1 segment
+reals     1 variable (0 low-precision): 101 events, 100 with a slope; narrow: 101 levels, 100 slopes

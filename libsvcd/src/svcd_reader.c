@@ -28,6 +28,15 @@ struct svcd_store {
     svcd_cache cache; /* dirfd -1: none */
     int cache_tried;
     uint64_t map_stats[3]; /* from the cache, decompressed into it, into memory (atomic) */
+    uint32_t format;       /* of the schema: 1 or 2 */
+    uint32_t unit_mul;     /* the store unit; 0: not declared */
+    int32_t unit_exp;
+    /* Segment files left out by the last scan because their head does not
+     * fit the schema (svcd_store_check names the first) */
+    size_t nbad;
+    char bad_name[32];
+    uint32_t bad_version;
+    int bad_why; /* SVCD_SCAN_FORMAT or SVCD_SCAN_UNIT */
 };
 
 /* A mapped (or, without a cache, loaded) segment */
@@ -35,7 +44,13 @@ struct svcd_view {
     void *map;
     size_t maplen;
     void *log_heap, *kf_heap;
+    /* A saved segment's time base never changes: copied in.  The open
+     * segment's is read from the writer's header at each call. */
+    svcd_time base; /* exp SVCD_EXP_NONE: none */
+    int open;
 };
+
+enum { SVCD_SCAN_FORMAT = 1, SVCD_SCAN_UNIT = 2 };
 
 static int svcd_seg_cmp(const void *a, const void *b)
 {
@@ -43,8 +58,12 @@ static int svcd_seg_cmp(const void *a, const void *b)
     return x < y ? -1 : x > y;
 }
 
-/* Header, footer and block table of one segment file. */
-static int svcd_scan_seg(int dirfd, const char *name, svcd_seg_info *si)
+/* Header, footer and block table of one segment file of a format `format`
+ * store.  0, -1 (not a whole segment: a saver may still be writing it), or
+ * SVCD_SCAN_*: a whole segment whose head does not fit the schema (*version:
+ * the head's). */
+static int svcd_scan_seg(int dirfd, const char *name, uint32_t format, svcd_seg_info *si,
+                         uint32_t *version)
 {
     int fd = openat(dirfd, name, O_RDONLY | O_CLOEXEC);
     if (fd < 0) return -1;
@@ -57,11 +76,28 @@ static int svcd_scan_seg(int dirfd, const char *name, svcd_seg_info *si)
     if (svcd_read_all(fd, &f, sizeof f, (uint64_t)st.st_size - sizeof f)
         || memcmp(f.magic, SVCD_FOOT_MAGIC, 8) || f.total_len != (uint64_t)st.st_size)
         goto out;
+    *version = h.version;
+    if (h.version != format) {
+        rc = SVCD_SCAN_FORMAT;
+        goto out;
+    }
     memset(si, 0, sizeof *si);
     si->seq = h.seq;
     si->t_first = h.t_first;
     si->t_last = h.t_last;
     si->file_bytes = (uint64_t)st.st_size;
+    si->version = h.version;
+    si->time_exp = SVCD_EXP_NONE;
+    if (h.version >= 2 && h.time_exp != SVCD_EXP_NONE) {
+        /* Format 1 heads have reserved words here, whatever they hold */
+        if (h.time_exp < SVCD_EXP_MIN || h.time_exp > SVCD_EXP_MAX) {
+            rc = SVCD_SCAN_UNIT;
+            goto out;
+        }
+        si->base_lo = h.base_lo;
+        si->base_hi = h.base_hi;
+        si->time_exp = h.time_exp;
+    }
     {
         uint64_t off = sizeof h;
         for (uint32_t b = 0; b < h.nblocks; ++b) {
@@ -97,35 +133,73 @@ svcd_store *svcd_store_open(const char *dir, char *err, size_t errlen)
     s->dir = strdup(dir);
 
     int fd = openat(s->dirfd, "schema", O_RDONLY | O_CLOEXEC);
-    svcd_schema_head h;
-    if (fd < 0 || svcd_read_all(fd, &h, sizeof h, 0) || memcmp(h.magic, SVCD_SCHEMA_MAGIC, 8)) {
+    /* The first 32 bytes are the same in every format; magic and version
+     * (the first 16) say which */
+    svcd_schema_head2 h;
+    struct stat st;
+    memset(&h, 0, sizeof h);
+    if (fd < 0 || svcd_read_all(fd, &h, 16, 0)
+        || (memcmp(h.magic, SVCD_SCHEMA_MAGIC, 8) && memcmp(h.magic, SVCD_SCHEMA_MAGIC2, 8))) {
         svcd_seterr(err, errlen, "svcd: %s/schema missing or not a schema", dir);
-        if (fd >= 0) close(fd);
-        svcd_store_close(s);
-        return NULL;
+        goto fail;
     }
-    s->dialect = (char *)calloc(1, h.dialect_len + 1);
+    {
+        const int two = !memcmp(h.magic, SVCD_SCHEMA_MAGIC2, 8);
+        if (two ? h.version < 2 : h.version != 1) {
+            svcd_seterr(err, errlen, "svcd: %s/schema: format %d magic with version %u (damaged)",
+                        dir, two ? 2 : 1, h.version);
+            goto fail;
+        }
+        if (h.version > SVCD_FORMAT_VERSION) {
+            svcd_seterr(err, errlen,
+                        "svcd: %s is a format %u store; this svcd reads formats %d to %d "
+                        "(update svcd)",
+                        dir, h.version, SVCD_FORMAT_MIN, SVCD_FORMAT_VERSION);
+            goto fail;
+        }
+        /* Format 2 takes the head's length from the file, so that a later
+         * format can grow it */
+        size_t head = two ? sizeof(svcd_schema_head2) : sizeof(svcd_schema_head);
+        if (svcd_read_all(fd, &h, head, 0) || fstat(fd, &st) != 0) goto damaged;
+        if (!two) {
+            h.head_len = (uint32_t)sizeof(svcd_schema_head);
+            h.unit_mul = 0;
+            h.unit_exp = 0;
+        } else if (h.head_len < sizeof(svcd_schema_head2)
+                   || (h.unit_mul
+                       && (h.unit_exp < SVCD_UNIT_EXP_MIN || h.unit_exp > SVCD_UNIT_EXP_MAX)))
+            goto damaged;
+        if ((uint64_t)h.head_len + h.dialect_len > (uint64_t)st.st_size
+            || h.blob_len > (uint64_t)st.st_size - h.head_len - h.dialect_len)
+            goto damaged;
+    }
+    s->format = h.version;
+    s->unit_mul = h.unit_mul;
+    s->unit_exp = h.unit_exp;
+    s->dialect = (char *)calloc(1, (size_t)h.dialect_len + 1);
     s->schema = malloc(h.blob_len ? h.blob_len : 1);
     s->schema_len = h.blob_len;
-    if (!s->dialect || !s->schema || svcd_read_all(fd, s->dialect, h.dialect_len, sizeof h)
-        || svcd_read_all(fd, s->schema, h.blob_len, sizeof h + h.dialect_len)
-        || svcd_hash(s->schema, h.blob_len) != h.blob_hash) {
-        svcd_seterr(err, errlen, "svcd: %s/schema is damaged", dir);
-        close(fd);
-        svcd_store_close(s);
-        return NULL;
-    }
+    if (!s->dialect || !s->schema || svcd_read_all(fd, s->dialect, h.dialect_len, h.head_len)
+        || svcd_read_all(fd, s->schema, h.blob_len, (uint64_t)h.head_len + h.dialect_len)
+        || svcd_hash(s->schema, h.blob_len) != h.blob_hash)
+        goto damaged;
     close(fd);
+    fd = -1;
 
     /* Opened here, not on first use: threads of one reader share it */
     if (svcd_cache_reader_open(&s->cache, s->dirfd, s->dir) != 0) svcd_cache_close(&s->cache);
     s->cache_tried = 1;
     if (svcd_store_rescan(s) < 0) {
         svcd_seterr(err, errlen, "svcd: cannot list %s", dir);
-        svcd_store_close(s);
-        return NULL;
+        goto fail;
     }
     return s;
+damaged:
+    svcd_seterr(err, errlen, "svcd: %s/schema is damaged", dir);
+fail:
+    if (fd >= 0) close(fd);
+    svcd_store_close(s);
+    return NULL;
 }
 
 int svcd_store_rescan(svcd_store *s)
@@ -136,13 +210,18 @@ int svcd_store_rescan(svcd_store *s)
         if (dfd >= 0) close(dfd);
         return -1;
     }
-    size_t before = s->nsegs, n = 0, cap = 0;
+    /* The duplicate shares the directory's offset with every earlier scan,
+     * which left it at the end */
+    rewinddir(d);
+    size_t before = s->nsegs, n = 0, cap = 0, nbad = 0;
     svcd_seg_info *segs = NULL;
     struct dirent *e;
     while ((e = readdir(d))) {
         size_t l = strlen(e->d_name);
         if (l < 5 || strcmp(e->d_name + l - 4, ".seg")) continue;
         svcd_seg_info si;
+        uint32_t version = 0;
+        int why;
         uint64_t seq = strtoull(e->d_name, NULL, 10);
         /* Known segments are not read again */
         const svcd_seg_info *k = NULL;
@@ -156,7 +235,19 @@ int svcd_store_rescan(svcd_store *s)
             if (lo < before && s->segs[lo].seq == seq) k = &s->segs[lo];
         }
         if (k) si = *k;
-        else if (svcd_scan_seg(s->dirfd, e->d_name, &si)) continue;
+        else if ((why = svcd_scan_seg(s->dirfd, e->d_name, s->format, &si, &version)) != 0) {
+            /* Left out; one that is whole but does not fit the schema is
+             * also counted, the lowest name kept for svcd_store_check */
+            if (why > 0) {
+                if (!nbad || strcmp(e->d_name, s->bad_name) < 0) {
+                    snprintf(s->bad_name, sizeof s->bad_name, "%.31s", e->d_name);
+                    s->bad_version = version;
+                    s->bad_why = why;
+                }
+                ++nbad;
+            }
+            continue;
+        }
         if (n == cap) {
             cap = cap ? cap * 2 : 64;
             segs = (svcd_seg_info *)realloc(segs, cap * sizeof *segs);
@@ -168,6 +259,7 @@ int svcd_store_rescan(svcd_store *s)
     free(s->segs);
     s->segs = segs;
     s->nsegs = n;
+    s->nbad = nbad;
     return n > before ? (int)(n - before) : 0;
 }
 
@@ -184,6 +276,14 @@ void svcd_store_close(svcd_store *s)
 }
 
 const char *svcd_store_dialect(const svcd_store *s) { return s->dialect; }
+int svcd_store_format(const svcd_store *s) { return (int)s->format; }
+int svcd_store_unit(const svcd_store *s, uint32_t *mul, int32_t *exp)
+{
+    if (!s->unit_mul) return -1;
+    if (mul) *mul = s->unit_mul;
+    if (exp) *exp = s->unit_exp;
+    return 0;
+}
 const void *svcd_store_schema(const svcd_store *s, size_t *len)
 {
     *len = s->schema_len;
@@ -283,6 +383,15 @@ out:
 
 int svcd_store_check(svcd_store *s, char *err, size_t errlen)
 {
+    if (s->nbad) {
+        if (s->bad_why == SVCD_SCAN_FORMAT)
+            svcd_seterr(err, errlen, "svcd: %s: %s has format %u, the schema says %u", s->dir,
+                        s->bad_name, s->bad_version, s->format);
+        else
+            svcd_seterr(err, errlen, "svcd: %s: %s is damaged (no such segment time unit)",
+                        s->dir, s->bad_name);
+        return -1;
+    }
     for (size_t i = 0; i < s->nsegs; ++i) {
         if (s->segs[i].seq != i) {
             svcd_seterr(err, errlen, "svcd: %s: segment %zu missing", s->dir, i);
@@ -355,6 +464,11 @@ static svcd_view *svcd_cache_fill(svcd_store *s, svcd_cache *c, size_t i, char *
     if (ok) {
         h->t_first = si->t_first;
         h->t_last = si->t_last;
+        /* The saved segment's time base (none for a format 1 segment,
+         * whose head would read as 1 s ticks) */
+        h->base_lo = si->base_lo;
+        h->base_hi = si->base_hi;
+        h->time_exp = si->time_exp;
         h->committed = si->log_raw;
         h->kf_off = kf_off;
         h->kf_len = si->kf_raw;
@@ -375,6 +489,7 @@ static svcd_view *svcd_cache_fill(svcd_store *s, svcd_cache *c, size_t i, char *
     }
     v->map = p;
     v->maplen = maplen;
+    svcd_time_set(&v->base, si->base_lo, si->base_hi, si->time_exp);
     return v;
 }
 
@@ -404,6 +519,7 @@ int svcd_store_map(svcd_store *s, size_t i, const void **log, size_t *loglen, co
                 if (v) {
                     v->map = p;
                     v->maplen = len;
+                    svcd_time_set(&v->base, si->base_lo, si->base_hi, si->time_exp);
                     svcd_view_out(v, h, log, loglen, kf, kflen);
                     *vp = v;
                     __atomic_add_fetch(&s->map_stats[0], 1, __ATOMIC_RELAXED);
@@ -431,8 +547,30 @@ int svcd_store_map(svcd_store *s, size_t i, const void **log, size_t *loglen, co
     }
     if (log) *log = v->log_heap;
     if (kf) *kf = v->kf_heap;
+    svcd_time_set(&v->base, si->base_lo, si->base_hi, si->time_exp);
     *vp = v;
     __atomic_add_fetch(&s->map_stats[2], 1, __ATOMIC_RELAXED);
+    return 0;
+}
+
+int svcd_view_base(const svcd_view *v, svcd_time *base)
+{
+    if (!v->open) {
+        if (v->base.exp == SVCD_EXP_NONE) return -1;
+        *base = v->base;
+        return 0;
+    }
+    /* The open segment: from the writer's header now.  Its exponent is
+     * stored (release) after the base and before the first `committed`
+     * with bytes, so a caller that has loaded committed > 0 gets the base
+     * of those bytes.  A format 1 writer has none. */
+    const svcd_raw_head *h = (const svcd_raw_head *)v->map;
+    if (h->version < 2) return -1;
+    int32_t e = __atomic_load_n((const int32_t *)&h->time_exp, __ATOMIC_ACQUIRE);
+    if (e < SVCD_EXP_MIN || e > SVCD_EXP_MAX) return -1; /* SVCD_EXP_NONE: not set yet */
+    uint64_t lo = __atomic_load_n((const uint64_t *)&h->base_lo, __ATOMIC_RELAXED);
+    uint64_t hi = __atomic_load_n((const uint64_t *)&h->base_hi, __ATOMIC_RELAXED);
+    svcd_time_set(base, lo, hi, e);
     return 0;
 }
 
@@ -463,6 +601,8 @@ int svcd_store_map_open(svcd_store *s, uint64_t *seq, const void **log, size_t *
             }
             v->map = p;
             v->maplen = len;
+            v->open = 1;
+            svcd_time_set(&v->base, 0, 0, SVCD_EXP_NONE);
             *seq = next;
             *log = (const char *)p + h->log_off;
             *log_cap = len - (size_t)h->log_off;

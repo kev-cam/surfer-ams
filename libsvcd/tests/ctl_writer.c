@@ -379,6 +379,9 @@ int main(int argc, char **argv)
         fprintf(stderr, "%s\n", err);
         return 1;
     }
+    /* The store unit: 1 ns, as the header's $timescale and the control
+     * channel's unit below (r1 records in a format 2 store) */
+    if (svcd_writer_set_unit(w, 1, -9)) return 1;
     if (svcd_writer_put_schema(w, SVCD_NVC_DIALECT, blob.p, blob.len)) return 1;
     svcd_ctl_opts o = {1, -9, do_select ? (uint32_t)nvars : 0,
                        SVCD_CTL_CAP_PAUSE | SVCD_CTL_CAP_STEP | SVCD_CTL_CAP_UNTIL

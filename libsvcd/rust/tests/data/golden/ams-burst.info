@@ -1,0 +1,6 @@
+format    2, records r2
+unit      1 ns
+segments  6
+time      0 .. 6000000  (0s .. 6ms)
+units     1 ns x 1 segment, 1 as x 4, 1 ns x 1
+reals     2 variables (0 low-precision): 2008 events, 2001 with a slope; narrow: 2008 levels, 1 slopes
