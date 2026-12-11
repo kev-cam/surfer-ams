@@ -604,6 +604,25 @@ measured here.  FST's single writer thread gets slower as the thread count
 rises.  The FST build needs lz4's headers and library (`CPATH`,
 `LIBRARY_PATH`).
 
+The same bench on a Threadripper PRO 5955WX (16 Zen 3 cores, 32 logical
+CPUs, one L3 domain), in WSL2 Ubuntu (46 GB) under Windows, Verilator
+built from the same commit, default pinning (one simulation thread per
+physical core, 10 workers on the rest), 2026-12-10:
+
+| threads | no trace | VCD | FST | drop-in | drop-in deferred | VCD | FST | store |
+|---|---|---|---|---|---|---|---|---|
+| 4 | 20.5 s | 78.6 s | 215.5 s | 70.4 s | 34.2 s | 15,012 MB | 436 MB | 613 MB |
+| 8 | 12.1 s | 58.8 s | 227.6 s | 52.2 s | 33.6 s | 15,023 MB | 436 MB | 612 MB |
+| 12 | 14.7 s | 70.5 s | 263.5 s | 54.8 s | 50.4 s | 15,015 MB | 436 MB | 610 MB |
+
+With enough cores, 8 threads is the best untraced run (Vortex has 8
+cores; 12 threads is slower).  Deferred tracing is 2.3 times faster than
+VCD at 4 threads and 1.75 times at 8, but it does not get faster from 4
+to 8: it adds 14 s at 4 threads and 21 s at 8.  More workers do not
+help (8 threads: 35.9 s with 16, 36.6 s with 22), so the limit is
+elsewhere, probably the state copy on the simulation threads or memory
+bandwidth; not yet profiled.
+
 VeeR-EH1 default, cmark, first 500,000 cycles (1,000,000 dumps of a
 1.2 MB model state), 1 thread:
 
