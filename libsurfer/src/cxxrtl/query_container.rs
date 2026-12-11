@@ -63,6 +63,7 @@ impl QueryContainer {
                     QueryResult {
                         current: Some((time.clone(), value.clone())),
                         next,
+                        ramp: None,
                     }
                 }
                 _ => QueryResult::default(),

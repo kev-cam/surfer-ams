@@ -3,6 +3,7 @@
 // released under BSD 3-Clause License
 // author: Kevin Laeufer <laeufer@cornell.edu>
 
+pub mod analog;
 mod fst;
 mod ghw;
 mod hierarchy;
@@ -61,8 +62,9 @@ pub use hierarchy::{
     TimescaleUnit, Var, VarDirection, VarIndex, VarRef, VarType,
 };
 pub use signal::{
-    BitVecRef, Real, Signal, SignalChangeData, SignalSource, SignalValue, SignalValueRef, States,
-    Time, TimeTableIdx,
+    BitVecRef, Real, RealSlope, Signal, SignalChangeData, SignalSource, SignalValue,
+    SignalValueRef, States, Time, TimeTableIdx,
 };
 pub use signal::{CompressedSignal, CompressedTimeTable, Compression};
+pub use wavemem::EncodeError;
 pub use wavemem::PublicEncoder as Encoder;

@@ -11,7 +11,9 @@ use std::num::NonZeroU32;
 mod compressed;
 pub use compressed::{CompressedSignal, CompressedTimeTable, Compression};
 mod value;
-pub use value::{Bit, BitVecRef, Real, SignalValue, SignalValueRef, States, bit_char_to_num};
+pub use value::{
+    Bit, BitVecRef, Real, RealSlope, SignalValue, SignalValueRef, States, bit_char_to_num,
+};
 mod map;
 mod source;
 mod transform;
@@ -40,7 +42,18 @@ pub enum FixedWidthEncoding {
     Real,
     /// No values, just the timetable to indicate when the event occurred.
     Event,
+    /// A real signal with at least one level + slope event.
+    /// Each value is 24 bytes: the level and the slope (per second) as 8-byte f64 and the
+    /// age in time table ticks as u64, all little endian.
+    /// A level is an entry with a slope of `+0.0` and an age of 0.
+    /// This variant must stay behind the others, they keep their serialised form that way.
+    RealSlope,
 }
+
+/// Bytes per entry of [FixedWidthEncoding::Real].
+pub(crate) const REAL_BYTES: usize = 8;
+/// Bytes per entry of [FixedWidthEncoding::RealSlope].
+pub(crate) const REAL_SLOPE_BYTES: usize = 24;
 
 impl FixedWidthEncoding {
     pub fn signal_encoding(&self) -> SignalEncoding {
@@ -48,6 +61,7 @@ impl FixedWidthEncoding {
             FixedWidthEncoding::BitVector { width: bits, .. } => SignalEncoding::BitVector(*bits),
             FixedWidthEncoding::Real => SignalEncoding::Real,
             FixedWidthEncoding::Event => SignalEncoding::BitVector(0),
+            FixedWidthEncoding::RealSlope => SignalEncoding::Real,
         }
     }
 }
@@ -201,6 +215,20 @@ impl Signal {
 
     pub fn data(&self) -> &SignalChangeData {
         &self.data
+    }
+
+    /// True iff this is a real signal that holds at least one level + slope event, i.e. one
+    /// whose changes can be [SignalValueRef::RealSlope]. Such a signal is not a staircase:
+    /// between two changes its value moves, see [RealSlope::value_after].
+    /// This is a property of how the signal is stored, it does not look at the changes.
+    pub fn has_slopes(&self) -> bool {
+        matches!(
+            self.data.0,
+            ChangeData::FixedLength {
+                encoding: FixedWidthEncoding::RealSlope,
+                ..
+            }
+        )
     }
 }
 
@@ -399,6 +427,24 @@ impl SignalChangeData {
                     FixedWidthEncoding::Real => SignalValueRef::Real(Real::from_le_bytes(
                         <[u8; 8]>::try_from(raw_data).unwrap(),
                     )),
+                    FixedWidthEncoding::RealSlope => {
+                        let level_bytes = <[u8; 8]>::try_from(&raw_data[0..8]).unwrap();
+                        let slope_bits =
+                            u64::from_le_bytes(<[u8; 8]>::try_from(&raw_data[8..16]).unwrap());
+                        let age =
+                            u64::from_le_bytes(<[u8; 8]>::try_from(&raw_data[16..24]).unwrap());
+                        let level = Real::from_le_bytes(level_bytes);
+                        if slope_bits == 0 && age == 0 {
+                            // a level: only a slope of +0.0 counts, not -0.0
+                            SignalValueRef::Real(level)
+                        } else {
+                            SignalValueRef::RealSlope(RealSlope {
+                                level,
+                                slope: Real::from_bits(slope_bits),
+                                age,
+                            })
+                        }
+                    }
                 }
             }
             ChangeData::VariableLength(strings) => SignalValueRef::String(&strings[offset]),

@@ -9,8 +9,8 @@ use crate::Compression;
 use crate::fst::{get_bytes_per_entry, get_len_and_meta, push_zeros};
 use crate::hierarchy::{Hierarchy, SignalRef};
 use crate::signal::{
-    Bit, BitVecRef, FixedWidthEncoding, Real, Signal, SignalSource, SignalSourceImplementation,
-    States, Time, TimeTableIdx, bit_char_to_num,
+    Bit, BitVecRef, FixedWidthEncoding, REAL_BYTES, REAL_SLOPE_BYTES, Real, Signal, SignalSource,
+    SignalSourceImplementation, States, Time, TimeTableIdx, bit_char_to_num,
 };
 use crate::vcd::{VcdBitVecChange, decode_vcd_bit_vec_change};
 use crate::{SignalEncoding, SignalValueRef, TimeTable};
@@ -151,6 +151,9 @@ pub(crate) fn load_compressed_signal(
     let mut time_indices: Vec<TimeTableIdx> = Vec::new();
     let mut data_bytes: Vec<u8> = Vec::new();
     let mut strings: Vec<String> = Vec::new();
+    // A real signal with a level + slope event in any of its blocks gets the wide form.
+    let real_slopes =
+        tpe == SignalEncoding::Real && meta.blocks.iter().any(|b| b.2.max_states == REAL_WIDE);
     for (time_idx_offset, data_block, meta_data) in meta.blocks {
         let data = match meta_data.compression {
             Compression::Lz4(uncompressed_len) => {
@@ -181,6 +184,15 @@ pub(crate) fn load_compressed_signal(
                     &mut time_indices,
                     &mut data_bytes,
                     id,
+                );
+            }
+            SignalEncoding::Real if real_slopes => {
+                load_real_slopes(
+                    &mut data.as_ref(),
+                    time_idx_offset,
+                    meta_data.max_states == REAL_WIDE,
+                    &mut time_indices,
+                    &mut data_bytes,
                 );
             }
             SignalEncoding::Real => {
@@ -217,6 +229,16 @@ pub(crate) fn load_compressed_signal(
                 time_indices,
                 encoding,
                 get_bytes_per_entry(bytes, meta_byte) as u32,
+                data_bytes,
+            )
+        }
+        SignalEncoding::Real if real_slopes => {
+            assert!(strings.is_empty());
+            Signal::new_fixed_len(
+                id,
+                time_indices,
+                FixedWidthEncoding::RealSlope,
+                REAL_SLOPE_BYTES as u32,
                 data_bytes,
             )
         }
@@ -271,6 +293,47 @@ fn load_reals(
         };
         if changed {
             out.append(&mut buf);
+            time_indices.push(last_time_idx)
+        }
+    }
+}
+
+/// Loads one block of a real signal that has level + slope events in at least one block.
+/// Every entry is [REAL_SLOPE_BYTES] long: level, slope, age.
+/// `block_wide` says how this block is encoded: a narrow block holds levels only.
+#[inline]
+fn load_real_slopes(
+    data: &mut impl Read,
+    time_idx_offset: u32,
+    block_wide: bool,
+    time_indices: &mut Vec<TimeTableIdx>,
+    out: &mut Vec<u8>,
+) {
+    const TAIL: std::ops::Range<usize> = REAL_BYTES..REAL_SLOPE_BYTES;
+    let mut last_time_idx = time_idx_offset;
+
+    while let Ok(value) = leb128::read::unsigned(data) {
+        let time_idx_delta = value as u32;
+        last_time_idx += time_idx_delta;
+
+        // level, then slope and age if the block has them; otherwise slope +0.0 and age 0
+        let mut entry = [0u8; REAL_SLOPE_BYTES];
+        data.read_exact(&mut entry[..REAL_BYTES]).unwrap();
+        if block_wide {
+            data.read_exact(&mut entry[REAL_BYTES..2 * REAL_BYTES])
+                .unwrap();
+            let age = leb128::read::unsigned(data).unwrap();
+            entry[2 * REAL_BYTES..].copy_from_slice(&age.to_le_bytes());
+        }
+
+        // A level that repeats the level before it is not a change, as in `load_reals`.
+        // An entry with a slope (or an age) always is: it restarts the ramp at its time.
+        let is_level = entry[TAIL].iter().all(|b| *b == 0);
+        let repeats = is_level
+            && out.len() >= REAL_SLOPE_BYTES
+            && out[out.len() - REAL_SLOPE_BYTES..] == entry;
+        if !repeats {
+            out.extend_from_slice(&entry);
             time_indices.push(last_time_idx)
         }
     }
@@ -572,6 +635,23 @@ impl Encoder {
         }
     }
 
+    /// A level + slope event of a real signal, see [crate::RealSlope].
+    /// A slope of `+0.0` with an age of 0 is a level and the same as [Self::real_change].
+    pub fn real_slope_change(&mut self, id: SignalRef, level: f64, slope: f64, age: Time) {
+        assert!(
+            !self.time_table.is_empty(),
+            "We need a call to time_change first!"
+        );
+        if !self.skipping_time_step {
+            let time_idx = (self.time_table.len() - 1) as TimeTableIdx;
+            self.signals[id.index()]
+                .as_mut()
+                .unwrap()
+                .add_real_slope_change(time_idx, level, slope, age);
+            self.has_new_data = true;
+        }
+    }
+
     pub fn finish(mut self) -> (SignalSource, TimeTable) {
         // ensure that we have no open blocks
         self.finish_block();
@@ -735,6 +815,16 @@ impl SignalEncodingMetaData {
     }
 }
 
+/// A real signal has no states. The two bits that hold `max_states` in a block's meta-data are
+/// always [States::Two] for the data that VCD, FST and GHW files make. This value in their
+/// place marks a block in which the signal has level + slope events: each change is then
+/// `leb128(time idx delta)`, level (8 bytes), slope (8 bytes), `leb128(age)` instead of
+/// `leb128(time idx delta)`, level (8 bytes).
+const REAL_WIDE: States = States::Four;
+
+/// What follows the level of a plain level in a wide block: a slope of `+0.0` and `leb128(0)`.
+const REAL_WIDE_LEVEL_TAIL: [u8; REAL_BYTES + 1] = [0; REAL_BYTES + 1];
+
 /// Encodes changes for a single signal.
 #[derive(Debug, Clone)]
 struct SignalEncoder {
@@ -742,6 +832,9 @@ struct SignalEncoder {
     tpe: SignalEncoding,
     prev_time_idx: TimeTableIdx,
     max_states: States,
+    /// Real signals only: the data of the block under construction is in the wide form,
+    /// because it has at least one level + slope event. See [REAL_WIDE].
+    real_wide: bool,
     /// Same as the index of this encoder in a Vec<_>. Used for debugging purposes.
     #[allow(unused)]
     signal_idx: u32,
@@ -754,6 +847,7 @@ impl SignalEncoder {
             tpe,
             prev_time_idx: 0,
             max_states: States::Two, // we start out assuming we are dealing with a two state signal
+            real_wide: false,
             signal_idx: pos as u32,
         }
     }
@@ -824,8 +918,59 @@ impl SignalEncoder {
         // write var-length time index + fixed little endian float bytes
         leb128::write::unsigned(&mut self.data, u64::from(time_idx_delta)).unwrap();
         self.data.extend_from_slice(&value.to_le_bytes());
+        if self.real_wide {
+            self.data.extend_from_slice(&REAL_WIDE_LEVEL_TAIL);
+        }
         // update time index to calculate next delta
         self.prev_time_idx = time_index;
+    }
+
+    /// Adds a level + slope event to a real signal. The f64 bits are stored as given.
+    fn add_real_slope_change(
+        &mut self,
+        time_index: TimeTableIdx,
+        level: f64,
+        slope: f64,
+        age: Time,
+    ) {
+        debug_assert_eq!(
+            self.tpe,
+            SignalEncoding::Real,
+            "Cannot call add_real_slope_change on signal of type: {:?}",
+            self.tpe
+        );
+        // Only a slope of +0.0 makes a level: -0.0 and NaN are slopes.
+        if slope.to_bits() == 0 && age == 0 {
+            return self.add_real_change(time_index, level);
+        }
+        if !self.real_wide {
+            self.widen_reals();
+        }
+        let time_idx_delta = time_index - self.prev_time_idx;
+        leb128::write::unsigned(&mut self.data, u64::from(time_idx_delta)).unwrap();
+        self.data.extend_from_slice(&level.to_le_bytes());
+        self.data.extend_from_slice(&slope.to_le_bytes());
+        leb128::write::unsigned(&mut self.data, age).unwrap();
+        // update time index to calculate next delta
+        self.prev_time_idx = time_index;
+    }
+
+    /// Re-encodes the levels that the block under construction already holds to the wide form.
+    fn widen_reals(&mut self) {
+        debug_assert!(!self.real_wide);
+        let narrow = std::mem::take(&mut self.data);
+        let mut wide = Vec::with_capacity(narrow.len() * 2 + 32);
+        let mut rest = narrow.as_slice();
+        while !rest.is_empty() {
+            // the leb128 encoded time idx delta ends with the first byte without the top bit
+            let delta_len = rest.iter().position(|b| b & 0x80 == 0).unwrap() + 1;
+            let (delta_and_level, others) = rest.split_at(delta_len + REAL_BYTES);
+            wide.extend_from_slice(delta_and_level);
+            wide.extend_from_slice(&REAL_WIDE_LEVEL_TAIL);
+            rest = others;
+        }
+        self.data = wide;
+        self.real_wide = true;
     }
 
     fn add_str_change(&mut self, time_index: TimeTableIdx, value: &str) {
@@ -908,6 +1053,9 @@ impl SignalEncoder {
                 // write var-length time index + fixed little endian float bytes
                 leb128::write::unsigned(&mut self.data, u64::from(time_idx_delta)).unwrap();
                 self.data.extend_from_slice(&float_value.to_le_bytes());
+                if self.real_wide {
+                    self.data.extend_from_slice(&REAL_WIDE_LEVEL_TAIL);
+                }
             }
         }
         self.prev_time_idx = time_index;
@@ -920,6 +1068,9 @@ impl SignalEncoder {
             SignalValueRef::BitVec(data) => self.add_n_bit_change(time_index, data),
             SignalValueRef::String(data) => self.add_str_change(time_index, data),
             SignalValueRef::Real(data) => self.add_real_change(time_index, data),
+            SignalValueRef::RealSlope(data) => {
+                self.add_real_slope_change(time_index, data.level, data.slope, data.age)
+            }
         }
     }
 
@@ -934,19 +1085,25 @@ impl SignalEncoder {
         }
         // replace data, the actual meta data stays the same
         let data = std::mem::take(&mut self.data);
+        // ... except for the wide form of a real signal, which is a property of one block
+        let max_states = if std::mem::take(&mut self.real_wide) {
+            REAL_WIDE
+        } else {
+            self.max_states
+        };
 
         // is there so little data that compression does not make sense?
         if data.len() < MIN_SIZE_TO_COMPRESS || SKIP_COMPRESSION {
-            return Some((data, SignalEncodingMetaData::uncompressed(self.max_states)));
+            return Some((data, SignalEncodingMetaData::uncompressed(max_states)));
         }
         // attempt a compression
         let compressed = lz4_flex::compress(&data);
         if (compressed.len() + 1) >= data.len() {
-            Some((data, SignalEncodingMetaData::uncompressed(self.max_states)))
+            Some((data, SignalEncodingMetaData::uncompressed(max_states)))
         } else {
             Some((
                 compressed,
-                SignalEncodingMetaData::compressed(self.max_states, data.len()),
+                SignalEncodingMetaData::compressed(max_states, data.len()),
             ))
         }
     }
@@ -1013,6 +1170,111 @@ pub fn write_n_state_from_ascii(
     }
 }
 
+/// What a checked call of the [`Encoder`](PublicEncoder) refuses.
+#[derive(Debug, thiserror::Error, PartialEq)]
+pub enum EncodeError {
+    /// There has to be a call to `time_change` before the first value.
+    #[error("no time step yet")]
+    NoTimeStep,
+    #[error("signal {0:?} is not in the hierarchy")]
+    UnknownSignal(SignalRef),
+    /// The call is for another kind of signal than the hierarchy declares.
+    #[error("signal {0:?} is {1:?}")]
+    WrongKind(SignalRef, SignalEncoding),
+    #[error("malformed value for signal {0:?}: {1}")]
+    Malformed(SignalRef, String),
+    /// An event cannot have begun before time 0.
+    #[error("age {1} is before time 0 for signal {0:?}")]
+    BadAge(SignalRef, Time),
+}
+
+/// Checks a VCD value token for a signal of the given kind. `Ok` means that
+/// `SignalEncoder::add_vcd_change` will not panic on it.
+fn check_vcd_value(tpe: SignalEncoding, value: &[u8]) -> std::result::Result<(), String> {
+    let shown = || String::from_utf8_lossy(value).into_owned();
+    match tpe {
+        SignalEncoding::BitVector(0) => {
+            if value.len() > 1 {
+                return Err(format!(
+                    "an event takes no value or a single character, not {:?}",
+                    shown()
+                ));
+            }
+        }
+        SignalEncoding::BitVector(1) => {
+            // as `decode_vcd_bit_vec_change`: only the last character counts,
+            // an empty value and a lone `b` are a zero
+            match value.last() {
+                None | Some(b'b') => {}
+                Some(c) => {
+                    if bit_char_to_num(*c).is_none() {
+                        return Err(format!("{:?} is not a bit", shown()));
+                    }
+                }
+            }
+        }
+        SignalEncoding::BitVector(bits) => {
+            // as `decode_vcd_bit_vec_change`: an optional `b`, then an optional `0b`
+            let digits = match value.first() {
+                None => return Err("empty value for a bit vector".to_string()),
+                Some(b'b' | b'B') => &value[1..],
+                Some(_) => value,
+            };
+            let digits = if digits.len() > 2 && &digits[0..2] == b"0b" {
+                &digits[2..]
+            } else {
+                digits
+            };
+            if States::from_ascii(digits).is_none() {
+                return Err(format!("{:?} has a character that is not a bit", shown()));
+            }
+            let bits = bits as usize;
+            if digits.len() > bits {
+                return Err(format!(
+                    "{:?} has {} bits, the signal has {bits}",
+                    shown(),
+                    digits.len()
+                ));
+            }
+            // a shorter value is extended, which takes a 0, 1, x or z in front
+            if digits.len() < bits
+                && !matches!(
+                    digits.first(),
+                    Some(b'0' | b'1' | b'x' | b'X' | b'z' | b'Z')
+                )
+            {
+                return Err(format!(
+                    "{:?} has {} bits and cannot be extended to {bits}",
+                    shown(),
+                    digits.len()
+                ));
+            }
+        }
+        SignalEncoding::String => {
+            if !matches!(value.first(), Some(b's' | b'S')) {
+                return Err(format!("expected a string (s...), not {:?}", shown()));
+            }
+        }
+        SignalEncoding::Real => {
+            parse_vcd_real(value)?;
+        }
+    }
+    Ok(())
+}
+
+/// Parses the VCD value token of a real: `r` or `R`, then a number in Rust's float syntax.
+fn parse_vcd_real(value: &[u8]) -> std::result::Result<Real, String> {
+    let shown = || String::from_utf8_lossy(value).into_owned();
+    if !matches!(value.first(), Some(b'r' | b'R')) {
+        return Err(format!("expected a real (r...), not {:?}", shown()));
+    }
+    let digits =
+        std::str::from_utf8(&value[1..]).map_err(|_| format!("{:?} is not UTF-8", shown()))?;
+    digits
+        .parse::<Real>()
+        .map_err(|_| format!("{:?} is not a number", shown()))
+}
+
 /// Allows construction of a [[SignalSource]]
 /// Note: this struct wraps a more powerful internal version in order to provide a simpler API.
 pub struct PublicEncoder {
@@ -1029,8 +1291,109 @@ impl PublicEncoder {
         self.e.time_change(time);
     }
 
+    /// Adds a change from an unaltered VCD value token (`1`, `b0101`, `r1.5`, `sidle`).
+    ///
+    /// Panics when `signal` is not in the hierarchy or `value` is malformed for the kind of
+    /// signal it is. Use [Self::try_vcd_value_change] for values that are not known to be good.
     pub fn vcd_value_change(&mut self, signal: SignalRef, value: &[u8]) {
         self.e.vcd_value_change(signal.index() as u64, value);
+    }
+
+    /// Like [Self::vcd_value_change], but reports what is wrong instead of panicking: no time
+    /// step yet, a signal that is not in the hierarchy, a value that does not start with the
+    /// letter of the signal's kind (`r`/`R` for a real, `s`/`S` for a string), a real that is
+    /// not UTF-8 or not a number, a bit vector with a character that is not a bit or with more
+    /// bits than the signal has. Nothing is stored when it returns an error.
+    /// The value is also checked in a time step that is dropped because its time went
+    /// backwards.
+    pub fn try_vcd_value_change(
+        &mut self,
+        signal: SignalRef,
+        value: &[u8],
+    ) -> std::result::Result<(), EncodeError> {
+        let tpe = self.check_signal(signal)?;
+        if tpe == SignalEncoding::Real {
+            // parsed once, here
+            let parsed = parse_vcd_real(value).map_err(|e| EncodeError::Malformed(signal, e))?;
+            self.e.real_change(signal, parsed);
+        } else {
+            check_vcd_value(tpe, value).map_err(|e| EncodeError::Malformed(signal, e))?;
+            self.e.vcd_value_change(signal.index() as u64, value);
+        }
+        Ok(())
+    }
+
+    /// Adds a level to a real signal: from the current time on, the value is `value`.
+    /// The bits of `value` are stored as given, a NaN keeps its payload and `-0.0` its sign.
+    /// (Two equal levels in a row read back as one change, as for every kind of signal.)
+    pub fn real_change(
+        &mut self,
+        signal: SignalRef,
+        value: f64,
+    ) -> std::result::Result<(), EncodeError> {
+        self.check_real_signal(signal)?;
+        self.e.real_change(signal, value);
+        Ok(())
+    }
+
+    /// Adds a level + slope event to a real signal: from the current time on, the value is
+    /// `level + slope * seconds since the current time`, see [crate::RealSlope::value_after].
+    /// `slope` is per second, whatever the timescale of the hierarchy is.
+    /// The bits of both numbers are stored as given. A slope of `+0.0` is a level and the same
+    /// as [Self::real_change]; `-0.0` and NaN are slopes.
+    pub fn real_slope_change(
+        &mut self,
+        signal: SignalRef,
+        level: f64,
+        slope: f64,
+    ) -> std::result::Result<(), EncodeError> {
+        self.real_slope_change_aged(signal, level, slope, 0)
+    }
+
+    /// Like [Self::real_slope_change] for an event that began `age` time table ticks before
+    /// the current time, where it had the value `level`. This is how a signal is picked up in
+    /// the middle of a ramp without changing the numbers of the event.
+    /// `age` cannot be more than the current time.
+    /// (In a time step that is dropped because its time went backwards, nothing is stored
+    /// and no age is refused.)
+    pub fn real_slope_change_aged(
+        &mut self,
+        signal: SignalRef,
+        level: f64,
+        slope: f64,
+        age: Time,
+    ) -> std::result::Result<(), EncodeError> {
+        self.check_real_signal(signal)?;
+        if self.e.skipping_time_step {
+            // this time step is dropped (its time went backwards), as in `vcd_value_change`
+            return Ok(());
+        }
+        // cannot fail: `check_real_signal` has seen a time step
+        let now = *self.e.time_table.last().unwrap();
+        if age > now {
+            return Err(EncodeError::BadAge(signal, age));
+        }
+        self.e.real_slope_change(signal, level, slope, age);
+        Ok(())
+    }
+
+    /// The kind of a signal that values can be added to.
+    fn check_signal(&self, signal: SignalRef) -> std::result::Result<SignalEncoding, EncodeError> {
+        if self.e.time_table.is_empty() {
+            return Err(EncodeError::NoTimeStep);
+        }
+        match self.e.signals.get(signal.index()) {
+            Some(Some(encoder)) => Ok(encoder.tpe),
+            // not declared, or derived from other signals
+            _ => Err(EncodeError::UnknownSignal(signal)),
+        }
+    }
+
+    fn check_real_signal(&self, signal: SignalRef) -> std::result::Result<(), EncodeError> {
+        match self.check_signal(signal)? {
+            SignalEncoding::Real => Ok(()),
+            other => Err(EncodeError::WrongKind(signal, other)),
+        }
     }
 
     pub fn snapshot(&self) -> (SignalSource, TimeTable) {
@@ -1154,6 +1517,437 @@ mod tests {
             direct_conversion, out,
             "{value} - write_n_states -> {max_value:?} - compress -> {out:?} != {direct_conversion:?}"
         );
+    }
+
+    // ---- real signals: levels and level + slope events ----
+
+    use crate::{HierarchyBuilder, ScopeType, Timescale, TimescaleUnit, VarDirection, VarType};
+
+    /// One real, one single bit, one 9-bit vector, one string, one event.
+    fn mixed_hierarchy() -> (Hierarchy, [SignalRef; 5]) {
+        let mut builder =
+            HierarchyBuilder::new(Timescale::new(1, TimescaleUnit::FemtoSeconds), None, None);
+        builder.push_scope("top", ScopeType::Module, None);
+        let mut var = |name: &str, tpe: VarType, enc: SignalEncoding| {
+            let signal = builder.new_signal(enc);
+            builder.add_var(name, tpe, VarDirection::Unknown, None, None, None, signal);
+            signal
+        };
+        let signals = [
+            var("real", VarType::Real, SignalEncoding::Real),
+            var("bit", VarType::Wire, SignalEncoding::BitVector(1)),
+            var("vec", VarType::Wire, SignalEncoding::BitVector(9)),
+            var("string", VarType::String, SignalEncoding::String),
+            var("event", VarType::Event, SignalEncoding::BitVector(0)),
+        ];
+        builder.pop_scope();
+        (builder.finish(), signals)
+    }
+
+    /// Everything a block holds, in a form that can be compared.
+    type BlockContent = (Time, Vec<Time>, Vec<Option<usize>>, Vec<u8>);
+
+    fn block_contents(mut encoder: Encoder) -> Vec<BlockContent> {
+        encoder.finish_block();
+        encoder
+            .blocks
+            .iter()
+            .map(|b| {
+                (
+                    b.start_time,
+                    b.time_table.clone(),
+                    b.offsets.iter().map(|o| o.map(|o| o.get_index())).collect(),
+                    b.data.clone(),
+                )
+            })
+            .collect()
+    }
+
+    /// The meta-data word of a signal in every block that has data for it.
+    fn block_meta_data(encoder: &Encoder, id: SignalRef) -> Vec<SignalEncodingMetaData> {
+        let mut encoder = encoder.clone();
+        encoder.finish_block();
+        let reader = Reader {
+            blocks: encoder.blocks,
+        };
+        reader
+            .collect_signal_meta_data(id)
+            .blocks
+            .into_iter()
+            .map(|b| b.2)
+            .collect()
+    }
+
+    fn load_one(encoder: &Encoder, hierarchy: &Hierarchy, id: SignalRef) -> Signal {
+        let (mut source, _) = encoder.clone().finish();
+        source.load_signals(&[id], hierarchy, false).pop().unwrap()
+    }
+
+    /// 9.4 `levels_only_signal_is_unchanged`: a real that only ever gets levels is, byte for
+    /// byte, what the VCD path makes of the same values: in the blocks and when loaded.
+    #[test]
+    fn levels_only_signal_is_unchanged() {
+        let (hierarchy, [real, bit, ..]) = mixed_hierarchy();
+        // by VCD tokens (the code path of a VCD file), by `real_change`, by a slope of +0.0,
+        // and by checked VCD tokens
+        let mut by_token = PublicEncoder::new(&hierarchy);
+        let mut by_level = PublicEncoder::new(&hierarchy);
+        let mut by_zero_slope = PublicEncoder::new(&hierarchy);
+        let mut by_checked_token = PublicEncoder::new(&hierarchy);
+        // more than one block, repeats, and values whose text form needs care
+        let special = [
+            -0.0,
+            0.0,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::MAX,
+            5e-324,
+        ];
+        for step in 0..70_000u64 {
+            let time = step * 3;
+            for encoder in [
+                &mut by_token,
+                &mut by_level,
+                &mut by_zero_slope,
+                &mut by_checked_token,
+            ] {
+                encoder.time_change(time);
+                if step % 11 == 0 {
+                    encoder.vcd_value_change(bit, if step % 2 == 0 { b"1" } else { b"x" });
+                }
+            }
+            if step % 13 == 5 {
+                continue;
+            }
+            let value = if step % 1000 == 999 {
+                special[(step / 1000) as usize % special.len()]
+            } else {
+                // every value is there twice in a row
+                (step / 2) as f64 * 0.37 - 5.0
+            };
+            // the shortest text that reads back as the same double
+            let token = format!("r{value}");
+            assert_eq!(
+                token[1..].parse::<f64>().unwrap().to_bits(),
+                value.to_bits()
+            );
+            by_token.vcd_value_change(real, token.as_bytes());
+            assert_eq!(by_level.real_change(real, value), Ok(()));
+            assert_eq!(by_zero_slope.real_slope_change(real, value, 0.0), Ok(()));
+            assert_eq!(
+                by_checked_token.try_vcd_value_change(real, token.as_bytes()),
+                Ok(())
+            );
+        }
+
+        let expected_blocks = block_contents(by_token.e.clone());
+        assert!(expected_blocks.len() >= 2);
+        let expected_signal = load_one(&by_token.e, &hierarchy, real);
+        assert!(expected_signal.time_indices().len() > 30_000);
+        // FixedWidthEncoding::Real, 8 bytes per entry
+        assert_eq!(
+            format!("{:?}", expected_signal.data()),
+            format!(
+                "SignalChangeData(Real, {} data bytes)",
+                expected_signal.time_indices().len() * 8
+            )
+        );
+        for (name, other) in [
+            ("real_change", &by_level),
+            ("real_slope_change with +0.0", &by_zero_slope),
+            ("try_vcd_value_change", &by_checked_token),
+        ] {
+            assert!(
+                block_contents(other.e.clone()) == expected_blocks,
+                "{name}: blocks differ"
+            );
+            let signal = load_one(&other.e, &hierarchy, real);
+            assert!(!signal.has_slopes(), "{name}");
+            assert_eq!(signal.time_indices(), expected_signal.time_indices());
+            assert!(signal.data() == expected_signal.data(), "{name}: data");
+            // no block is marked wide
+            assert!(
+                block_meta_data(&other.e, real)
+                    .iter()
+                    .all(|m| m.max_states == States::Two),
+                "{name}"
+            );
+        }
+    }
+
+    /// 7.2: a block in which a real has a slope is marked in its meta-data word, and only it.
+    #[test]
+    fn wide_block_marking() {
+        let (hierarchy, [real, ..]) = mixed_hierarchy();
+        let mut encoder = PublicEncoder::new(&hierarchy);
+        let block_steps = u64::from(BlockTimeIdx::MAX);
+        for step in 0..(3 * block_steps) {
+            encoder.time_change(step);
+            if step % 100 == 0 {
+                encoder.real_change(real, step as f64).unwrap();
+            }
+            // one slope, in the second block
+            if step == block_steps + 50 {
+                encoder.real_slope_change(real, 1.0, 2.0).unwrap();
+            }
+        }
+        let meta = block_meta_data(&encoder.e, real);
+        let wide: Vec<bool> = meta.iter().map(|m| m.max_states == REAL_WIDE).collect();
+        // (the fourth block has two time steps and no change of the signal)
+        assert_eq!(wide, [false, true, false]);
+        assert!(meta.iter().all(|m| m.max_states != States::Nine));
+        // the bits of the word: 0 (narrow) and 1 (wide) in bits 0-1
+        assert_eq!(meta[0].encode() & 3, 0);
+        assert_eq!(meta[1].encode() & 3, 1);
+        // the flag is per block: the encoder starts the next block narrow
+        assert!(!encoder.e.signals[real.index()].as_ref().unwrap().real_wide);
+        let signal = load_one(&encoder.e, &hierarchy, real);
+        assert!(signal.has_slopes());
+        // FixedWidthEncoding::RealSlope, 24 bytes per entry
+        assert_eq!(
+            format!("{:?}", signal.data()),
+            format!(
+                "SignalChangeData(RealSlope, {} data bytes)",
+                signal.time_indices().len() * 24
+            )
+        );
+    }
+
+    /// The bytes of a narrow and of a wide block, spelled out.
+    #[test]
+    fn real_block_bytes() {
+        let (hierarchy, [real, ..]) = mixed_hierarchy();
+        let mut encoder = PublicEncoder::new(&hierarchy);
+        encoder.time_change(0);
+        encoder.real_change(real, 1.0).unwrap();
+        for time in 1..=200 {
+            encoder.time_change(time);
+        }
+        encoder.real_change(real, -2.0).unwrap();
+        let level = |v: f64| v.to_le_bytes().to_vec();
+        let narrow = [vec![0], level(1.0), vec![0xc8, 0x01], level(-2.0)].concat();
+        assert_eq!(
+            encoder.e.signals[real.index()].as_ref().unwrap().data,
+            narrow
+        );
+
+        encoder.time_change(201);
+        encoder.real_slope_change_aged(real, 3.0, 0.5, 130).unwrap();
+        encoder.time_change(202);
+        encoder.real_change(real, 4.0).unwrap();
+        let wide = [
+            // the two levels from before, re-encoded: slope +0.0, age 0
+            vec![0],
+            level(1.0),
+            level(0.0),
+            vec![0],
+            vec![0xc8, 0x01],
+            level(-2.0),
+            level(0.0),
+            vec![0],
+            // level, slope, leb128(130)
+            vec![1],
+            level(3.0),
+            level(0.5),
+            vec![0x82, 0x01],
+            // a level in a wide block
+            vec![1],
+            level(4.0),
+            level(0.0),
+            vec![0],
+        ]
+        .concat();
+        assert_eq!(encoder.e.signals[real.index()].as_ref().unwrap().data, wide);
+    }
+
+    /// `try_vcd_value_change` accepts exactly what `vcd_value_change` does not panic on,
+    /// and stores the same.
+    #[test]
+    fn checked_vcd_values_are_the_unchecked_ones() {
+        let (hierarchy, signals) = mixed_hierarchy();
+        let tokens: Vec<&[u8]> = vec![
+            b"",
+            b"0",
+            b"1",
+            b"x",
+            b"Z",
+            b"h",
+            b"-",
+            b"2",
+            b"b",
+            b"B",
+            b"b1",
+            b"b0",
+            b"bx",
+            b"bz",
+            b"bX1",
+            b"bh",
+            b"bu01",
+            b"b-",
+            b"b101",
+            b"101",
+            b"b000000101",
+            b"b0000001010",
+            b"b1x0z1x0z1",
+            b"0b101",
+            b"b0b101",
+            b"b0b",
+            b"0b",
+            b"b12",
+            b"b 1",
+            b"q1",
+            b"1q",
+            b"r",
+            b"R",
+            b"r1",
+            b"R1.5e3",
+            b"r-0",
+            b"rnan",
+            b"rNaN",
+            b"rinf",
+            b"r-infinity",
+            b"r1e400",
+            b"r1_0",
+            b"r1.5f",
+            b"r+",
+            b"r.",
+            b"r.5",
+            b"r5.",
+            b"r\xff",
+            b"1.5",
+            b"s",
+            b"S",
+            b"shello",
+            b"Shello world",
+            b"s\xff\xfe",
+            b"hello",
+            b"11",
+            b"1x",
+            b"x1",
+            b"rb1",
+            b"b1r",
+        ];
+        for id in signals {
+            let kind = hierarchy.get_signal_tpe(id).unwrap();
+            for token in &tokens {
+                let mut checked = PublicEncoder::new(&hierarchy);
+                checked.time_change(1);
+                let result = checked.try_vcd_value_change(id, token);
+
+                let unchecked = std::panic::catch_unwind(|| {
+                    let mut unchecked = PublicEncoder::new(&hierarchy);
+                    unchecked.time_change(1);
+                    unchecked.vcd_value_change(id, token);
+                    // loading must not panic either
+                    let signal = load_one(&unchecked.e, &hierarchy, id);
+                    (block_contents(unchecked.e), signal)
+                });
+                let shown = String::from_utf8_lossy(token);
+                match (result, unchecked) {
+                    (Ok(()), Ok((blocks, signal))) => {
+                        assert!(
+                            block_contents(checked.e.clone()) == blocks,
+                            "{kind:?} {shown:?}: blocks differ"
+                        );
+                        let checked_signal = load_one(&checked.e, &hierarchy, id);
+                        assert!(checked_signal.data() == signal.data());
+                    }
+                    (Err(EncodeError::Malformed(signal, _)), Err(_)) => {
+                        assert_eq!(signal, id);
+                        // and nothing was stored
+                        assert!(
+                            block_contents(checked.e)
+                                .iter()
+                                .all(|b| b.2.iter().all(|o| o.is_none())),
+                            "{kind:?} {shown:?}: data after an error"
+                        );
+                    }
+                    (Ok(()), Err(_)) => {
+                        panic!("{kind:?} {shown:?}: accepted, but vcd_value_change panics")
+                    }
+                    (Err(e), Ok(_)) => {
+                        // the one difference: the length of an event's value is only looked
+                        // at in debug builds by vcd_value_change
+                        assert!(
+                            kind == SignalEncoding::BitVector(0) && !cfg!(debug_assertions),
+                            "{kind:?} {shown:?}: refused ({e}), but vcd_value_change takes it"
+                        );
+                    }
+                    (Err(e), Err(_)) => panic!("{kind:?} {shown:?}: unexpected error {e:?}"),
+                }
+            }
+        }
+    }
+
+    proptest! {
+        /// Whatever the bytes, the checked call returns and does not panic.
+        #[test]
+        fn try_vcd_value_change_never_panics(
+            token in proptest::collection::vec(any::<u8>(), 0..24),
+            likely in "[bBrRsS]?[01xzXZhuwl\\-]{0,12}[0-9.eE+\\-nai ]{0,6}",
+        ) {
+            let (hierarchy, signals) = mixed_hierarchy();
+            let mut encoder = PublicEncoder::new(&hierarchy);
+            encoder.time_change(0);
+            for id in signals {
+                let _ = encoder.try_vcd_value_change(id, &token);
+                let _ = encoder.try_vcd_value_change(id, likely.as_bytes());
+            }
+            // and what it took can be loaded
+            let (mut source, _) = encoder.finish();
+            let loaded = source.load_signals(&signals, &hierarchy, false);
+            prop_assert_eq!(loaded.len(), signals.len());
+        }
+
+        /// Any mix of levels and slopes reads back as given, except for repeated levels.
+        #[test]
+        fn real_events_round_trip(
+            script in proptest::collection::vec(
+                (0u64..4, any::<u64>(), prop_oneof![Just(0u64), Just(1u64 << 63), any::<u64>()], 0u64..3),
+                0..200,
+            ),
+        ) {
+            let (hierarchy, [real, ..]) = mixed_hierarchy();
+            let mut encoder = PublicEncoder::new(&hierarchy);
+            let mut time = 0u64;
+            let mut expected: Vec<(Time, u64, u64, u64)> = Vec::new();
+            encoder.time_change(time);
+            for (time_step, level_bits, slope_bits, age) in script {
+                time += time_step;
+                encoder.time_change(time);
+                let age = age.min(time);
+                let (level, slope) = (f64::from_bits(level_bits), f64::from_bits(slope_bits));
+                prop_assert_eq!(encoder.real_slope_change_aged(real, level, slope, age), Ok(()));
+                let is_level = slope_bits == 0 && age == 0;
+                let repeat = is_level
+                    && matches!(expected.last(), Some((_, l, 0, 0)) if *l == level_bits);
+                if !repeat {
+                    expected.push((time, level_bits, slope_bits, age));
+                }
+            }
+            let any_slope = expected.iter().any(|e| e.2 != 0 || e.3 != 0);
+            let (mut source, table) = encoder.finish();
+            let signal = source.load_signals(&[real], &hierarchy, false).pop().unwrap();
+            prop_assert_eq!(signal.has_slopes(), any_slope);
+            let read = |signal: &Signal| -> Vec<(Time, u64, u64, u64)> {
+                signal
+                    .iter_changes()
+                    .map(|(idx, value)| match value {
+                        SignalValueRef::Real(level) => (table[idx as usize], level.to_bits(), 0, 0),
+                        SignalValueRef::RealSlope(s) => {
+                            (table[idx as usize], s.level.to_bits(), s.slope.to_bits(), s.age)
+                        }
+                        other => panic!("{other:?}"),
+                    })
+                    .collect()
+            };
+            prop_assert_eq!(&read(&signal), &expected);
+            // and through the single signal compression
+            let back = crate::CompressedSignal::compress(&signal).uncompress();
+            prop_assert_eq!(back.has_slopes(), any_slope);
+            prop_assert_eq!(&read(&back), &expected);
+            prop_assert!(back.data() == signal.data());
+        }
     }
 
     proptest! {

@@ -1471,8 +1471,18 @@ impl SystemState {
                     .expect("Waves should be loaded at this point!");
                 match waves.inner.as_waves_mut()?.on_signals_loaded(res) {
                     Err(err) => error!("{err:?}"),
-                    Ok(Some(cmd)) => self.load_variables(cmd),
-                    _ => {}
+                    Ok((cmd, replaced)) => {
+                        // A signal that was already shown has new data (a
+                        // store followed in place): what was derived from
+                        // the old one, the analog caches, is out of date.
+                        // They are drawn until newer ones are ready.
+                        if replaced {
+                            waves.signal_generation += 1;
+                        }
+                        if let Some(cmd) = cmd {
+                            self.load_variables(cmd);
+                        }
+                    }
                 }
                 // make sure we redraw since now more variable data is available
                 self.invalidate_draw_commands();
@@ -2467,52 +2477,100 @@ impl SystemState {
             } => {
                 let waves = self.user.waves.as_mut()?;
                 let generation = waves.cache_generation;
+                let signal_generation = waves.signal_generation;
 
-                // Check if already have valid entry (building or ready)
+                // What the variable has: an entry of this file and key, if any
                 let item = waves.displayed_items.get(&display_id)?;
                 let DisplayedItem::Variable(var) = item else {
                     return None;
                 };
-                if var
+                let current = var
                     .analog
                     .as_ref()?
                     .cache
                     .as_ref()
-                    .is_some_and(|e| e.generation == generation && e.cache_key == cache_key)
-                {
+                    .filter(|e| e.generation == generation && e.cache_key == cache_key);
+                // Nothing to do when it is of the signals as they are now
+                // (building or ready)
+                if current.is_some_and(|e| e.signal_generation == signal_generation) {
                     return None;
                 }
+                // A cache made from signals replaced since is still drawn
+                // until a newer one is ready: it is not taken away here
+                let mut has_drawable = current.is_some_and(|e| e.is_ready());
 
-                // Try to share from in-flight builds first (handles removed-but-still-building case)
+                // One build in flight per key.  A variable with nothing to
+                // draw takes the in-flight entry (also handles the
+                // removed-but-still-building case).
                 if let Some(entry) = waves.inflight_caches.get(&cache_key)
                     && entry.generation == generation
                 {
-                    if let DisplayedItem::Variable(var) =
-                        waves.displayed_items.get_mut(&display_id)?
+                    if !has_drawable
+                        && let DisplayedItem::Variable(var) =
+                            waves.displayed_items.get_mut(&display_id)?
                     {
                         var.analog.as_mut()?.cache = Some(entry.clone());
                     }
-                    return None; // Shared from in-flight build
+                    return None;
                 }
 
                 // Try to share from another displayed variable (O(n) scan - only during cache build)
-                let existing = waves
+                let mut up_to_date = None;
+                let mut older = None;
+                for entry in waves
                     .displayed_items
                     .values()
                     .filter_map(|item| match item {
                         DisplayedItem::Variable(v) => v.analog.as_ref()?.cache.as_ref(),
                         _ => None,
                     })
-                    .find(|e| e.cache_key == cache_key && e.generation == generation)
-                    .cloned();
+                {
+                    if entry.cache_key != cache_key || entry.generation != generation {
+                        continue;
+                    }
+                    if entry.signal_generation == signal_generation {
+                        up_to_date = Some(entry.clone());
+                        break;
+                    }
+                    if entry.is_ready() {
+                        older = Some(entry.clone());
+                    }
+                }
 
-                if let Some(entry) = existing {
+                if let Some(entry) = up_to_date {
                     if let DisplayedItem::Variable(var) =
                         waves.displayed_items.get_mut(&display_id)?
                     {
                         var.analog.as_mut()?.cache = Some(entry);
                     }
                     return None; // Shared existing entry (may still be building)
+                }
+                // (something to draw while the build below runs)
+                if !has_drawable
+                    && let Some(entry) = older
+                    && let DisplayedItem::Variable(var) =
+                        waves.displayed_items.get_mut(&display_id)?
+                {
+                    var.analog.as_mut()?.cache = Some(entry);
+                    has_drawable = true;
+                }
+
+                // No build while the signals are behind the time table.
+                // When a store is followed in place the time table is
+                // replaced first and the signals come later: a cache built
+                // in between would be of the old signals and count as built
+                // for a run that ends where the new time table does
+                // (`max_timestamp`, which is as far as a cache is drawn once
+                // it is out of date).  The draw that follows the arrival of
+                // the signals asks again.  Any other load (a variable being
+                // added) holds nothing up: the signal of this row is there,
+                // and is of the time table as it is.
+                if waves
+                    .inner
+                    .as_waves()
+                    .is_some_and(WaveContainer::signals_behind_time_table)
+                {
+                    return None;
                 }
 
                 // Clone variable_ref only when we need to spawn builder
@@ -2521,13 +2579,19 @@ impl SystemState {
                     _ => return None,
                 };
 
-                // Create new entry and spawn builder
+                // Create new entry and spawn builder.  The variable gets the
+                // entry now only if it has nothing to draw; otherwise when it
+                // is built (`AnalogCacheBuilt`).
                 let entry = std::sync::Arc::new(crate::analog_signal_cache::AnalogCacheEntry::new(
                     cache_key.clone(),
                     generation,
+                    signal_generation,
                 ));
 
-                if let DisplayedItem::Variable(var) = waves.displayed_items.get_mut(&display_id)? {
+                if !has_drawable
+                    && let DisplayedItem::Variable(var) =
+                        waves.displayed_items.get_mut(&display_id)?
+                {
                     var.analog.as_mut()?.cache = Some(entry.clone());
                 }
 
@@ -2538,19 +2602,21 @@ impl SystemState {
                     .inflight_caches
                     .insert(cache_key.clone(), entry.clone());
 
-                waves.build_analog_cache_async(
-                    entry,
-                    &variable_ref,
-                    translator,
-                    &self.channels.msg_sender,
-                );
+                if waves
+                    .build_analog_cache_async(
+                        entry,
+                        &variable_ref,
+                        translator,
+                        &self.channels.msg_sender,
+                    )
+                    .is_none()
+                {
+                    // (no build was started: nothing will report back)
+                    waves.inflight_caches.remove(&cache_key);
+                }
             }
             Message::AnalogCacheBuilt { entry, result } => {
                 OUTSTANDING_TRANSACTIONS.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
-                // Remove from in-flight registry (may already be gone if generation changed)
-                if let Some(waves) = self.user.waves.as_mut() {
-                    waves.inflight_caches.remove(&entry.cache_key);
-                }
                 match result {
                     Ok(cache) => {
                         entry.set(cache);
@@ -2558,6 +2624,9 @@ impl SystemState {
                     Err(err) => {
                         warn!("Failed to build analog cache: {err}");
                     }
+                }
+                if let Some(waves) = self.user.waves.as_mut() {
+                    waves.analog_cache_built(&entry);
                 }
                 self.invalidate_draw_commands();
             }

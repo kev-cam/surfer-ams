@@ -1,3 +1,4 @@
+pub(crate) mod analog_slope;
 #[cfg(all(not(windows), not(target_arch = "wasm32")))]
 mod live_session;
 mod remote;

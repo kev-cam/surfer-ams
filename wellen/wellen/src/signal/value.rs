@@ -3,6 +3,8 @@
 // released under BSD 3-Clause License
 // author: Kevin Laeufer <laeufer@cornell.edu>
 
+use crate::hierarchy::Timescale;
+use crate::signal::Time;
 use crate::wavemem::write_n_state_from_ascii;
 use num_enum::TryFromPrimitive;
 use smallvec::{SmallVec, ToSmallVec, smallvec};
@@ -11,12 +13,43 @@ use std::str::FromStr;
 
 pub type Real = f64;
 
+/// An event of a real signal that is a level plus a slope: from the change on, the value is
+/// `level + slope * (seconds since the event began)`.
+/// A plain level is the [SignalValueRef::Real] kind; it is what a `RealSlope` with a slope
+/// of `+0.0` and an age of 0 is stored and read back as.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "serde1", derive(serde::Serialize, serde::Deserialize))]
+pub struct RealSlope {
+    /// The value at the time the event began.
+    pub level: Real,
+    /// Change of the value per second (not per time table tick).
+    pub slope: Real,
+    /// Time table ticks the event had already run at the time of the change that carries it.
+    /// Normally 0. It is not 0 when a signal is picked up in the middle of a ramp.
+    pub age: Time,
+}
+
+impl RealSlope {
+    /// The value `ticks` time table ticks after the change that carries this event.
+    /// `timescale` is the unit of the time table. A [crate::TimescaleUnit::Unknown] unit counts as seconds.
+    /// The result is [crate::analog::eval] of the time since the event began,
+    /// `(ticks + age) * timescale.factor` ticks of the timescale's unit.
+    pub fn value_after(&self, ticks: Time, timescale: Timescale) -> Real {
+        let n = (u128::from(ticks) + u128::from(self.age)) * u128::from(timescale.factor);
+        let exp = i32::from(timescale.unit.to_exponent().unwrap_or(0));
+        crate::analog::eval(self.level, Some(self.slope), n, exp)
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub enum SignalValueRef<'a> {
     Event,
     BitVec(BitVecRef<'a>),
     String(&'a str),
     Real(Real),
+    /// A level + slope event of a real signal. Only signals for which
+    /// [crate::Signal::has_slopes] is true yield it.
+    RealSlope(RealSlope),
 }
 
 impl<'a> SignalValueRef<'a> {
@@ -44,6 +77,7 @@ enum SignalValueE {
     BitVec(BitVecValue),
     String(String),
     Real(Real),
+    RealSlope(RealSlope),
 }
 
 impl<'a> From<SignalValueRef<'a>> for SignalValue {
@@ -53,6 +87,7 @@ impl<'a> From<SignalValueRef<'a>> for SignalValue {
             SignalValueRef::BitVec(v) => SignalValueE::BitVec(v.into()),
             SignalValueRef::String(v) => SignalValueE::String(v.into()),
             SignalValueRef::Real(v) => SignalValueE::Real(v),
+            SignalValueRef::RealSlope(v) => SignalValueE::RealSlope(v),
         };
         Self(e)
     }
@@ -65,6 +100,7 @@ impl<'a> From<&'a SignalValue> for SignalValueRef<'a> {
             SignalValueE::BitVec(v) => SignalValueRef::BitVec(v.into()),
             SignalValueE::String(v) => SignalValueRef::String(v),
             SignalValueE::Real(v) => SignalValueRef::Real(*v),
+            SignalValueE::RealSlope(v) => SignalValueRef::RealSlope(*v),
         }
     }
 }
@@ -210,6 +246,7 @@ impl Display for SignalValueRef<'_> {
             SignalValueRef::BitVec(..) => write!(f, "{}", self.to_bit_string().unwrap()),
             SignalValueRef::String(value) => write!(f, "{value}"),
             SignalValueRef::Real(value) => write!(f, "{value}"),
+            SignalValueRef::RealSlope(value) => write!(f, "{}+{}/s", value.level, value.slope),
         }
     }
 }
@@ -218,6 +255,8 @@ impl PartialEq for SignalValueRef<'_> {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
             (SignalValueRef::Real(a), SignalValueRef::Real(b)) => a == b,
+            // fields are compared like reals are: a NaN is not equal to itself
+            (SignalValueRef::RealSlope(a), SignalValueRef::RealSlope(b)) => a == b,
             (SignalValueRef::Event, SignalValueRef::Event) => true,
             (SignalValueRef::String(a), SignalValueRef::String(b)) => a == b,
             (SignalValueRef::BitVec(a), SignalValueRef::BitVec(b)) => a == b,
@@ -562,6 +601,18 @@ impl From<Real> for SignalValueRef<'_> {
     }
 }
 
+impl From<RealSlope> for SignalValue {
+    fn from(value: RealSlope) -> Self {
+        Self(SignalValueE::RealSlope(value))
+    }
+}
+
+impl From<RealSlope> for SignalValueRef<'_> {
+    fn from(value: RealSlope) -> Self {
+        Self::RealSlope(value)
+    }
+}
+
 impl TryFrom<SignalValueRef<'_>> for Real {
     type Error = ();
 
@@ -579,6 +630,8 @@ impl TryFrom<SignalValueRef<'_>> for Real {
             }
             SignalValueRef::String(s) => s.parse::<Real>().map_err(|_| ()),
             SignalValueRef::Real(v) => Ok(v),
+            // the level: the value at the time of the change when the age is 0
+            SignalValueRef::RealSlope(v) => Ok(v.level),
         }
     }
 }
@@ -644,6 +697,8 @@ impl TryFrom<SignalValueRef<'_>> for u64 {
                     Err(())
                 }
             }
+            // One point of a ramp is not an integer, also not when the level is integral.
+            SignalValueRef::RealSlope(_) => Err(()),
         }
     }
 }
@@ -657,6 +712,7 @@ impl TryFrom<SignalValueRef<'_>> for bool {
             SignalValueRef::BitVec(b) => b.try_into(),
             SignalValueRef::String(s) => s.parse::<bool>().map_err(|_| ()),
             SignalValueRef::Real(_) => Err(()),
+            SignalValueRef::RealSlope(_) => Err(()),
         }
     }
 }
@@ -675,8 +731,10 @@ mod tests {
     fn test_sizes() {
         // signal values contain a slice (ptr + len) as well as a tag and potentially a length
         assert_eq!(std::mem::size_of::<&[u8]>(), 2 * 8);
-        assert_eq!(std::mem::size_of::<SignalValueRef>(), 3 * 8);
-        // BitVecRef is the same size as SignalValueRef
+        // RealSlope is three 8-byte numbers and has no spare bit pattern for the tag
+        assert_eq!(std::mem::size_of::<RealSlope>(), 3 * 8);
+        assert_eq!(std::mem::size_of::<SignalValueRef>(), 4 * 8);
+        // BitVecRef on its own is still three words
         assert_eq!(std::mem::size_of::<BitVecRef>(), 3 * 8);
         // A BitVecValue has a Vec (3 pointer sized values) + meta-data
         assert_eq!(std::mem::size_of::<BitVecValue>(), 4 * 8);

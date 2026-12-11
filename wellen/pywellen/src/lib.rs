@@ -997,6 +997,8 @@ fn to_py_signal_value(value: wellen::SignalValueRef) -> PySignalValue {
         }
         wellen::SignalValueRef::String(s) => Either::Left(s.to_string()),
         wellen::SignalValueRef::Real(v) => Either::Right(Either::Right(v)),
+        // a level + slope event: its level
+        wellen::SignalValueRef::RealSlope(v) => Either::Right(Either::Right(v.level)),
     }
 }
 

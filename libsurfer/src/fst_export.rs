@@ -244,6 +244,10 @@ impl FstExportData {
                     out.signal_change(*fst_id, bv.bit_string().as_bytes())?;
                 }
                 SignalValueRef::Real(v) => out.signal_change(*fst_id, &v.to_le_bytes())?,
+                // FST has no slopes: the level of a level + slope event
+                SignalValueRef::RealSlope(v) => {
+                    out.signal_change(*fst_id, &v.level.to_le_bytes())?;
+                }
                 SignalValueRef::String(_) => {
                     // variable-length strings are not declared during export, so this should not occur
                 }

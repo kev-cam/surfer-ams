@@ -407,6 +407,7 @@ impl SystemState {
                             old_max_timestamp: None,
                             graphics: HashMap::new(),
                             cache_generation: 0,
+                            signal_generation: 0,
                             inflight_caches: HashMap::new(),
                             annotation_groups: vec![],
                             annotation_list_visible: false,
@@ -509,6 +510,7 @@ impl SystemState {
             old_max_timestamp: None,
             graphics: HashMap::new(),
             cache_generation: 0,
+            signal_generation: 0,
             inflight_caches: HashMap::new(),
             annotation_groups: vec![],
             annotation_list_visible: false,
@@ -688,12 +690,15 @@ impl SystemState {
             .is_some_and(|w| w.inner.is_fully_loaded())
     }
 
-    /// Returns true if no analog caches are currently being built
+    /// Returns true if no analog caches are currently being built, and no
+    /// row is waiting for one to be: a cache made from signals that have
+    /// been replaced since (a store followed in place) is rebuilt only when a
+    /// draw asks for it, so no build in flight does not mean up to date.
     pub fn analog_caches_ready(&self) -> bool {
         self.user
             .waves
             .as_ref()
-            .is_none_or(|w| w.inflight_caches.is_empty())
+            .is_none_or(|w| w.inflight_caches.is_empty() && w.analog_caches_current())
     }
 
     /// Returns the current canvas state

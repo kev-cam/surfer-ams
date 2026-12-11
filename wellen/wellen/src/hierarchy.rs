@@ -312,7 +312,8 @@ impl SignalRef {
 pub enum SignalEncoding {
     /// encoded as variable length strings
     String,
-    /// encoded as 64-bit floating point values
+    /// 64-bit floating point events: levels, or level + slope
+    /// (see [crate::RealSlope] and [crate::Signal::has_slopes])
     Real,
     /// encoded as a fixed width bit-vector
     BitVector(u32),

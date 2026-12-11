@@ -101,6 +101,12 @@ pub struct WaveData {
     /// Generation counter for analog cache invalidation on waveform reload.
     #[serde(skip)]
     pub cache_generation: u64,
+    /// Counts the times signals already loaded were replaced by newer data
+    /// (a store followed in place).  An analog cache built before the last
+    /// one is out of date, but of the same file: it is drawn until a newer
+    /// one is ready (unlike one of another `cache_generation`, never drawn).
+    #[serde(skip)]
+    pub signal_generation: u64,
     /// Registry of in-flight analog cache builds for sharing.
     /// Cleared on waveform reload when generation changes.
     #[serde(skip)]
@@ -266,6 +272,7 @@ impl WaveData {
             total_height: 0.,
             old_max_timestamp,
             cache_generation: self.cache_generation + 1, // Invalidate all existing caches
+            signal_generation: 0,
             inflight_caches: HashMap::new(),
             cached_time_range: TimeRange::default(),
         };
@@ -1163,6 +1170,68 @@ impl WaveData {
             })
     }
 
+    /// Takes in an analog cache build that has ended (`entry` is ready, or
+    /// its build failed).  It is no longer in flight; a newer build of the
+    /// same key registered meanwhile stays registered.  A cache that is ready
+    /// goes to every displayed variable of its key that is waiting for one or
+    /// draws an older one, also when the signals have moved on again since
+    /// the build started: the row advances, and the next draw asks again.
+    pub fn analog_cache_built(
+        &mut self,
+        entry: &std::sync::Arc<crate::analog_signal_cache::AnalogCacheEntry>,
+    ) {
+        if self
+            .inflight_caches
+            .get(&entry.cache_key)
+            .is_some_and(|registered| std::sync::Arc::ptr_eq(registered, entry))
+        {
+            self.inflight_caches.remove(&entry.cache_key);
+        }
+        if !entry.is_ready() || entry.generation != self.cache_generation {
+            return;
+        }
+        for item in self.displayed_items.values_mut() {
+            let DisplayedItem::Variable(var) = item else {
+                continue;
+            };
+            let Some(analog) = var.analog.as_mut() else {
+                continue;
+            };
+            let replace = analog.cache.as_ref().is_some_and(|current| {
+                current.cache_key == entry.cache_key
+                    && current.generation == entry.generation
+                    && !std::sync::Arc::ptr_eq(current, entry)
+                    && (!current.is_ready() || current.signal_generation < entry.signal_generation)
+            });
+            if replace {
+                analog.cache = Some(entry.clone());
+            }
+        }
+    }
+
+    /// True when no analog variable has a cache entry made from signals that
+    /// have been replaced since (a store followed in place): such a row draws
+    /// what is out of date, or says "Building" for a build that gave nothing,
+    /// and the next draw asks for a newer cache.  An entry of the signals as
+    /// they are counts as current also when it is not ready: it is being
+    /// built (see `inflight_caches`), or its build gave nothing (a signal
+    /// without a change) and nothing is to come.
+    #[must_use]
+    pub fn analog_caches_current(&self) -> bool {
+        self.displayed_items.values().all(|item| {
+            let DisplayedItem::Variable(var) = item else {
+                return true;
+            };
+            var.analog
+                .as_ref()
+                .and_then(|analog| analog.cache.as_ref())
+                .is_none_or(|entry| {
+                    entry.generation != self.cache_generation
+                        || entry.signal_generation == self.signal_generation
+                })
+        })
+    }
+
     /// Spawn async worker to build analog cache.
     ///
     /// Worker holds Arc clone.
@@ -1179,6 +1248,8 @@ impl WaveData {
         let max_timestamp = self.max_timestamp()?.to_u64()?;
 
         let accessor = wave_container.signal_accessor(entry.cache_key.0).ok()?;
+        // (what a tick is worth: the slopes of real signals are per second)
+        let tick = wave_container.analog_tick();
 
         let sender_clone = sender.clone();
         crate::async_util::perform_work(move || {
@@ -1188,6 +1259,7 @@ impl WaveData {
                 &meta,
                 max_timestamp,
                 None,
+                tick,
             );
 
             let msg = match result {
@@ -1300,6 +1372,7 @@ mod tests {
             total_height: 40.0,
             old_max_timestamp: None,
             cache_generation: 0,
+            signal_generation: 0,
             inflight_caches: HashMap::new(),
             cached_time_range: TimeRange {
                 start: BigInt::from(0),

@@ -381,9 +381,23 @@ mod tests {
     }
 
     proptest! {
+        // Only extracts that exist: at least one bit wide, and with an msb that fits in 32 bits.
+        // With any `width` and `lsb`, a run now and then drew a width of 0 or an msb past
+        // u32::MAX, and `lsb + width - 1` in the helper above overflowed.
         #[test]
-        fn test_extract_conversion(signal: u16, width: u16, lsb: u32) {
+        fn test_extract_conversion(
+            signal: u16,
+            width in 1u16..,
+            lsb in 0u32..=(u32::MAX - u16::MAX as u32),
+        ) {
             do_test_extract_conversion(signal, width, lsb);
         }
+    }
+
+    #[test]
+    fn test_extract_conversion_limits() {
+        do_test_extract_conversion(0, 1, 0);
+        do_test_extract_conversion(u16::MAX, u16::MAX, 0);
+        do_test_extract_conversion(7, u16::MAX, u32::MAX - u16::MAX as u32);
     }
 }

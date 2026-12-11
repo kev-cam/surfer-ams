@@ -283,6 +283,20 @@ pub enum SignalAccessor {
     // Future: Cxxrtl(CxxrtlSignalAccessor),
 }
 
+/// One event of a real signal: from `time` on its value is `level`, or, with a
+/// slope, `level + slope * (seconds since the event began)`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AnalogEvent {
+    /// The time of the change (in ticks of the time table)
+    pub time: u64,
+    pub level: f64,
+    /// Per second; 0.0: a level
+    pub slope: f64,
+    /// Ticks the event had already run at `time` (the value there is then not
+    /// `level` but `level + slope * age`); 0 normally
+    pub age: u64,
+}
+
 impl SignalAccessor {
     /// Iterator over signal changes as (`time_u64`, value) pairs
     pub fn iter_changes(&self) -> Box<dyn Iterator<Item = (u64, VariableValue)> + '_> {
@@ -290,12 +304,27 @@ impl SignalAccessor {
             SignalAccessor::Wellen(accessor) => accessor.iter_changes(),
         }
     }
+
+    /// The events of a real signal that has level + slope events, with the
+    /// numbers as they are stored (no translator in between).  `None` for
+    /// every other signal: those are read through [`Self::iter_changes`].
+    pub fn real_events(&self) -> Option<Box<dyn Iterator<Item = AnalogEvent> + '_>> {
+        match self {
+            SignalAccessor::Wellen(accessor) => accessor.real_events(),
+        }
+    }
 }
 
 #[derive(Debug, Default)]
 pub struct QueryResult {
+    /// The time of the last change at or before the queried time, and the
+    /// value at the queried time (for a level + slope event that is not the
+    /// value at the change, see `ramp`)
     pub current: Option<(BigUint, VariableValue)>,
     pub next: Option<BigUint>,
+    /// When the value in force is a level + slope event: its level, its slope
+    /// per second and the time it began at (where it had that level)
+    pub ramp: Option<(f64, f64, BigUint)>,
 }
 
 #[local_impl::local_impl]
@@ -583,6 +612,18 @@ impl WaveContainer {
         }
     }
 
+    /// See [`WellenContainer::signals_behind_time_table`]: true between the
+    /// new time table of a follow and the arrival of the signals it loads
+    /// again.  Never for the other containers (nothing is followed in place).
+    #[must_use]
+    pub fn signals_behind_time_table(&self) -> bool {
+        match self {
+            WaveContainer::Wellen(f) => f.signals_behind_time_table(),
+            WaveContainer::Empty => false,
+            WaveContainer::Cxxrtl(_) => false,
+        }
+    }
+
     /// Returns the full names of all variables in the design.
     #[must_use]
     pub fn variable_names(&self) -> Vec<String> {
@@ -671,7 +712,14 @@ impl WaveContainer {
     ///
     /// Might lead to a new load variable command since new variables might
     /// have been requested in the meantime.
-    pub fn on_signals_loaded(&mut self, res: LoadSignalsResult) -> Result<Option<LoadSignalsCmd>> {
+    ///
+    /// The flag says whether a signal that was already loaded has been
+    /// replaced (a store followed in place): what was derived from the old
+    /// one, the analog caches, is then out of date.
+    pub fn on_signals_loaded(
+        &mut self,
+        res: LoadSignalsResult,
+    ) -> Result<(Option<LoadSignalsCmd>, bool)> {
         match self {
             WaveContainer::Wellen(f) => f.on_signals_loaded(res),
             WaveContainer::Empty => {
@@ -707,6 +755,20 @@ impl WaveContainer {
                 bail!("Querying variable from empty wave container");
             }
             WaveContainer::Cxxrtl(c) => Ok(c.lock().unwrap().query_variable(variable, time)),
+        }
+    }
+
+    /// One tick of the time table as (factor, exponent of 10 s), for the
+    /// slopes of real signals, which are per second.  `None` when the unit is
+    /// not known, and for containers that have no such signals.
+    #[must_use]
+    pub fn analog_tick(&self) -> Option<(u32, i32)> {
+        match self {
+            WaveContainer::Wellen(f) => {
+                let timescale = f.timescale()?;
+                Some((timescale.factor, i32::from(timescale.unit.to_exponent()?)))
+            }
+            WaveContainer::Empty | WaveContainer::Cxxrtl(_) => None,
         }
     }
 

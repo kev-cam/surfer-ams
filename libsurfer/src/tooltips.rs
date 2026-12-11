@@ -44,6 +44,20 @@ pub(crate) fn variable_tooltip_text(meta: Option<&VariableMeta>, variable: &Vari
     }
 }
 
+/// The tooltip line of a variable whose value at the cursor is on a level +
+/// slope event: the value there, and the event it comes from (`began` is the
+/// time the event had its level at, as text).
+#[must_use]
+pub(crate) fn ramp_tooltip_text(value: f64, level: f64, slope: f64, began: &str) -> String {
+    use crate::translation::numeric_translators::shortest_float_representation as short;
+    format!(
+        "At cursor: {}  (level {} at {began}, slope {} /s)",
+        short(value),
+        short(level),
+        short(slope)
+    )
+}
+
 #[must_use]
 pub(crate) fn scope_tooltip_text(
     wave: &WaveData,

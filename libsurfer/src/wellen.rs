@@ -43,6 +43,10 @@ pub struct WellenContainer {
     source: Option<Source>,
     unique_id: u64,
     body_loaded: bool,
+    /// True from a follow's new time table until the signals it queued to be
+    /// loaded again have come in: the signals shown are older than the time
+    /// table (see `signals_behind_time_table`)
+    signals_behind: bool,
     /// The live run writing the Super-VCD store shown, if any (shared with
     /// `SystemState`, which keeps it across reloads of the store)
     #[cfg(all(not(windows), not(target_arch = "wasm32")))]
@@ -231,6 +235,7 @@ impl WellenContainer {
             source: None,
             unique_id,
             body_loaded: false,
+            signals_behind: false,
             #[cfg(all(not(windows), not(target_arch = "wasm32")))]
             svcd_live: None,
             #[cfg(all(not(windows), not(target_arch = "wasm32")))]
@@ -294,12 +299,42 @@ impl WellenContainer {
         if !self.body_loaded || !matches!(self.source, Some(Source::Svcd(_))) {
             return Err(snap);
         }
-        self.time_table = Arc::new(snap.time_table());
         self.svcd_map = Some(snap.clone());
-        self.source = Some(Source::Svcd(snap));
+        Ok(self.follow(snap.time_table(), Source::Svcd(snap)))
+    }
+
+    /// Takes in a longer run of what is shown: its time table now, and the
+    /// signals already loaded are queued to be loaded again from `source`.
+    /// Until they have come in they are behind the time table.
+    #[cfg(any(test, all(not(windows), not(target_arch = "wasm32"))))]
+    fn follow(&mut self, time_table: TimeTable, source: Source) -> Option<LoadSignalsCmd> {
+        self.time_table = Arc::new(time_table);
+        self.source = Some(source);
         let loaded: Vec<SignalRef> = self.signals.keys().copied().collect();
+        if !loaded.is_empty() {
+            self.signals_behind = true;
+        }
         self.signals_to_be_loaded.extend(loaded);
-        Ok(self.load_signals(&[]))
+        self.load_signals(&[])
+    }
+
+    /// For tests: what `svcd_refresh` does for a store, with a body made by
+    /// `wellen::Encoder` (a longer run with the same hierarchy)
+    #[cfg(test)]
+    pub(crate) fn follow_body(
+        &mut self,
+        body: wellen::viewers::BodyResult,
+    ) -> Option<LoadSignalsCmd> {
+        assert!(self.body_loaded && self.source.is_some());
+        self.follow(body.time_table, Source::Wellen(body.source))
+    }
+
+    /// The unit of the time table.  From here on this is the one place a
+    /// timescale is read for anything that depends on what a tick is worth
+    /// (the value of a level + slope event, the analog cache).
+    #[must_use]
+    pub fn timescale(&self) -> Option<Timescale> {
+        self.hierarchy.timescale()
     }
 
     #[must_use]
@@ -449,6 +484,16 @@ impl WellenContainer {
     #[must_use]
     pub fn is_fully_loaded(&self) -> bool {
         (self.source.is_some() || self.server.is_some()) && self.signals_to_be_loaded.is_empty()
+    }
+
+    /// True while the signals shown are older than the time table: a longer
+    /// run has been taken in (a store followed in place: its time table is
+    /// there at once) and the signals that were loaded are being loaded
+    /// again from it.  Not true during any other load: a signal loaded for
+    /// the first time comes with the time table as it is.
+    #[must_use]
+    pub fn signals_behind_time_table(&self) -> bool {
+        self.signals_behind
     }
 
     #[must_use]
@@ -688,9 +733,16 @@ impl WellenContainer {
         Ok(self.load_signals(&params))
     }
 
-    pub fn on_signals_loaded(&mut self, res: LoadSignalsResult) -> Result<Option<LoadSignalsCmd>> {
+    /// Installs loaded signals.  Also says whether one of them replaced a
+    /// signal that was already loaded (a store followed in place).
+    pub fn on_signals_loaded(
+        &mut self,
+        res: LoadSignalsResult,
+    ) -> Result<(Option<LoadSignalsCmd>, bool)> {
+        let mut replaced = false;
         // check to see if this command came from our container, or from a previous file that was open
-        if res.from_unique_id == self.unique_id {
+        let ours = res.from_unique_id == self.unique_id;
+        if ours {
             // return source or server
             debug_assert!(self.source.is_none());
             debug_assert!(self.server.is_none());
@@ -699,12 +751,23 @@ impl WellenContainer {
             debug_assert!(self.server.is_some() || self.source.is_some());
             // install signals
             for signal in res.signals {
-                self.signals.insert(signal.signal_ref(), Arc::new(signal));
+                replaced |= self
+                    .signals
+                    .insert(signal.signal_ref(), Arc::new(signal))
+                    .is_some();
             }
         }
 
         // see if there are any more signals to dispatch
-        Ok(self.load_signals(&[]))
+        let cmd = self.load_signals(&[]);
+        // A follow is taken in only when no load is under way, and queues
+        // every loaded signal in one load: with its result in (and nothing
+        // left waiting) the signals are those of the time table again.  A
+        // result for a container shown before changes nothing here.
+        if ours && self.signals_to_be_loaded.is_empty() {
+            self.signals_behind = false;
+        }
+        Ok((cmd, replaced))
     }
 
     fn load_signals(&mut self, ids: &[SignalRef]) -> Option<LoadSignalsCmd> {
@@ -799,10 +862,30 @@ impl WellenContainer {
                     .next_index
                     .and_then(|i| time_table.get(i.get() as usize));
 
-                let converted_value = convert_variable_value(current_value);
+                // a level + slope event has moved on since it began: its value
+                // at the time asked for, by the exact rule (wellen::analog),
+                // and the event itself for whoever wants to show it
+                let (converted_value, ramp) = match (current_value, self.timescale()) {
+                    (wellen::SignalValueRef::RealSlope(rs), Some(timescale))
+                        if timescale.unit.to_exponent().is_some() =>
+                    {
+                        let time: Time = time.to_u64().expect("unsupported time!");
+                        let value = rs.value_after(time - offset_time, timescale);
+                        (
+                            VariableValue::BigUint(BigUint::from(value.to_bits())),
+                            Some((
+                                rs.level,
+                                rs.slope,
+                                BigUint::from(offset_time.saturating_sub(rs.age)),
+                            )),
+                        )
+                    }
+                    (value, _) => (convert_variable_value(value), None),
+                };
                 let result = QueryResult {
                     current: Some((BigUint::from(offset_time), converted_value)),
                     next: next_time.map(|t| BigUint::from(*t)),
+                    ramp,
                 };
                 return Ok(Some(result));
             }
@@ -814,6 +897,7 @@ impl WellenContainer {
         let result = QueryResult {
             current: None,
             next: next_time.map(|t| BigUint::from(*t)),
+            ramp: None,
         };
         Ok(Some(result))
     }
@@ -1014,6 +1098,39 @@ impl WellenSignalAccessor {
                 }),
         )
     }
+
+    /// The events of a real signal that has level + slope events
+    /// (`Signal::has_slopes`), `None` for any other signal.  A level inside
+    /// such a signal is an event with slope 0.
+    pub fn real_events(
+        &self,
+    ) -> Option<Box<dyn Iterator<Item = crate::wave_container::AnalogEvent> + '_>> {
+        use crate::wave_container::AnalogEvent;
+        if !self.signal.has_slopes() {
+            return None;
+        }
+        Some(Box::new(self.signal.iter_changes().filter_map(
+            |(time_idx, signal_value)| {
+                let time = *self.time_table.get(time_idx as usize)?;
+                match signal_value {
+                    wellen::SignalValueRef::Real(level) => Some(AnalogEvent {
+                        time,
+                        level,
+                        slope: 0.0,
+                        age: 0,
+                    }),
+                    wellen::SignalValueRef::RealSlope(rs) => Some(AnalogEvent {
+                        time,
+                        level: rs.level,
+                        slope: rs.slope,
+                        age: rs.age,
+                    }),
+                    // (a real signal has no other kind of change)
+                    _ => None,
+                }
+            },
+        )))
+    }
 }
 
 fn scope_type_to_string(tpe: ScopeType) -> &'static str {
@@ -1056,6 +1173,10 @@ fn convert_variable_value(value: wellen::SignalValueRef) -> VariableValue {
         wellen::SignalValueRef::String(value) => VariableValue::String(value.to_string()),
         wellen::SignalValueRef::Real(value) => {
             VariableValue::BigUint(BigUint::from(value.to_bits()))
+        }
+        // a level + slope event: its level
+        wellen::SignalValueRef::RealSlope(value) => {
+            VariableValue::BigUint(BigUint::from(value.level.to_bits()))
         }
         wellen::SignalValueRef::Event => VariableValue::String("Event".to_string()),
     }
@@ -1190,5 +1311,215 @@ mod tests {
         let inp0: &[u8] = &[128, 0, 0, 3];
         let out0 = convert_variable_value(wellen::SignalValueRef::bit_vec(States::Two, 32, inp0));
         assert_eq!(out0, VariableValue::BigUint(BigUint::from(0x80000003u64)));
+    }
+
+    use crate::tests::analog_slope::{Ev, encode, loaded_waves, var};
+
+    fn query(waves: &crate::wave_container::WaveContainer, name: &str, time: u64) -> QueryResult {
+        waves
+            .query_variable(&var(name), &BigUint::from(time))
+            .unwrap()
+            .unwrap()
+    }
+
+    fn real(value: f64) -> VariableValue {
+        VariableValue::BigUint(BigUint::from(value.to_bits()))
+    }
+
+    #[test]
+    fn query_variable_interpolates_a_slope() {
+        const US: u64 = 1_000_000_000; // fs
+        let fs = Timescale::new(1, TimescaleUnit::FemtoSeconds);
+        let events = [
+            (0, Ev::Level(0.25)),
+            // 2 V/us up from 1.0
+            (US, Ev::Slope(1.0, 2.0e6)),
+            (3 * US, Ev::Level(-1.5)),
+            // picked up 123 fs into a ramp that began with 3.3
+            (4 * US, Ev::Aged(3.3, 1.25e9, 123)),
+        ];
+        let waves = loaded_waves(fs, &[("x", &events)], Some(5 * US));
+
+        // a level: itself, and no ramp
+        let q = query(&waves, "x", 500);
+        assert_eq!(q.current, Some((BigUint::from(0u64), real(0.25))));
+        assert_eq!(q.next, Some(BigUint::from(US)));
+        assert_eq!(q.ramp, None);
+
+        // at the event: its level, exactly; the event is reported
+        let q = query(&waves, "x", US);
+        assert_eq!(q.current, Some((BigUint::from(US), real(1.0))));
+        assert_eq!(q.ramp, Some((1.0, 2.0e6, BigUint::from(US))));
+
+        // after it: the exact rule on the time passed, 250 fs and 1.5 us
+        // here, whatever unit the file counts in
+        for dt in [250, US / 2, US + US / 2, 2 * US - 1] {
+            let q = query(&waves, "x", US + dt);
+            let expected = wellen::analog::eval(1.0, Some(2.0e6), u128::from(dt), -15);
+            assert_eq!(
+                q.current,
+                Some((BigUint::from(US), real(expected))),
+                "{dt} fs after the event"
+            );
+            assert_eq!(q.next, Some(BigUint::from(3 * US)));
+            assert_eq!(q.ramp, Some((1.0, 2.0e6, BigUint::from(US))));
+        }
+        // (1.5 us at 2 V/us)
+        assert_eq!(
+            query(&waves, "x", US + US + US / 2).current.unwrap().1,
+            real(4.0)
+        );
+        // the first of the evaluation rule's own vectors (1.0, 1e6 per
+        // second, 250 fs), as its bits
+        let vector = loaded_waves(fs, &[("v", &[(US, Ev::Slope(1.0, 1.0e6))])], Some(2 * US));
+        assert_eq!(
+            query(&vector, "v", US + 250).current.unwrap().1,
+            real(f64::from_bits(0x3ff0_0000_431b_de83)),
+        );
+
+        // the level after the ramp
+        let q = query(&waves, "x", 3 * US + 7);
+        assert_eq!(q.current, Some((BigUint::from(3 * US), real(-1.5))));
+        assert_eq!(q.ramp, None);
+
+        // an event with an age: it began before the change that carries it
+        let q = query(&waves, "x", 4 * US + 1000);
+        let expected = wellen::analog::eval(3.3, Some(1.25e9), 1123, -15);
+        assert_eq!(q.current, Some((BigUint::from(4 * US), real(expected))));
+        assert_eq!(q.next, None);
+        assert_eq!(q.ramp, Some((3.3, 1.25e9, BigUint::from(4 * US - 123))));
+        // (at the change itself it has already run for its age)
+        assert_eq!(
+            query(&waves, "x", 4 * US).current.unwrap().1,
+            real(wellen::analog::eval(3.3, Some(1.25e9), 123, -15))
+        );
+    }
+
+    /// The reals `top.x` and `top.y` of a run as far as `end`: an event of
+    /// each at every tick before it
+    fn two_signals(end: u64) -> (Hierarchy, wellen::viewers::BodyResult) {
+        let ns = Timescale::new(1, TimescaleUnit::NanoSeconds);
+        let x: Vec<(u64, Ev)> = (0..end).map(|t| (t, Ev::Slope(t as f64, 1.0e9))).collect();
+        let y: Vec<(u64, Ev)> = (0..end).map(|t| (t, Ev::Level(-(t as f64)))).collect();
+        encode(ns, &[("x", &x), ("y", &y)], Some(end))
+    }
+
+    /// A container of that run, body in, no signal loaded
+    fn two_signal_container(end: u64) -> WellenContainer {
+        let (hierarchy, body) = two_signals(end);
+        let mut container = WellenContainer::new(Arc::new(hierarchy), None, None);
+        assert!(
+            container
+                .add_body(BodyResult::Local(body))
+                .unwrap()
+                .is_none()
+        );
+        container
+    }
+
+    /// What a worker makes of a load
+    fn run(cmd: LoadSignalsCmd) -> LoadSignalsResult {
+        let (signals, from_unique_id, payload) = cmd.destruct();
+        let LoadSignalPayload::Local(mut source, hierarchy) = payload else {
+            panic!("a local container")
+        };
+        let loaded = source.load_signals(&signals, &hierarchy, false);
+        LoadSignalsResult::local(source, loaded, from_unique_id)
+    }
+
+    /// The number of changes of `top.<name>` as loaded
+    fn changes(container: &WellenContainer, name: &str) -> usize {
+        let signal = container.signal_ref(&var(name)).unwrap();
+        container.signals[&signal].time_indices().len()
+    }
+
+    #[test]
+    fn only_a_follow_puts_signals_behind_the_time_table() {
+        let mut container = two_signal_container(10);
+        assert!(container.is_fully_loaded());
+        assert!(!container.signals_behind_time_table());
+
+        // an ordinary load: under way, the container is not fully loaded,
+        // but no signal is older than the time table
+        let cmd = container
+            .load_variables([var("x")].iter())
+            .unwrap()
+            .expect("a load");
+        assert!(!container.is_fully_loaded());
+        assert!(!container.signals_behind_time_table());
+        let (more, replaced) = container.on_signals_loaded(run(cmd)).unwrap();
+        assert!(more.is_none() && !replaced);
+        assert!(container.is_fully_loaded());
+        assert!(!container.signals_behind_time_table());
+        assert_eq!(changes(&container, "x"), 10);
+
+        // the run has got further: the time table is the new one at once,
+        // the signal loaded is the old one until its load is in
+        let (_, body) = two_signals(30);
+        let reload = container.follow_body(body).expect("x is loaded again");
+        assert_eq!(container.time_table.last(), Some(&30));
+        assert_eq!(changes(&container, "x"), 10);
+        assert!(!container.is_fully_loaded());
+        assert!(container.signals_behind_time_table());
+
+        // the result of a load of a container shown before: not ours
+        let mut before = two_signal_container(10);
+        let stale = before
+            .load_variables([var("x")].iter())
+            .unwrap()
+            .expect("a load");
+        let (more, replaced) = container.on_signals_loaded(run(stale)).unwrap();
+        assert!(more.is_none() && !replaced);
+        assert_eq!(changes(&container, "x"), 10);
+        assert!(container.signals_behind_time_table());
+
+        // a variable added meanwhile waits for that load, and changes nothing
+        assert!(
+            container
+                .load_variables([var("y")].iter())
+                .unwrap()
+                .is_none()
+        );
+        assert!(container.signals_behind_time_table());
+
+        // the follow's signals come in: no longer behind, though the load
+        // of the variable added meanwhile starts only now
+        let (more, replaced) = container.on_signals_loaded(run(reload)).unwrap();
+        assert!(replaced);
+        assert_eq!(changes(&container, "x"), 30);
+        let more = more.expect("the load of y");
+        assert!(!container.is_fully_loaded());
+        assert!(!container.signals_behind_time_table());
+        let (more, replaced) = container.on_signals_loaded(run(more)).unwrap();
+        assert!(more.is_none() && !replaced);
+        assert_eq!(changes(&container, "y"), 30);
+        assert!(container.is_fully_loaded());
+        assert!(!container.signals_behind_time_table());
+
+        // a follow with nothing loaded has nothing to load again
+        let mut empty = two_signal_container(10);
+        let (_, body) = two_signals(30);
+        assert!(empty.follow_body(body).is_none());
+        assert_eq!(empty.time_table.last(), Some(&30));
+        assert!(empty.is_fully_loaded());
+        assert!(!empty.signals_behind_time_table());
+    }
+
+    #[test]
+    fn query_variable_counts_ticks_in_the_files_unit() {
+        // 10 ns a tick: 3 ticks are 30 ns
+        let ns10 = Timescale::new(10, TimescaleUnit::NanoSeconds);
+        let waves = loaded_waves(ns10, &[("x", &[(5, Ev::Slope(1.0, 1.0e6))])], Some(100));
+        assert_eq!(
+            query(&waves, "x", 8).current.unwrap().1,
+            real(wellen::analog::eval(1.0, Some(1.0e6), 30, -9))
+        );
+
+        // no unit: a slope per second cannot be applied, the level is shown
+        let unknown = Timescale::new(1, TimescaleUnit::Unknown);
+        let waves = loaded_waves(unknown, &[("x", &[(5, Ev::Slope(1.0, 1.0e6))])], Some(100));
+        let q = query(&waves, "x", 8);
+        assert_eq!(q.current, Some((BigUint::from(5u64), real(1.0))));
+        assert_eq!(q.ramp, None);
     }
 }

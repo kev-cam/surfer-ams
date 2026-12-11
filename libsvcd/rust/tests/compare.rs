@@ -15,6 +15,7 @@ fn value_string(v: SignalValueRef) -> String {
         SignalValueRef::Event => "event".into(),
         SignalValueRef::String(s) => format!("s{s}"),
         SignalValueRef::Real(r) => format!("r{r}"),
+        SignalValueRef::RealSlope(s) => format!("r{}", s.level),
         SignalValueRef::BitVec(_) => v.to_bit_string().unwrap(),
     }
 }

@@ -48,6 +48,18 @@ pub fn is_nan_highimp(value: f64) -> bool {
     value.to_bits() == NAN_HIGHIMP.to_bits()
 }
 
+/// Quiet NaN standing for "not recorded": the value of a real signal over a
+/// span in which the simulator was asked not to record it.  (The payload next
+/// to those of [`NAN_UNDEF`] and [`NAN_HIGHIMP`]; a Super-VCD store hands out
+/// exactly these bits.)
+pub const NAN_UNRECORDED: f64 = f64::from_bits(0x7FF8_0000_0000_0002_u64);
+
+/// Check NaN payload to determine if it represents "not recorded".
+#[must_use]
+pub fn is_nan_unrecorded(value: f64) -> bool {
+    value.to_bits() == NAN_UNRECORDED.to_bits()
+}
+
 /// Convert [`BigUint`] to f64 efficiently.
 ///
 /// For values that fit in u64, uses direct conversion.

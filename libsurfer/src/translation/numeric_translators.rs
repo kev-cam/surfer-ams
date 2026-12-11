@@ -8,14 +8,18 @@ use num::{BigUint, One};
 use softposit::{P8E0, P16E1, P32E2, Q8E0, Q16E1};
 use surfer_translation_types::{
     BasicTranslator, NumericRange, TranslationResult, Translator, ValueKind, ValueRepr,
-    VariableInfo, VariableMeta, VariableValue, biguint_to_f64, parse_value_to_numeric,
-    translates_all_bit_types,
+    VariableInfo, VariableMeta, VariableValue, biguint_to_f64, is_nan_unrecorded,
+    parse_value_to_numeric, translates_all_bit_types,
 };
 
 use super::{TranslationPreference, check_single_wordlength, integer_numeric_range};
 
+/// The shorter of the plain and the exponent form of a float; both are the
+/// shortest digits that read back as the same number.
 #[inline]
-fn shortest_float_representation<T: std::fmt::LowerExp + std::fmt::Display>(v: T) -> String {
+pub(crate) fn shortest_float_representation<T: std::fmt::LowerExp + std::fmt::Display>(
+    v: T,
+) -> String {
     let dec = format!("{v}");
     let exp = format!("{v:e}");
     if dec.len() > exp.len() { exp } else { dec }
@@ -145,14 +149,18 @@ impl BasicTranslator<VarId, ScopeId> for DoublePrecisionTranslator {
         String::from("FP: 64-bit IEEE 754")
     }
     fn basic_translate(&self, _: u32, v: &VariableValue) -> (String, ValueKind) {
-        translate_numeric(
-            |v| {
-                shortest_float_representation(f64::from_bits(
-                    v.iter_u64_digits().next().unwrap_or(0),
-                ))
-            },
-            v,
-        )
+        match v.parse_biguint() {
+            Ok(v) => {
+                let value = f64::from_bits(v.iter_u64_digits().next().unwrap_or(0));
+                if is_nan_unrecorded(value) {
+                    // (a span of a real signal that was not recorded)
+                    (String::from("not recorded"), ValueKind::Undef)
+                } else {
+                    (shortest_float_representation(value), ValueKind::Normal)
+                }
+            }
+            Err((v, k)) => (v, k),
+        }
     }
     fn basic_translate_numeric(&self, _num_bits: u32, value: &VariableValue) -> Option<f64> {
         Some(parse_value_to_numeric(value, |v| {
@@ -1262,5 +1270,34 @@ mod test {
                 .0,
             "NaN"
         );
+    }
+
+    #[test]
+    fn double_translation_of_a_span_not_recorded() {
+        use surfer_translation_types::{NAN_HIGHIMP, NAN_UNDEF, NAN_UNRECORDED};
+        let translate = |value: f64| {
+            DoublePrecisionTranslator {}
+                .basic_translate(64, &VariableValue::BigUint(BigUint::from(value.to_bits())))
+        };
+        // the one NaN that says "the simulator was told not to record this"
+        assert_eq!(
+            translate(NAN_UNRECORDED),
+            (String::from("not recorded"), ValueKind::Undef)
+        );
+        assert!(is_nan_unrecorded(NAN_UNRECORDED));
+        // every other NaN is a number that is not one, as before
+        for nan in [f64::NAN, NAN_UNDEF, NAN_HIGHIMP, -NAN_UNRECORDED] {
+            assert!(!is_nan_unrecorded(nan));
+            assert_eq!(translate(nan), (String::from("NaN"), ValueKind::Normal));
+        }
+        assert_eq!(translate(1.5), (String::from("1.5"), ValueKind::Normal));
+        // and for the analog row it is a value that cannot be drawn
+        let numeric = DoublePrecisionTranslator {}
+            .basic_translate_numeric(
+                64,
+                &VariableValue::BigUint(BigUint::from(NAN_UNRECORDED.to_bits())),
+            )
+            .unwrap();
+        assert_eq!(numeric.to_bits(), NAN_UNRECORDED.to_bits());
     }
 }

@@ -1265,6 +1265,72 @@ impl SystemState {
         })
     }
 
+    /// The tooltip line of a variable whose value at the cursor comes from an
+    /// event with a slope (a real signal that moves between its events): the
+    /// exact value there and the event's own numbers
+    pub(crate) fn ramp_text(&self, var: &VariableRef) -> Option<String> {
+        let waves = self.user.waves.as_ref()?;
+        let cursor = waves.cursor.as_ref()?.to_biguint()?;
+        let query = waves
+            .inner
+            .as_waves()?
+            .query_variable(var, &cursor)
+            .ok()
+            .flatten()?;
+        let (level, slope, began) = query.ramp?;
+        let (_, value) = query.current?;
+        let VariableValue::BigUint(bits) = value else {
+            return None;
+        };
+        let value = f64::from_bits(bits.iter_u64_digits().next().unwrap_or(0));
+        let began = time_string(
+            &num::BigInt::from(began),
+            &waves.inner.metadata().timescale,
+            &self.user.wanted_timeunit,
+            &self.get_time_format(),
+        );
+        Some(crate::tooltips::ramp_tooltip_text(
+            value, level, slope, &began,
+        ))
+    }
+
+    /// What the tooltip of a variable's (or one of its fields') label says
+    pub(crate) fn variable_label_tooltip(
+        &self,
+        field: &FieldRef,
+        meta: Option<&VariableMeta>,
+    ) -> String {
+        let tooltip = if let Some(user_waves) = &self.user.waves {
+            if field.field.is_empty() {
+                if meta.is_some() {
+                    variable_tooltip_text(meta, &field.root)
+                } else {
+                    let wave_container = user_waves.inner.as_waves().unwrap();
+                    let meta = wave_container.variable_meta(&field.root).ok();
+                    variable_tooltip_text(meta.as_ref(), &field.root)
+                }
+            } else {
+                "From translator".to_string()
+            }
+        } else {
+            "No waveform loaded".to_string()
+        };
+        let tooltip = match self.recording_text(&field.root) {
+            Some(rec) => format!("{tooltip}\n{rec}"),
+            None => tooltip,
+        };
+        // (the value of the variable itself, not of a field a translator made)
+        match field
+            .field
+            .is_empty()
+            .then(|| self.ramp_text(&field.root))
+            .flatten()
+        {
+            Some(ramp) => format!("{tooltip}\n{ramp}"),
+            None => tooltip,
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn draw_variable_label(
         &self,
@@ -1290,25 +1356,7 @@ impl SystemState {
 
         if self.show_tooltip() {
             variable_label = variable_label.on_hover_ui(|ui| {
-                let tooltip = if let Some(user_waves) = &self.user.waves {
-                    if field.field.is_empty() {
-                        if meta.is_some() {
-                            variable_tooltip_text(meta, &field.root)
-                        } else {
-                            let wave_container = user_waves.inner.as_waves().unwrap();
-                            let meta = wave_container.variable_meta(&field.root).ok();
-                            variable_tooltip_text(meta.as_ref(), &field.root)
-                        }
-                    } else {
-                        "From translator".to_string()
-                    }
-                } else {
-                    "No waveform loaded".to_string()
-                };
-                let tooltip = match self.recording_text(&field.root) {
-                    Some(rec) => format!("{tooltip}\n{rec}"),
-                    None => tooltip,
-                };
+                let tooltip = self.variable_label_tooltip(field, meta);
                 ui.set_max_width(ui.spacing().tooltip_width);
                 ui.add(egui::Label::new(tooltip));
             });
