@@ -579,6 +579,31 @@ Vortex sane, saxpy run to completion (~20,000 cycles, 40,000 dumps of a
 | 1 | 63.4 s | 227.1 s | 233.6 s | 220.5 s | 92.7 s | 224.1 s | 97.4 s | 14,981 MB | 436 MB | 584 MB |
 | 4 | 21.1 s | 104.2 s | 242.0 s | 95.9 s | 40.1 s | 93.9 s | 41.6 s | 15,012 MB | 436 MB | 613 MB |
 
+Again on 2026-12-10 (surfer-ams 81fb5d1e, control channel on, `REPEAT=2
+tests/bench-vortex.sh 4 8`, no preload), with 8 threads pinned two ways.
+This CPU has 6 P-cores (12 logical CPUs) and 8 E-cores.  The default
+pinning puts 8 threads on the 6 P-cores and 3 E-cores (one thread per
+physical core) and leaves the replay workers only the 5 other E-cores.
+"P only" (`CPUS=4,6,0,2,8,10,5,7,1`) keeps the simulation on the P-cores,
+3 of them with both hyperthreads, and gives the workers the 3 spare
+hyperthreads and all 8 E-cores (10 workers):
+
+| threads | pinning | no trace | VCD | FST | drop-in | drop-in deferred | VCD | FST | store |
+|---|---|---|---|---|---|---|---|---|---|
+| 4 | default | 21.0 s | 110.3 s | 238.1 s | 95.5 s | 43.0 s | 15,012 MB | 436 MB | 613 MB |
+| 8 | default | 16.4 s | 101.9 s | 277.2 s | 70.0 s | 61.7 s | 15,023 MB | 436 MB | 612 MB |
+| 8 | P only | 17.2 s | 82.1 s | - | 74.6 s | 46.4 s | 15,023 MB | - | 612 MB |
+
+On this machine 8 threads gain little: the untraced run goes from 21 s to
+17 s.  Deferred tracing is still 1.8 times faster than VCD at 8 threads,
+but only when the workers get enough CPUs: with the default pinning they
+fall behind and the simulation waits for them (61.7 s).  The fastest
+traced run is 4 threads, deferred (43.0 s).  With more physical cores
+than simulation threads, 8 threads should do better; that is not
+measured here.  FST's single writer thread gets slower as the thread count
+rises.  The FST build needs lz4's headers and library (`CPATH`,
+`LIBRARY_PATH`).
+
 VeeR-EH1 default, cmark, first 500,000 cycles (1,000,000 dumps of a
 1.2 MB model state), 1 thread:
 
