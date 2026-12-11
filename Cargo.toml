@@ -10,7 +10,7 @@ members = [
     "translator-docs",
     "wasm_example_translator",
 ]
-exclude = [".cache"]
+exclude = [".cache", "wellen"]
 default-members = ["surfer", "surver", "libsurfer", "libsvcd/rust"]
 
 [workspace.package]
@@ -127,3 +127,8 @@ lto = true
 [profile.dev.package."*"]
 opt-level = 3
 debug = true
+
+# surfer-ams carries its own wellen (wellen/, imported from
+# github.com/ekiwi/wellen with history) for the AMS/RF value kinds.
+[patch.crates-io]
+wellen = { path = "wellen/wellen" }
