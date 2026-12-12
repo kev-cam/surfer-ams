@@ -4,12 +4,18 @@
 // loaded; once the run is over (the caller makes sure it is by the end),
 // each of those must be the finished store's signal up to the snapshot's
 // last time step, and the last snapshot must equal a whole replay.
+//
+// A snapshot's times are in its view unit, which can get finer while the
+// run goes on (a store whose segments have units of their own): what an
+// earlier snapshot showed is compared in the last one's unit.
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use wellen::{Signal, SignalValueRef, Time};
 
-fn changes(sig: &Signal, table: &[Time], upto: Time) -> Vec<(Time, String)> {
+/// The changes up to `upto`, with ticks (and how long a slope had run)
+/// times `scale`
+fn changes(sig: &Signal, table: &[Time], upto: Time, scale: Time) -> Vec<(Time, String)> {
     let mut out: Vec<(Time, String)> = Vec::new();
     for (idx, v) in sig.iter_changes() {
         let t = table[idx as usize];
@@ -19,12 +25,20 @@ fn changes(sig: &Signal, table: &[Time], upto: Time) -> Vec<(Time, String)> {
         let s = match v {
             SignalValueRef::Event => "event".into(),
             SignalValueRef::String(s) => format!("s{s}"),
-            SignalValueRef::Real(r) => format!("r{r}"),
-            SignalValueRef::RealSlope(s) => format!("r{}", s.level),
+            // (the bits: a level, or a level and a slope, exactly)
+            SignalValueRef::Real(r) => format!("r{:016x}", r.to_bits()),
+            SignalValueRef::RealSlope(s) => format!(
+                "r{:016x}+{:016x}/s, {} ticks old",
+                s.level.to_bits(),
+                s.slope.to_bits(),
+                s.age * scale
+            ),
             SignalValueRef::BitVec(_) => v.to_bit_string().unwrap(),
         };
-        if out.last().map(|(_, l)| l) != Some(&s) {
-            out.push((t, s));
+        // (a slope given again starts the line again: it is a change)
+        let slope = matches!(v, SignalValueRef::RealSlope(_));
+        if slope || out.last().map(|(_, l)| l) != Some(&s) {
+            out.push((t * scale, s));
         }
     }
     out
@@ -42,7 +56,9 @@ fn main() {
 
     let mut snap = svcd::Snapshot::open(path, h.clone()).unwrap();
     let (mut updates, mut tails) = (0, 0);
-    let mut seen: Vec<(Time, Vec<Signal>, Vec<Time>)> = Vec::new();
+    // (last step, signals, time table, view unit) of the snapshots loaded
+    type Seen = (Time, Vec<Signal>, Vec<Time>, Option<i32>);
+    let mut seen: Vec<Seen> = Vec::new();
     let start = Instant::now();
     let mut last_report = 0.0;
     loop {
@@ -73,7 +89,7 @@ fn main() {
                                 t0.elapsed().as_secs_f64()
                             );
                         }
-                        seen.push((last, sigs, table));
+                        seen.push((last, sigs, table, s.view_exp()));
                     }
                 }
                 snap = s;
@@ -95,14 +111,25 @@ fn main() {
     let whole = source.load_signals(&ids, &h, true);
     let last = snap.load_signals(&ids).unwrap();
     for (w, l) in whole.iter().zip(&last) {
-        assert_eq!(changes(w, &table, Time::MAX), changes(l, &table, Time::MAX));
+        assert_eq!(
+            changes(w, &table, Time::MAX, 1),
+            changes(l, &table, Time::MAX, 1)
+        );
     }
-    for (upto, sigs, t) in &seen {
+    for (upto, sigs, t, exp) in &seen {
+        // that snapshot's ticks in the last one's
+        let scale = match (exp, snap.view_exp()) {
+            (Some(then), Some(now)) => {
+                assert!(now <= *then, "the view unit got coarser");
+                (10 as Time).pow((then - now) as u32)
+            }
+            _ => 1,
+        };
         for (w, s) in whole.iter().zip(sigs) {
             assert_eq!(w.signal_ref(), s.signal_ref());
             assert_eq!(
-                changes(w, &table, *upto),
-                changes(s, t, *upto),
+                changes(w, &table, *upto * scale, 1),
+                changes(s, t, *upto, scale),
                 "a snapshot to {upto}"
             );
         }
