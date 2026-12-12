@@ -18,7 +18,8 @@
  * then) and kept, in memory, until its store changes (that of a store whose
  * writer has not finished -- running, or killed -- is made at each look); up to $SVCDFS_CACHE
  * MiB (default 1024) of raw files no one has open are kept.  The root has
- * a file .svcdfs, which tells a writer that svcdfs is mounted there.
+ * a file .svcdfs, which tells a writer that svcdfs is mounted there and
+ * what it can do ("svcdfs N", SVCD_SPICE_FS_PROTO).
  */
 #define _GNU_SOURCE
 #define FUSE_USE_VERSION 31
@@ -51,6 +52,7 @@ typedef struct ent {
 } ent;
 
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+static char marker[32]; /* .svcdfs */
 static ent *cache;
 static unsigned long clock_ticks;
 static size_t cache_limit = (size_t)1024 << 20;
@@ -185,6 +187,7 @@ static int fs_getattr(const char *path, struct stat *st, struct fuse_file_info *
     if (!strcmp(path, "/.svcdfs")) {
         st->st_mode = S_IFREG | 0444;
         st->st_nlink = 1;
+        st->st_size = (off_t)strlen(marker);
         return 0;
     }
     if (is_mount(path)) return -ENOENT;
@@ -253,7 +256,11 @@ static int fs_readdir(const char *path, void *buf, fuse_fill_dir_t fill, off_t o
 static int fs_open(const char *path, struct fuse_file_info *fi)
 {
     if ((fi->flags & O_ACCMODE) != O_RDONLY) return -EROFS;
-    if (!strcmp(path, "/.svcdfs")) return 0;
+    if (!strcmp(path, "/.svcdfs")) {
+        fi->fh = 0;
+        fi->direct_io = 1;
+        return 0;
+    }
     char *store = store_of(path);
     if (!store) return -ENOENT;
     int eno = 0;
@@ -272,7 +279,15 @@ static int fs_read(const char *path, char *buf, size_t size, off_t off, struct f
 {
     (void)path;
     ent *e = (ent *)(uintptr_t)fi->fh;
-    if (!e || off < 0 || (size_t)off >= e->len) return 0;
+    if (!e) {
+        /* .svcdfs */
+        size_t n = strlen(marker);
+        if (off < 0 || (size_t)off >= n) return 0;
+        if (size > n - (size_t)off) size = n - (size_t)off;
+        memcpy(buf, marker + off, size);
+        return (int)size;
+    }
+    if (off < 0 || (size_t)off >= e->len) return 0;
     if (size > e->len - (size_t)off) size = e->len - (size_t)off;
     memcpy(buf, e->buf + off, size);
     return (int)size;
@@ -335,6 +350,10 @@ int main(int argc, char **argv)
         return 2;
     }
     mount_path = realpath(mnt, NULL);
+    /* (SVCDFS_TEST_PROTO: what the marker says, for the tests of a writer
+     * that finds an older svcdfs) */
+    const char *tp = getenv("SVCDFS_TEST_PROTO");
+    snprintf(marker, sizeof marker, "svcdfs %d\n", tp && *tp ? atoi(tp) : SVCD_SPICE_FS_PROTO);
     const char *c = getenv("SVCDFS_CACHE");
     if (c && atol(c) > 0) cache_limit = (size_t)atol(c) << 20;
     char *fargv[] = {argv[0], (char *)mnt, "-o", "ro,fsname=svcdfs,subtype=svcdfs,auto_unmount",

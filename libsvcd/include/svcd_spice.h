@@ -42,6 +42,10 @@ extern "C" {
  * with as many of the spaces after it as it needs: "%POINTS%" gives
  * "2000", "%POINTS%        " (a field of 16) "2000" and 12 spaces */
 #define SVCD_SPICE_POINTS "%POINTS%"
+/* What svcdfs's root file .svcdfs says ("svcdfs 2\n"): what it can do.  2:
+ * the raw files of runs that are going on or were killed.  A writer that
+ * finds an older svcdfs mounted mounts its own (svcd_spice_link_raw). */
+#define SVCD_SPICE_FS_PROTO 2
 /* What the store's INFO section starts with */
 #define SVCD_SPICE_INFO "svcd-spice-raw 1\n"
 

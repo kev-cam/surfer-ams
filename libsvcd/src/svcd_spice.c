@@ -466,14 +466,30 @@ int svcd_spice_fs_mount(char *buf, size_t n)
     return snprintf(buf, n, "%s/.cache/svcd/rawfs", h) < (int)n ? 0 : -1;
 }
 
-/* Whether svcdfs is mounted at mnt: a FUSE file system there whose
- * root has the marker file svcdfs keeps */
+/* Whether svcdfs is mounted at mnt: 0 no, 1 one older than
+ * SVCD_SPICE_FS_PROTO, 2 yes (the marker file svcdfs keeps at its root
+ * says which) */
 static int fs_mounted(const char *mnt)
 {
-    char p[4096];
-    struct stat sb;
+    char p[4096], buf[64] = "";
     if (snprintf(p, sizeof p, "%s/.svcdfs", mnt) >= (int)sizeof p) return 0;
-    return stat(p, &sb) == 0;
+    int fd = open(p, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return 0;
+    ssize_t n = read(fd, buf, sizeof buf - 1);
+    close(fd);
+    int proto = 0;
+    if (n > 0 && sscanf(buf, "svcdfs %d", &proto) != 1) proto = 0;
+    return proto >= SVCD_SPICE_FS_PROTO ? 2 : 1;
+}
+
+static int run_wait(char *const argv[])
+{
+    pid_t pid;
+    int status;
+    if (posix_spawnp(&pid, argv[0], NULL, NULL, argv, environ) != 0) return -1;
+    while (waitpid(pid, &status, 0) < 0)
+        if (errno != EINTR) return -1;
+    return WIFEXITED(status) && WEXITSTATUS(status) == 0 ? 0 : -1;
 }
 
 static int mkdirs(const char *path)
@@ -489,10 +505,12 @@ static int mkdirs(const char *path)
     return mkdir(p, 0700) < 0 && errno != EEXIST ? -1 : 0;
 }
 
-/* svcdfs mounted at mnt, started if it is not (one starter at a time) */
+/* svcdfs mounted at mnt, started if it is not (one starter at a time); an
+ * older one is unmounted first (lazily: open raw files keep it until they
+ * are closed) */
 static int fs_ensure(const char *mnt)
 {
-    if (fs_mounted(mnt)) return 0;
+    if (fs_mounted(mnt) == 2) return 0;
     if (mkdirs(mnt) < 0) return -1;
     char lock[4096];
     if (snprintf(lock, sizeof lock, "%s.lock", mnt) >= (int)sizeof lock) return -1;
@@ -500,20 +518,21 @@ static int fs_ensure(const char *mnt)
     if (fd < 0) return -1;
     int r = -1;
     if (flock(fd, LOCK_EX) == 0) {
-        if (fs_mounted(mnt)) {
+        int m = fs_mounted(mnt);
+        if (m == 1) {
+            char *um[] = {(char *)"fusermount3", (char *)"-u", (char *)"-z", (char *)mnt, (char *)NULL};
+            (void)run_wait(um);
+            m = fs_mounted(mnt);
+        }
+        if (m == 2) {
             r = 0;
-        } else {
+        } else if (m == 0) {
             const char *bin = getenv("SVCDFS");
             char *argv[] = {(char *)(bin && *bin ? bin : "svcdfs"), (char *)mnt, (char *)NULL};
-            pid_t pid;
             /* svcdfs returns once it is mounted (it goes on in the
              * background) */
-            if (posix_spawnp(&pid, argv[0], NULL, NULL, argv, environ) == 0) {
-                int status;
-                while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
-                }
-                r = fs_mounted(mnt) ? 0 : -1;
-            }
+            (void)run_wait(argv);
+            r = fs_mounted(mnt) == 2 ? 0 : -1;
         }
     }
     close(fd);
