@@ -15,7 +15,8 @@
  * (svcd_spice_link_raw), and starts svcdfs if it is not mounted.
  *
  * A raw file is made whole when it is first looked at (its size is needed
- * then) and kept, in memory, until its store changes; up to $SVCDFS_CACHE
+ * then) and kept, in memory, until its store changes (that of a store whose
+ * writer has not finished -- running, or killed -- is made at each look); up to $SVCDFS_CACHE
  * MiB (default 1024) of raw files no one has open are kept.  The root has
  * a file .svcdfs, which tells a writer that svcdfs is mounted there.
  */
@@ -45,6 +46,7 @@ typedef struct ent {
     char *buf;
     size_t len;
     int refs;
+    int live; /* the store's writer has not finished: made again each time */
     unsigned long used;
 } ent;
 
@@ -109,8 +111,8 @@ static ent *get(const char *store, int ref, int *eno)
     ent *e = cache;
     for (; e; e = e->next)
         if (!strcmp(e->store, store)) break;
-    if (e && (e->mtime.tv_sec != sb.st_mtim.tv_sec || e->mtime.tv_nsec != sb.st_mtim.tv_nsec ||
-              e->msize != sb.st_size)) {
+    if (e && (e->live || e->mtime.tv_sec != sb.st_mtim.tv_sec ||
+              e->mtime.tv_nsec != sb.st_mtim.tv_nsec || e->msize != sb.st_size)) {
         /* the store changed: a new one (an open file keeps its own) */
         if (e->refs == 0) {
             for (ent **pe = &cache; *pe; pe = &(*pe)->next)
@@ -132,7 +134,9 @@ static ent *get(const char *store, int ref, int *eno)
         char *buf;
         size_t len;
         pthread_mutex_unlock(&lock);
-        if (!svcd_spice_is_run(store) || svcd_spice_raw_mem(store, &buf, &len, err, sizeof err) < 0) {
+        int live = 0;
+        if (!svcd_spice_is_run(store) ||
+            svcd_spice_raw_mem(store, &buf, &len, &live, err, sizeof err) < 0) {
             *eno = ENOENT;
             return NULL;
         }
@@ -149,6 +153,7 @@ static ent *get(const char *store, int ref, int *eno)
         e->msize = sb.st_size;
         e->buf = buf;
         e->len = len;
+        e->live = live;
         e->next = cache;
         cache = e;
     }
@@ -256,8 +261,10 @@ static int fs_open(const char *path, struct fuse_file_info *fi)
     free(store);
     if (!e) return -eno;
     fi->fh = (uint64_t)(uintptr_t)e;
-    /* the page cache holds what was made from the same store */
+    /* the page cache holds what was made from the same store; a store that
+     * is being written grows: past the size the kernel was told */
     fi->keep_cache = 0;
+    fi->direct_io = e->live;
     return 0;
 }
 

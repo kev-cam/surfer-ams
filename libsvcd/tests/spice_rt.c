@@ -8,6 +8,10 @@
  *   spice_rt DIR            write DIR/run.svcd, compare its raw file
  *   spice_rt DIR link RAW   also svcd_spice_link_raw(DIR/run.svcd, RAW),
  *                           and compare RAW (read through whatever it is)
+ *   spice_rt DIR kill RAW   a run whose writer is killed: DIR/killed.svcd
+ *                           with RAW given at the open, no close; RAW must
+ *                           be there (a link: svcdfs) and hold every point
+ *                           but the last (written when the next comes)
  */
 #define _GNU_SOURCE
 #include "svcd.h"
@@ -15,6 +19,8 @@
 #include "svcd_spice.h"
 
 #include <math.h>
+#include <sys/wait.h>
+#include <unistd.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -89,7 +95,7 @@ static void sweep(const char *dir)
     static const char *const sn[3] = {"scale", "time", "1"};
     char store[4096], err[512] = "";
     snprintf(store, sizeof store, "%s/sweep.svcd", dir);
-    svcd_spice_opts o = {sh, 3, sn, NULL, "tran1", 0, 1};
+    svcd_spice_opts o = {sh, 3, sn, NULL, "tran1", 0, 1, NULL};
     svcd_spice *s = svcd_spice_open(store, &o, err, sizeof err);
     if (!s) die(err);
     char *raw;
@@ -107,7 +113,7 @@ static void sweep(const char *dir)
     if (svcd_spice_close(s, err, sizeof err)) die(err);
     char *got;
     size_t gotlen;
-    if (svcd_spice_raw_mem(store, &got, &gotlen, err, sizeof err)) die(err);
+    if (svcd_spice_raw_mem(store, &got, &gotlen, NULL, err, sizeof err)) die(err);
     if (gotlen != rawlen || memcmp(got, raw, rawlen)) die("the sweep's raw file differs");
     printf("sweep: %zu bytes, identical\n", gotlen);
     free(raw);
@@ -117,13 +123,68 @@ static void sweep(const char *dir)
     if (svcd_spice_open(store, &o, err, sizeof err)) die("an axis past the variables opened");
 }
 
+/* The raw file of the first n points */
+static void raw_of(int n, char **raw, size_t *rawlen)
+{
+    FILE *want = open_memstream(raw, rawlen);
+    const char *m = strstr(header, SVCD_SPICE_POINTS);
+    fprintf(want, "%.*s%-16d%s", (int)(m - header), header, n, m + strlen(SVCD_SPICE_POINTS) + 8);
+    double v[NV];
+    for (int k = 0; k < n; ++k) {
+        point(k, v);
+        fwrite(v, sizeof(double), NV, want);
+    }
+    fclose(want);
+}
+
+static int killed(const char *dir, const char *rawpath)
+{
+    char store[4096], err[512] = "";
+    snprintf(store, sizeof store, "%s/killed.svcd", dir);
+    pid_t pid = fork();
+    if (pid == 0) {
+        svcd_spice_opts o = {header, NV, names, units, "tran1", 3e-6, 0, rawpath};
+        svcd_spice *s = svcd_spice_open(store, &o, err, sizeof err);
+        if (!s) {
+            fprintf(stderr, "spice_rt: %s\n", err);
+            _exit(1);
+        }
+        double v[NV];
+        for (int k = 0; k < NP; ++k) {
+            point(k, v);
+            if (svcd_spice_point(s, v)) _exit(1);
+        }
+        _exit(0); /* killed: no close */
+    }
+    int st;
+    if (pid < 0 || waitpid(pid, &st, 0) != pid || !WIFEXITED(st) || WEXITSTATUS(st))
+        die("the killed writer");
+    char *raw;
+    size_t rawlen;
+    raw_of(NP - 1, &raw, &rawlen);
+    FILE *f = fopen(rawpath, "rb");
+    if (!f) die("no raw file after the writer was killed");
+    char *back = (char *)malloc(rawlen + 1);
+    size_t n = fread(back, 1, rawlen + 1, f);
+    fclose(f);
+    if (n != rawlen || memcmp(back, raw, rawlen)) {
+        fprintf(stderr, "spice_rt: killed: the raw file differs (%zu bytes, want %zu)\n", n, rawlen);
+        return 1;
+    }
+    printf("killed: %s, %d points, identical\n", rawpath, NP - 1);
+    free(back);
+    free(raw);
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
-    if (argc < 2) die("usage: spice_rt DIR [link RAW]");
+    if (argc < 2) die("usage: spice_rt DIR [link RAW | kill RAW]");
+    if (argc >= 4 && !strcmp(argv[2], "kill")) return killed(argv[1], argv[3]);
     char store[4096], err[512] = "";
     snprintf(store, sizeof store, "%s/run.svcd", argv[1]);
 
-    svcd_spice_opts o = {header, NV, names, units, "tran1", 3e-6, 0};
+    svcd_spice_opts o = {header, NV, names, units, "tran1", 3e-6, 0, NULL};
     svcd_spice *s = svcd_spice_open(store, &o, err, sizeof err);
     if (!s) die(err);
 
@@ -152,7 +213,7 @@ int main(int argc, char **argv)
 
     char *got;
     size_t gotlen;
-    if (svcd_spice_raw_mem(store, &got, &gotlen, err, sizeof err)) die(err);
+    if (svcd_spice_raw_mem(store, &got, &gotlen, NULL, err, sizeof err)) die(err);
     if (gotlen != rawlen || memcmp(got, raw, rawlen)) {
         size_t i = 0;
         while (i < gotlen && i < rawlen && got[i] == raw[i]) ++i;

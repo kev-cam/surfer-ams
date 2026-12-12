@@ -54,6 +54,8 @@ struct svcd_spice {
     uint64_t base;       /* store time - the point's time (sweeps) */
     double t_last;       /* the time of the point written last */
     unsigned long long points;
+    char *dir;           /* the store */
+    char *raw;           /* the raw file to write at the close, or NULL */
 };
 
 static char *clean_name(const char *s)
@@ -71,6 +73,8 @@ static double pow10i(int k)
     for (int i = 0; i < k; ++i) p *= 10.0;
     return p;
 }
+
+static int raw_link(const char *dir, const char *raw);
 
 /* The scope and the variables */
 static int declare(svcd_spice *s, const svcd_spice_opts *o)
@@ -137,9 +141,24 @@ svcd_spice *svcd_spice_open(const char *dir, const svcd_spice_opts *o, char *err
         fail(err, errlen, "svcd_spice_open: the variables of %s", dir);
         goto bad;
     }
+    s->dir = strdup(dir);
+    if (!s->dir) goto bad;
+    if (o->raw) {
+        /* the raw file: a link now (it shows the run as it goes, and what
+         * it got to if it is killed), else the file at the close */
+        const char *mode = getenv("SVCD_RAW");
+        if (!(mode && !strcmp(mode, "none"))) {
+            (void)unlink(o->raw);
+            if ((mode && !strcmp(mode, "file")) || raw_link(dir, o->raw) < 0) {
+                s->raw = strdup(o->raw);
+                if (!s->raw) goto bad;
+            }
+        }
+    }
     return s;
 bad:
     if (s->w) svcd_nvcw_close(s->w, NULL, NULL, 0);
+    free(s->dir);
     free(s->var);
     free(s->prev);
     free(s->level);
@@ -221,6 +240,17 @@ int svcd_spice_close(svcd_spice *s, char *err, size_t errlen)
     svcd_time end;
     svcd_time_set(&end, s->tick, 0, s->exp);
     if (svcd_nvcw_close(s->w, s->written ? &end : NULL, err, errlen) < 0) r = -1;
+    if (r == 0 && s->raw) {
+        FILE *f = fopen(s->raw, "wb");
+        if (!f) {
+            r = fail(err, errlen, "%s: %s", s->raw, strerror(errno));
+        } else {
+            r = svcd_spice_raw(s->dir, f, err, errlen);
+            if (fclose(f) != 0 && r == 0) r = fail(err, errlen, "%s: %s", s->raw, strerror(errno));
+        }
+    }
+    free(s->dir);
+    free(s->raw);
     free(s->var);
     free(s->prev);
     free(s->level);
@@ -334,7 +364,8 @@ static void count_var(void *user, const char *path, uint32_t var, uint32_t handl
     if ((size_t)var + 1 > *nv) *nv = (size_t)var + 1;
 }
 
-int svcd_spice_raw_mem(const char *dir, char **out, size_t *outlen, char *err, size_t errlen)
+int svcd_spice_raw_mem(const char *dir, char **out, size_t *outlen, int *live, char *err,
+                       size_t errlen)
 {
     svcd_store *st = svcd_store_open(dir, err, errlen);
     if (!st) return -1;
@@ -352,7 +383,11 @@ int svcd_spice_raw_mem(const char *dir, char **out, size_t *outlen, char *err, s
     }
     rows r = {nv, (double *)calloc(nv ? nv : 1, sizeof(double)), 0, NULL, 0, 0, 0, 0};
     svcd_nvc_sink k = {rows_time, rows_value, rows_event, &r};
-    int rc = r.cur ? svcd_nvc_xreplay(st, NULL, 0, &k, err, errlen) : -1;
+    /* what a writer has not saved yet too (on this host: the run going on,
+     * or killed) */
+    unsigned rflags = 0;
+    int rc = r.cur ? svcd_nvc_xreplay_live(st, NULL, 0, &k, NULL, &rflags, err, errlen) : -1;
+    if (live) *live = (rflags & SVCD_NVC_R_OPEN) != 0;
     rows_flush(&r);
     /* (the store stays open: text is in its schema) */
     if (rc < 0 || r.oom) {
@@ -404,7 +439,7 @@ int svcd_spice_raw(const char *dir, FILE *f, char *err, size_t errlen)
 {
     char *b;
     size_t n;
-    if (svcd_spice_raw_mem(dir, &b, &n, err, errlen) < 0) return -1;
+    if (svcd_spice_raw_mem(dir, &b, &n, NULL, err, errlen) < 0) return -1;
     int r = fwrite(b, 1, n, f) == n ? 0 : fail(err, errlen, "write: %s", strerror(errno));
     free(b);
     return r;
@@ -480,6 +515,26 @@ static int fs_ensure(const char *mnt)
     return r;
 }
 
+/* raw a symbolic link to the raw file of the store dir in svcdfs (mounted
+ * if it is not): 0, or -1 (nothing made) */
+static int raw_link(const char *dir, const char *raw)
+{
+    char mnt[4096], target[8192];
+    char *rdir = realpath(dir, NULL);
+    int r = -1;
+    /* the raw file's place in svcdfs: the store's absolute path, with .raw
+     * for the store's own suffix */
+    if (rdir && svcd_spice_fs_mount(mnt, sizeof mnt) == 0 && fs_ensure(mnt) == 0) {
+        size_t n = strlen(rdir);
+        if (n > 5 && !strcmp(rdir + n - 5, ".svcd")) rdir[n - 5] = 0;
+        if (snprintf(target, sizeof target, "%s%s.raw", mnt, rdir) < (int)sizeof target &&
+            symlink(target, raw) == 0)
+            r = 0;
+    }
+    free(rdir);
+    return r;
+}
+
 int svcd_spice_link_raw(const char *dir, const char *raw, const char **how, char *err,
                         size_t errlen)
 {
@@ -487,23 +542,9 @@ int svcd_spice_link_raw(const char *dir, const char *raw, const char **how, char
     if (how) *how = "none";
     if (mode && !strcmp(mode, "none")) return 0;
     (void)unlink(raw);
-    if (!(mode && !strcmp(mode, "file"))) {
-        char mnt[4096], adir[4096], target[8192];
-        char *rdir = realpath(dir, NULL);
-        /* the raw file's place in svcdfs: the store's absolute path, with
-         * .raw for the store's own suffix */
-        if (rdir && svcd_spice_fs_mount(mnt, sizeof mnt) == 0 && fs_ensure(mnt) == 0) {
-            size_t n = strlen(rdir);
-            if (n > 5 && !strcmp(rdir + n - 5, ".svcd")) rdir[n - 5] = 0;
-            snprintf(adir, sizeof adir, "%s", rdir);
-            if (snprintf(target, sizeof target, "%s%s.raw", mnt, adir) < (int)sizeof target &&
-                symlink(target, raw) == 0) {
-                free(rdir);
-                if (how) *how = "link";
-                return 0;
-            }
-        }
-        free(rdir);
+    if (!(mode && !strcmp(mode, "file")) && raw_link(dir, raw) == 0) {
+        if (how) *how = "link";
+        return 0;
     }
     /* the file itself */
     FILE *f = fopen(raw, "wb");

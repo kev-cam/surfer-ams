@@ -15,18 +15,20 @@
  * written, the same header with the number of points, then the same
  * doubles, bit for bit.
  *
- *   s = svcd_spice_open(dir, &o, err, sizeof err);   (o: header, variables)
+ *   s = svcd_spice_open(dir, &o, err, sizeof err);   (o: header, variables,
+ *                                                     raw: "tran1.raw")
  *   for each accepted point:
  *       svcd_spice_point(s, values);   (values[o.axis]: time in s)
  *   svcd_spice_close(s, err, sizeof err);
- *   svcd_spice_link_raw(dir, raw, err, sizeof err);  (raw: "tran1.raw")
  *
- * svcd_spice_link_raw() makes the raw file appear where the simulator
- * would have written it, without its bytes being stored anywhere: a
- * symbolic link into svcdfs (tools/svcdfs.c), the FUSE file system that
- * makes the raw file from the store when it is read, mounted on demand.
- * Where that cannot be (no svcdfs, no FUSE) the raw file is written as a
- * file, so a reader always finds it.
+ * The raw file appears where the simulator would have written it,
+ * without its bytes being stored anywhere: a symbolic link into svcdfs
+ * (tools/svcdfs.c), the FUSE file system that makes the raw file from the
+ * store when it is read, mounted on demand.  It is there from the open, as
+ * a raw file being written is: a reader sees the points so far, and those
+ * of a run that was killed.  Where svcdfs cannot be had (no svcdfs, no
+ * FUSE) the raw file is written as a file at the close, so a reader always
+ * finds it once the run is done.
  */
 #ifndef SVCD_SPICE_H
 #define SVCD_SPICE_H
@@ -59,6 +61,12 @@ typedef struct svcd_spice_opts {
                                  finest of as .. s it fits); 0: 1 fs */
     size_t axis;              /* which variable is time (0 unless a sweep's
                                  parameters come first) */
+    const char *raw;          /* the raw file, where the simulator would have
+                                 written it (NULL: none): made at the open as
+                                 svcd_spice_link_raw() makes it, so a link
+                                 shows the run as it goes (and as far as it
+                                 got if the run is killed); a file is written
+                                 at the close */
 } svcd_spice_opts;
 
 svcd_spice *svcd_spice_open(const char *dir, const svcd_spice_opts *o, char *err,
@@ -76,9 +84,13 @@ unsigned long long svcd_spice_points(const svcd_spice *s);
 int svcd_spice_close(svcd_spice *s, char *err, size_t errlen);
 
 /* The raw file of the store dir, to f (svcd_spice_raw) or into a buffer
- * of malloc (*buf, *len).  -1 (err) for a store that is not such a run. */
+ * of malloc (*buf, *len): the points saved, and on the host of the writer
+ * those it has not saved yet (a run going on, or one that was killed:
+ * *live, if live is not NULL, is then 1).  -1 (err) for a store that is
+ * not such a run. */
 int svcd_spice_raw(const char *dir, FILE *f, char *err, size_t errlen);
-int svcd_spice_raw_mem(const char *dir, char **buf, size_t *len, char *err, size_t errlen);
+int svcd_spice_raw_mem(const char *dir, char **buf, size_t *len, int *live, char *err,
+                       size_t errlen);
 /* Whether the store dir is a SPICE run (svcd_spice_open's) */
 int svcd_spice_is_run(const char *dir);
 

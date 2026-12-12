@@ -111,6 +111,12 @@ else
         bad "only SPICE runs' stores show, the mount does not"
     fi
     if ! sh -c ": > '$W/mnt$W/link/x.raw'" 2>/dev/null; then ok "read-only"; else bad "read-only"; fi
+    # a run whose writer is killed: the raw file is there, as far as it got
+    if "$rt" "$W/link" kill "$W/link/killed.raw" >"$W/kill.out" 2>&1 && [ -L "$W/link/killed.raw" ]; then
+        ok "a killed run's raw file: there, every point written"
+    else
+        bad "a killed run's raw file: there, every point written"; cat "$W/kill.out"
+    fi
     # the store gone: the link dangles
     rm -rf "${W:?}/link/run.svcd"
     if [ ! -e "$W/link/run.raw" ]; then ok "a store removed takes its raw file"; else bad "a store removed takes its raw file"; fi
