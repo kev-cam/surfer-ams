@@ -262,7 +262,7 @@ pub(crate) mod program {
     }
 
     /// Surfer showing `waves`, with nothing but the waveform area on screen
-    fn state_of(waves: WaveContainer) -> SystemState {
+    pub(crate) fn state_of(waves: WaveContainer) -> SystemState {
         let mut state = SystemState::new_default_config()
             .unwrap()
             .with_params(StartupParams::default());
@@ -1913,5 +1913,243 @@ pub(crate) mod program {
             cache.query_at_time(u64::MAX).current,
             entry.get().unwrap().query_at_time(u64::MAX).current
         );
+    }
+
+    /// What part of the pixels of a span of the first row (the middle half
+    /// of `from..to`, in ps, so that neither end of the span is in it; the
+    /// picture's rows `band`) is of each kind: the solid colour of a value
+    /// that is undefined, the trace, the bare background, grey (no colour
+    /// to speak of) clearly lighter than the background, and any colour.
+    struct Span {
+        undefined: f64,
+        trace: f64,
+        bare: f64,
+        grey_lines: f64,
+        coloured: f64,
+    }
+
+    fn span_of(
+        state: &SystemState,
+        picture: &image::RgbaImage,
+        band: (u32, u32),
+        from: u64,
+        to: u64,
+    ) -> Span {
+        let canvas = state.last_canvas_rect.borrow().expect("a canvas was drawn");
+        let waves = state.user.waves.as_ref().unwrap();
+        let theme = &state.user.config.theme;
+        let (top, bottom) = band;
+        let column = |ps: u64| {
+            let px = waves.viewports[0].pixel_from_time(
+                &BigInt::from(ps),
+                canvas.width(),
+                waves.time_range(),
+            );
+            (canvas.left() + px).round() as u32
+        };
+        let quarter = (to - from) / 4;
+        let (left, right) = (column(from + quarter), column(to - quarter));
+        assert!(right > left + 20 && bottom > top + 40, "a span with room");
+        let near = |p: [u8; 4], colour: ecolor::Color32, by: i32| {
+            (i32::from(p[0]) - i32::from(colour.r())).abs() <= by
+                && (i32::from(p[1]) - i32::from(colour.g())).abs() <= by
+                && (i32::from(p[2]) - i32::from(colour.b())).abs() <= by
+        };
+        let background = theme.canvas_colors.background;
+        let mut counts = [0usize; 5];
+        for x in left..right {
+            for y in top..bottom {
+                let p = picture.get_pixel(x, y).0;
+                let (r, g, b) = (i32::from(p[0]), i32::from(p[1]), i32::from(p[2]));
+                let spread = r.max(g).max(b) - r.min(g).min(b);
+                if near(p, theme.variable_undef, 40) {
+                    counts[0] += 1;
+                }
+                if near(p, theme.variable_default, 40) {
+                    counts[1] += 1;
+                }
+                if near(p, background, 2) {
+                    counts[2] += 1;
+                }
+                if spread <= 24 && r > i32::from(background.r()) + 30 {
+                    counts[3] += 1;
+                }
+                if spread > 60 {
+                    counts[4] += 1;
+                }
+            }
+        }
+        let all = ((right - left) * (bottom - top)) as f64;
+        Span {
+            undefined: counts[0] as f64 / all,
+            trace: counts[1] as f64 / all,
+            bare: counts[2] as f64 / all,
+            grey_lines: counts[3] as f64 / all,
+            coloured: counts[4] as f64 / all,
+        }
+    }
+
+    /// In the picture: a NaN of the signal is the solid block it always
+    /// was, and a span that was not recorded is not -- no colour of a value
+    /// in it, no trace, the row hatched in grey -- in a row of levels and in
+    /// a row with slopes, in both styles.
+    #[test]
+    fn a_span_not_recorded_does_not_look_like_a_bad_value() {
+        let _rt = runtime();
+        for sloped in [false, true] {
+            for style in [AnalogRenderStyle::Step, AnalogRenderStyle::Interpolated] {
+                // (the first level is in the middle of the row's scale)
+                let mut events = vec![
+                    (0, Ev::Level(1.5)),
+                    (2 * US, Ev::Level(surfer_translation_types::NAN_UNRECORDED)),
+                    (4 * US, Ev::Level(2.0)),
+                    (6 * US, Ev::Level(f64::NAN)),
+                    (8 * US, Ev::Level(1.0)),
+                ];
+                if sloped {
+                    events.push((9 * US, Ev::Slope(1.0, 2.0e5)));
+                }
+                let mut state = state_of(real_waves(ps(), &[("x", &events)], Some(10 * US)));
+                add_analog(&mut state, "x", style);
+                let picture = picture(&mut state);
+                let what = format!("{style:?}, slopes: {sloped}");
+
+                // The NaN: a block of the colour of the undefined, as high
+                // as the trace has room (eight lines of text).  Its rows
+                // are the rows looked at in the other spans, less two at
+                // each edge.
+                let block = {
+                    let canvas = state.last_canvas_rect.borrow().unwrap();
+                    let waves = state.user.waves.as_ref().unwrap();
+                    let px = waves.viewports[0].pixel_from_time(
+                        &BigInt::from(7 * US),
+                        canvas.width(),
+                        waves.time_range(),
+                    );
+                    let x = (canvas.left() + px).round() as u32;
+                    trace_rows(&picture, x, state.user.config.theme.variable_undef)
+                };
+                let (top, bottom) = (block[0], *block.last().unwrap());
+                assert_eq!(block.len() as u32, bottom - top + 1, "{what}: one block");
+                let line = state.user.config.layout.waveforms_line_height;
+                assert!(
+                    (block.len() as f32 - 8.0 * line).abs() <= 2.0,
+                    "{what}: {} rows",
+                    block.len()
+                );
+                let band = (top + 2, bottom - 2);
+                let span = |from: u64, to: u64| span_of(&state, &picture, band, from, to);
+                let nan = span(6 * US, 8 * US);
+                assert_eq!(nan.undefined, 1.0, "{what}");
+                // not recorded: none of that colour, nor any other, and no
+                // trace; the row is not left bare either, and has the grey
+                // lines of the hatching, which are lines and not a block
+                let gap = span(2 * US, 4 * US);
+                assert_eq!(gap.undefined, 0.0, "{what}");
+                assert_eq!(gap.trace, 0.0, "{what}");
+                assert_eq!(gap.coloured, 0.0, "{what}");
+                assert!(gap.bare < 0.01, "{what}: {}", gap.bare);
+                assert!(
+                    gap.grey_lines > 0.08 && gap.grey_lines < 0.5,
+                    "{what}: {}",
+                    gap.grey_lines
+                );
+                // where the signal was recorded: the trace on the bare row
+                let level = span(0, 2 * US);
+                assert_eq!(level.undefined, 0.0, "{what}");
+                assert_eq!(level.grey_lines, 0.0, "{what}");
+                assert!(level.trace > 0.0 && level.trace < 0.1, "{what}");
+                assert!(level.bare > 0.8, "{what}: {}", level.bare);
+            }
+        }
+    }
+
+    /// A signal without a single change (a run that has written nothing of
+    /// it yet) has no data to go by: how its row is drawn is decided when it
+    /// has.  `late` then has ramps and becomes an analog row; `flat` has
+    /// levels and stays a row of texts.
+    #[test]
+    fn a_signal_without_a_change_yet_is_decided_when_it_has_one() {
+        let _rt = runtime();
+        let none: [(u64, Ev); 0] = [];
+        let mut state = state_of(real_waves(
+            ps(),
+            &[("tri", &tri(3)), ("late", &none), ("flat", &none)],
+            Some(4 * US),
+        ));
+        let height = state.user.config.layout.analog_waveform_multiplier;
+        let shown = |state: &SystemState, name: &str| {
+            let waves = state.user.waves.as_ref().unwrap();
+            let want = var(name);
+            let row = waves
+                .displayed_items
+                .values()
+                .find_map(|item| match item {
+                    DisplayedItem::Variable(v) if v.variable_ref == want => Some(v),
+                    _ => None,
+                })
+                .expect("a row of the variable");
+            (
+                row.analog.as_ref().map(|analog| analog.settings),
+                row.height_scaling_factor,
+                row.analog_default_pending,
+            )
+        };
+        state.update(Message::AddVariables(vec![var("late"), var("flat")]));
+        wait_for(&mut state, "loading", SystemState::waves_fully_loaded);
+        // loaded, and nothing in them
+        {
+            let waves = state.user.waves.as_ref().unwrap().inner.as_waves().unwrap();
+            assert!(waves.is_signal_loaded(&waves.signal_id(&var("late")).unwrap()));
+            assert_eq!(waves.has_slopes(&var("late")), None);
+        }
+        assert_eq!(shown(&state, "late"), (None, None, true));
+        assert_eq!(shown(&state, "flat"), (None, None, true));
+
+        // the run goes on (a store followed in place)
+        let levels = [(5 * US, Ev::Level(1.0)), (6 * US, Ev::Level(2.0))];
+        let (_, body) = encode(
+            ps(),
+            &[("tri", &tri(10)), ("late", &tri(10)), ("flat", &levels)],
+            Some(11 * US),
+        );
+        let cmd = {
+            let waves = state.user.waves.as_mut().unwrap();
+            let WaveContainer::Wellen(container) = waves.inner.as_waves_mut().unwrap() else {
+                panic!("a wellen container")
+            };
+            let cmd = container
+                .follow_body(body)
+                .expect("the signals are loaded again");
+            waves.refresh_time_range(false);
+            waves.update_viewports();
+            cmd
+        };
+        state.invalidate_draw_commands();
+        state.load_variables(cmd);
+        wait_for(&mut state, "loading again", |s| {
+            s.waves_fully_loaded() && s.user.waves.as_ref().unwrap().signal_generation == 1
+        });
+        assert_eq!(
+            shown(&state, "late"),
+            (
+                Some(AnalogSettings {
+                    render_style: AnalogRenderStyle::Step,
+                    y_axis_scale: AnalogYAxisScale::Viewport,
+                }),
+                Some(height),
+                false
+            )
+        );
+        // (levels, in a waveform that is not a store: none of its signals
+        // can get slopes, so this is decided for good)
+        assert_eq!(shown(&state, "flat"), (None, None, false));
+        {
+            let waves = state.user.waves.as_ref().unwrap().inner.as_waves().unwrap();
+            assert_eq!(waves.has_slopes(&var("flat")), Some(false));
+            assert!(!waves.may_get_slopes(&var("flat")));
+        }
+        // and the row is drawn from what has arrived
+        settle(&mut state);
     }
 }

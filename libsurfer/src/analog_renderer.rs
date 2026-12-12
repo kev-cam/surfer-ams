@@ -1,7 +1,8 @@
 //! Analog signal rendering: command generation and waveform drawing.
 
 use crate::analog_signal_cache::{
-    AnalogSignalCache, CacheQueryResult, NAN_UNDEF, Piece, is_nan_highimp,
+    AnalogSignalCache, CacheQueryResult, NAN_UNDEF, NAN_UNRECORDED, Piece, is_nan_highimp,
+    is_nan_unrecorded,
 };
 use crate::displayed_item::{
     AnalogSettings, DisplayedFieldRef, DisplayedItemRef, DisplayedVariable,
@@ -151,6 +152,11 @@ pub(crate) fn variable_analog_draw_commands(
     if rebuild || wave_container.signals_behind_time_table() {
         builder.end_cap = Some(cache.max_timestamp);
     }
+    // (what the numbers of the signal are numbers of, where the waveform
+    // says: it goes on the labels of the scale)
+    builder.unit = wave_container
+        .physical_unit(&displayed_variable.variable_ref)
+        .filter(|unit| !unit.trim().is_empty());
     let analog_commands = builder.build();
 
     let mut local_commands = HashMap::new();
@@ -198,6 +204,7 @@ pub fn draw_analog(
         min_valid_pixel,
         max_valid_pixel,
         analog_settings,
+        unit,
     } = analog_commands
     else {
         draw_building_indicator(offset, height_scaling_factor, ctx);
@@ -237,7 +244,7 @@ pub fn draw_analog(
         }
     }
 
-    draw_amplitude_labels(&render_ctx, ctx);
+    draw_amplitude_labels(&render_ctx, unit.as_deref(), ctx);
 }
 
 /// Draw a building indicator with animated dots while analog cache is being built.
@@ -305,6 +312,8 @@ struct CommandBuilder<'a> {
     /// time range goes on: the end an out-of-date cache was built for (see
     /// [`Self::live_end`]).  `None`: the cache is of the signals as they are.
     end_cap: Option<u64>,
+    /// The physical unit of the signal ("V", "A", ...), if it has one
+    unit: Option<String>,
 }
 
 /// Accumulates commands and tracks value bounds.
@@ -406,6 +415,7 @@ impl<'a> CommandBuilder<'a> {
             analog_settings,
             type_limits,
             end_cap: None,
+            unit: None,
         }
     }
 
@@ -585,8 +595,14 @@ impl<'a> CommandBuilder<'a> {
             && let Some(limit) = self.cache.end_of(&piece)
         {
             if !limit.is_finite() {
-                // (as a value that is not finite inside the range)
-                max = NAN_UNDEF;
+                // (as a value that is not finite inside the range: the mark
+                // of a span that was not recorded stays that, unless the
+                // range has a NaN or an infinity of the signal's own)
+                max = if is_nan_unrecorded(limit) && (max.is_finite() || is_nan_unrecorded(max)) {
+                    NAN_UNRECORDED
+                } else {
+                    NAN_UNDEF
+                };
             } else {
                 min = min.min(limit);
                 if max.is_finite() {
@@ -787,6 +803,7 @@ impl<'a> CommandBuilder<'a> {
             min_valid_pixel: self.min_valid_pixel,
             max_valid_pixel: self.max_valid_pixel,
             analog_settings: self.analog_settings,
+            unit: self.unit,
         }
     }
 
@@ -848,6 +865,7 @@ impl<'a> CommandBuilder<'a> {
             min_valid_pixel: self.min_valid_pixel,
             max_valid_pixel: self.max_valid_pixel,
             analog_settings: self.analog_settings,
+            unit: self.unit,
         }
     }
 }
@@ -1047,6 +1065,10 @@ impl RenderContext {
     }
 
     pub fn draw_undefined(&self, start_x: f32, end_x: f32, value: f64, ctx: &mut DrawingContext) {
+        if is_nan_unrecorded(value) {
+            self.draw_not_recorded(start_x, end_x, ctx);
+            return;
+        }
         let color = if value == f64::INFINITY {
             ctx.theme.accent_error.background
         } else if value == f64::NEG_INFINITY {
@@ -1065,6 +1087,64 @@ impl RenderContext {
         let max = (ctx.to_screen)(end_x, self.offset + self.line_height * self.height_scale);
         ctx.painter
             .rect_filled(Rect::from_min_max(min, max), CornerRadius::ZERO, color);
+    }
+
+    /// A span in which the signal was not recorded.  It is not a value the
+    /// signal had (those are the blocks of [`Self::draw_undefined`]): there
+    /// is nothing to show, and that is what it looks like -- no trace, and
+    /// the row hatched in the grey of the theme's weak values, faint enough
+    /// to be told from data at a glance.
+    ///
+    /// The hatching is fixed to the row (lines at 45 degrees, `HATCH_SPACING`
+    /// apart, through multiples of it along the row's top edge), not to the
+    /// span: spans drawn side by side, pixel by pixel when zoomed out, make
+    /// one pattern.
+    pub fn draw_not_recorded(&self, start_x: f32, end_x: f32, ctx: &mut DrawingContext) {
+        const HATCH_SPACING: f32 = 8.0;
+        const HATCH_OPACITY: f32 = 0.55;
+        const BAND_OPACITY: f32 = 0.10;
+
+        // (only what is in view: a span can begin or end far outside it)
+        let x0 = start_x.max(0.0);
+        let x1 = end_x.min(ctx.cfg.canvas_size.x);
+        let height = self.line_height * self.height_scale;
+        if x0.is_nan() || x1.is_nan() || x1 <= x0 || height.is_nan() || height <= 0.0 {
+            return;
+        }
+        let color = crate::drawing_canvas::apply_brightness_shift(
+            ctx.theme.variable_weak,
+            self.brightness_shift,
+            ctx.theme.canvas_colors.background,
+        );
+        let top = self.offset;
+        ctx.painter.rect_filled(
+            Rect::from_min_max((ctx.to_screen)(x0, top), (ctx.to_screen)(x1, top + height)),
+            CornerRadius::ZERO,
+            color.gamma_multiply(BAND_OPACITY),
+        );
+        // The line through `c` on the top edge is x + (y - top) = c: it
+        // runs from (c - height, bottom) up to (c, top), and what the span
+        // has of it is between x0 and x1.
+        let stroke = Stroke::new(1.0, color.gamma_multiply(HATCH_OPACITY));
+        let mut k = (x0 / HATCH_SPACING).floor() + 1.0;
+        loop {
+            let c = k * HATCH_SPACING;
+            let from = x0.max(c - height);
+            let to = x1.min(c);
+            if from >= x1 {
+                break;
+            }
+            if to > from {
+                ctx.painter.add(PathShape::line(
+                    vec![
+                        (ctx.to_screen)(from, top + (c - from)),
+                        (ctx.to_screen)(to, top + (c - to)),
+                    ],
+                    stroke,
+                ));
+            }
+            k += 1.0;
+        }
     }
 }
 
@@ -1221,9 +1301,11 @@ fn render_with_strategy<S: RenderStrategy>(
 }
 
 /// Format amplitude value for display, using scientific notation for extreme values.
+///
+/// Two decimals whatever the value: this is what the labels of the scale
+/// were, and what they still are wherever it says both bounds exactly (see
+/// [`amplitude_labels`]).
 fn format_amplitude_value(value: f64) -> String {
-    const SCIENTIFIC_THRESHOLD_HIGH: f64 = 1e4;
-    const SCIENTIFIC_THRESHOLD_LOW: f64 = 1e-3;
     let abs_val = value.abs();
     if abs_val == 0.0 {
         "0.00".to_string()
@@ -1234,7 +1316,206 @@ fn format_amplitude_value(value: f64) -> String {
     }
 }
 
-fn draw_amplitude_labels(render_ctx: &RenderContext, ctx: &mut DrawingContext) {
+/// Values from here on are written with an exponent or a unit prefix
+const SCIENTIFIC_THRESHOLD_HIGH: f64 = 1e4;
+/// Values below this are written with an exponent or a unit prefix
+const SCIENTIFIC_THRESHOLD_LOW: f64 = 1e-3;
+
+/// The decimal digits of a finite number other than zero, as its shortest
+/// text has them (the fewest digits that read back as the same number,
+/// which is how the value is shown everywhere else): the number is
+/// `d0.d1d2... x 10^exp`.
+struct Decimal {
+    digits: Vec<u8>,
+    exp: i32,
+}
+
+impl Decimal {
+    fn of(value: f64) -> Self {
+        let text = format!("{:e}", value.abs());
+        let (mantissa, exp) = text.split_once('e').unwrap_or((&text, "0"));
+        Self {
+            digits: mantissa
+                .bytes()
+                .filter(u8::is_ascii_digit)
+                .map(|digit| digit - b'0')
+                .collect(),
+            exp: exp.parse().unwrap_or(0),
+        }
+    }
+
+    /// The number divided by `10^shift`, with `decimals` digits after the
+    /// point (no sign).  It is rounded on its decimal digits, a half away
+    /// from zero: 10.625 is 10.63 and not, as the binary number rounded to
+    /// even has it, 10.62.
+    fn fixed(&self, shift: i32, decimals: usize) -> String {
+        // digits kept: those worth 10^-decimals or more
+        let keep = i64::from(self.exp) - i64::from(shift) + 1 + decimals as i64;
+        let mut kept: Vec<u8> = match usize::try_from(keep) {
+            Ok(keep) => {
+                let mut kept: Vec<u8> = self.digits.iter().copied().take(keep).collect();
+                kept.resize(keep, 0);
+                if self.digits.get(keep).is_some_and(|next| *next >= 5) {
+                    let mut at = keep;
+                    loop {
+                        if at == 0 {
+                            kept.insert(0, 1);
+                            break;
+                        }
+                        at -= 1;
+                        if kept[at] == 9 {
+                            kept[at] = 0;
+                        } else {
+                            kept[at] += 1;
+                            break;
+                        }
+                    }
+                }
+                kept
+            }
+            Err(_) => Vec::new(), // less than half of the last digit shown
+        };
+        // (at least one digit before the point)
+        while kept.len() < decimals + 1 {
+            kept.insert(0, 0);
+        }
+        let mut text: String = kept.iter().map(|digit| char::from(b'0' + digit)).collect();
+        if decimals > 0 {
+            text.insert(text.len() - decimals, '.');
+        }
+        text
+    }
+}
+
+/// The SI prefix for `10^exp` (`exp` a multiple of 3 from -30 to 30)
+fn si_prefix(exp: i32) -> Option<&'static str> {
+    const PREFIXES: [&str; 21] = [
+        "q", "r", "y", "z", "a", "f", "p", "n", "\u{3bc}", "m", "", "k", "M", "G", "T", "P", "E",
+        "Z", "Y", "R", "Q",
+    ];
+    if exp % 3 != 0 {
+        return None;
+    }
+    usize::try_from(exp / 3 + 10)
+        .ok()
+        .and_then(|index| PREFIXES.get(index).copied())
+}
+
+/// True for a unit that takes SI prefixes as it stands: the symbol of a
+/// unit, without a prefix of its own.  A unit is free text in a store, and
+/// "mV", "dB" or "V/V" with a prefix in front would be another unit or none.
+fn takes_si_prefix(unit: &str) -> bool {
+    const UNITS: [&str; 33] = [
+        "V", "A", "W", "Hz", "\u{3a9}", "\u{2126}", "Ohm", "ohm", "F", "H", "s", "S", "C", "J",
+        "K", "T", "Wb", "N", "Pa", "m", "g", "VA", "var", "eV", "lm", "lx", "cd", "mol", "Bq",
+        "Gy", "Sv", "rad", "sr",
+    ];
+    UNITS.contains(&unit)
+}
+
+/// One bound of the scale as (number, what follows it: nothing, or a blank,
+/// a prefix and the unit).  `range_exp`: the scale spans `10^range_exp` or
+/// more.  The number has the decimals it takes to show a tenth of that, two
+/// at least; a value too large or too small to be written out
+/// (`SCIENTIFIC_THRESHOLD_*`) has the SI prefix of its unit, or an exponent
+/// where there is no unit that takes one.
+fn amplitude_label(value: f64, range_exp: i32, unit: Option<&str>) -> (String, String) {
+    let plain_unit = unit.map_or_else(String::new, |unit| format!(" {unit}"));
+    if value == 0.0 {
+        return ("0.00".to_string(), plain_unit);
+    }
+    let decimal = Decimal::of(value);
+    let sign = if value < 0.0 { "-" } else { "" };
+    let written_out = (SCIENTIFIC_THRESHOLD_LOW..SCIENTIFIC_THRESHOLD_HIGH).contains(&value.abs());
+    let prefixed = unit.is_some_and(takes_si_prefix);
+    // The power of ten the number is divided by; one more step of it when
+    // rounding takes the number to the next power (9.999e4 is 1.00e5)
+    let mut shift = if written_out {
+        0
+    } else if prefixed && si_prefix(decimal.exp.div_euclid(3) * 3).is_some() {
+        decimal.exp.div_euclid(3) * 3
+    } else {
+        decimal.exp
+    };
+    loop {
+        let prefix = if written_out || !prefixed {
+            None
+        } else {
+            si_prefix(shift)
+        };
+        // digits before the point, and no more than 17 digits in all (an
+        // f64 has no more to show)
+        let before = (decimal.exp - shift + 1).max(1);
+        let decimals = (1 - range_exp + shift).clamp(2, (17 - before).max(2)) as usize;
+        let number = decimal.fixed(shift, decimals);
+        let digits_before = number.find('.').unwrap_or(number.len());
+        let step = match prefix {
+            _ if written_out => None,
+            Some(_) => (digits_before > 3 && si_prefix(shift + 3).is_some()).then_some(3),
+            None => (digits_before > 1).then_some(1),
+        };
+        if let Some(step) = step {
+            shift += step;
+            continue;
+        }
+        // (a number that rounds to nothing has no sign)
+        let sign = if number.bytes().any(|b| (b'1'..=b'9').contains(&b)) {
+            sign
+        } else {
+            ""
+        };
+        return match prefix {
+            _ if written_out => (format!("{sign}{number}"), plain_unit),
+            Some(prefix) => (
+                format!("{sign}{number}"),
+                format!(" {prefix}{}", unit.unwrap_or_default()),
+            ),
+            None => (format!("{sign}{number}e{shift}"), plain_unit),
+        };
+    }
+}
+
+/// The labels of the two ends of the scale of an analog row, each as
+/// (number, what follows it).  `unit`: the physical unit of the signal, if
+/// it has one.
+///
+/// Where two decimals of each bound say it exactly, and the two differ,
+/// that is the label, as it always was.  Elsewhere the number of digits is
+/// taken from the range shown: enough of them that a tenth of the range can
+/// be read, so that the two labels of a narrow range around a large value
+/// differ ("1.000000" and "1.000018", not "1.00" twice), each rounded as a
+/// decimal number.
+fn amplitude_labels(min: f64, max: f64, unit: Option<&str>) -> [(String, String); 2] {
+    let old = [format_amplitude_value(min), format_amplitude_value(max)];
+    let says = |text: &str, value: f64| text.parse::<f64>().is_ok_and(|read| read == value);
+    // (with a unit that takes a prefix, an exponent is not how it is said)
+    let exponents =
+        unit.is_some_and(takes_si_prefix) && old.iter().any(|label| label.contains('e'));
+    if old[0] != old[1] && says(&old[0], min) && says(&old[1], max) && !exponents {
+        let unit = unit.map_or_else(String::new, |unit| format!(" {unit}"));
+        return old.map(|label| (label, unit.clone()));
+    }
+    let range = max - min;
+    let range = if range.is_finite() && range > 0.0 {
+        range
+    } else {
+        // (bounds so far apart that their distance is no number)
+        min.abs().max(max.abs()).max(f64::MIN_POSITIVE)
+    };
+    // The power of ten of the range, of its first two digits rounded: the
+    // difference of two bounds a thousandth apart is 0.00099999..., which
+    // is a thousandth here
+    let range_exp = format!("{range:.1e}")
+        .split_once('e')
+        .and_then(|(_, exp)| exp.parse().ok())
+        .unwrap_or(0);
+    [
+        amplitude_label(min, range_exp, unit),
+        amplitude_label(max, range_exp, unit),
+    ]
+}
+
+fn draw_amplitude_labels(render_ctx: &RenderContext, unit: Option<&str>, ctx: &mut DrawingContext) {
     const SPLIT_LABEL_HEIGHT_THRESHOLD: f32 = 2.0;
     const BACKGROUND_ALPHA: u8 = 200;
 
@@ -1247,13 +1528,16 @@ fn draw_amplitude_labels(render_ctx: &RenderContext, ctx: &mut DrawingContext) {
         BACKGROUND_ALPHA,
     );
     let font = egui::FontId::monospace(ctx.cfg.text_size);
+    let [(min_number, min_unit), (max_number, max_unit)] =
+        amplitude_labels(render_ctx.min_val, render_ctx.max_val, unit);
 
     if render_ctx.height_scale < SPLIT_LABEL_HEIGHT_THRESHOLD {
-        let combined_text = format!(
-            "[{}, {}]",
-            format_amplitude_value(render_ctx.min_val),
-            format_amplitude_value(render_ctx.max_val)
-        );
+        // (the unit once, where both bounds are in the same)
+        let combined_text = if min_unit == max_unit {
+            format!("[{min_number}, {max_number}]{min_unit}")
+        } else {
+            format!("[{min_number}{min_unit}, {max_number}{max_unit}]")
+        };
         let galley = ctx
             .painter
             .layout_no_wrap(combined_text.clone(), font.clone(), text_color);
@@ -1279,8 +1563,8 @@ fn draw_amplitude_labels(render_ctx: &RenderContext, ctx: &mut DrawingContext) {
             text_color,
         );
     } else {
-        let max_text = format_amplitude_value(render_ctx.max_val);
-        let min_text = format_amplitude_value(render_ctx.min_val);
+        let max_text = format!("{max_number}{max_unit}");
+        let min_text = format!("{min_number}{min_unit}");
 
         let max_galley = ctx
             .painter
@@ -2084,5 +2368,325 @@ mod tests {
             kinds[0] > 100_000 && kinds[1] > 100_000 && kinds[2] > 10_000,
             "{kinds:?}"
         );
+    }
+
+    /// The numbers of a command bit for bit: a NaN has a payload, which is
+    /// what tells a span that was not recorded from a NaN of the signal
+    fn bits(cmd: &Cmd) -> (&'static str, Vec<u64>) {
+        match *cmd {
+            Cmd::Flat(_, a, _, b) => ("flat", vec![a.to_bits(), b.to_bits()]),
+            Cmd::Range(_, a, b) => ("range", vec![a.to_bits(), b.to_bits()]),
+            Cmd::Ramp(_, a, _, b) => ("ramp", vec![a.to_bits(), b.to_bits()]),
+        }
+    }
+
+    /// A span that was not recorded reaches the drawing as what it is, in a
+    /// row of levels and in a row with slopes, as a span of its own and
+    /// inside a pixel with other events; a NaN of the signal stays a NaN.
+    #[test]
+    fn a_span_not_recorded_is_not_drawn_as_a_bad_value() {
+        let unrecorded = NAN_UNRECORDED.to_bits();
+        let undef = NAN_UNDEF.to_bits();
+        let nan = f64::NAN.to_bits();
+        let mut events = vec![
+            (0, Ev::Level(1.0)),
+            (310, Ev::Level(NAN_UNRECORDED)),
+            (320, Ev::Level(1.5)),
+            (330, Ev::Level(NAN_UNRECORDED)),
+            (500, Ev::Level(2.0)),
+            (610, Ev::Level(f64::NAN)),
+            (620, Ev::Level(NAN_UNRECORDED)),
+            (630, Ev::Level(3.0)),
+            (850, Ev::Level(3.5)),
+            (860, Ev::Level(NAN_UNRECORDED)),
+            (900, Ev::Level(4.0)),
+        ];
+        for sloped in [false, true] {
+            if sloped {
+                // (the same levels in a signal that has a slope later on)
+                events.push((5000, Ev::Slope(4.0, 1.0)));
+            }
+            let cache = cache(&events);
+            assert_eq!(cache.has_slopes(), sloped);
+
+            // 10 ticks a pixel: every event has its pixel, and each span is
+            // a flat piece with the bits of what it is
+            let built = build(&cache, 1000, 100.0, (0.0, 1.0));
+            let flats: Vec<u64> = built
+                .commands
+                .iter()
+                .map(|cmd| {
+                    let (kind, values) = bits(cmd);
+                    assert_eq!(kind, "flat", "{sloped}: {:?}", built.commands);
+                    values[0]
+                })
+                .collect();
+            assert_eq!(
+                flats,
+                vec![
+                    1.0f64.to_bits(),
+                    unrecorded,
+                    1.5f64.to_bits(),
+                    unrecorded,
+                    2.0f64.to_bits(),
+                    nan,
+                    unrecorded,
+                    3.0f64.to_bits(),
+                    3.5f64.to_bits(),
+                    unrecorded,
+                    4.0f64.to_bits(),
+                ],
+                "{sloped}"
+            );
+            // (the scale is of the values there are)
+            assert_eq!(built.viewport, (1.0, 4.0), "{sloped}");
+
+            // 100 ticks a pixel.  Pixel 3 has recorded values and spans
+            // that were not: it says so.  Pixel 6 also has a NaN of the
+            // signal: that is what it shows, as it always did.  Pixel 8
+            // ends in a span not recorded that runs exactly to the pixel's
+            // end, where the next event is.
+            let built = build(&cache, 1000, 10.0, (0.0, 1.0));
+            let range = |px: f32| {
+                built
+                    .commands
+                    .iter()
+                    .find_map(|cmd| match cmd {
+                        Cmd::Range(at, min, max) if *at == px => Some((*min, max.to_bits())),
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| panic!("{sloped}: no bar at {px}: {:?}", built.commands))
+            };
+            assert_eq!(range(3.0), (1.5, unrecorded), "{sloped}");
+            assert_eq!(range(6.0).1, undef, "{sloped}");
+            assert_eq!(range(8.0), (3.5, unrecorded), "{sloped}");
+        }
+    }
+
+    /// What the two ends of a scale are labelled, as one text each
+    fn labels(min: f64, max: f64, unit: Option<&str>) -> (String, String) {
+        let [(low, low_unit), (high, high_unit)] = amplitude_labels(min, max, unit);
+        (format!("{low}{low_unit}"), format!("{high}{high_unit}"))
+    }
+
+    fn texts(low: &str, high: &str) -> (String, String) {
+        (low.to_string(), high.to_string())
+    }
+
+    /// Where two decimals said both bounds exactly, the labels are what they
+    /// were, to the letter (the pictures of every such row stay as they are)
+    #[test]
+    fn exact_two_decimal_labels_are_kept() {
+        for (min, max) in [
+            (0.0, 19.0),
+            (-0.5, 0.5),
+            (0.0, 1.0),
+            (0.0, 0.05),
+            (0.25, 0.26),
+            (-128.0, 127.0),
+            (0.0, 255.0),
+            (0.0, 9999.0),
+            (-1.5, 2.25),
+            (0.0, 20000.0),
+            (100.0, 20000.0),
+            (-1e9, 1e9),
+            (0.0, 1.5e-5),
+            (-2.5e-7, 0.0),
+        ] {
+            assert_eq!(
+                labels(min, max, None),
+                (format_amplitude_value(min), format_amplitude_value(max)),
+                "{min} {max}"
+            );
+        }
+        assert_eq!(labels(0.0, 19.0, None), texts("0.00", "19.00"));
+        assert_eq!(labels(-1e9, 1e9, None), texts("-1.00e9", "1.00e9"));
+        assert_eq!(labels(0.0, 1.5e-5, None), texts("0.00", "1.50e-5"));
+
+        // Every pair of bounds that two decimals say exactly, and that
+        // differ, on a grid of hundredths: nothing but the old text.  And
+        // wherever the range is a tenth or more, bounds that two decimals
+        // do not say exactly have the old text too, which was right (no
+        // bound here is a tie of the third decimal, and none rounds to
+        // nothing: that was "-0.00" for a negative one, and is "0.00").
+        let mut kept = 0;
+        let mut same = 0;
+        for a in -300i32..300 {
+            for step in [1, 7, 50, 333, 2999] {
+                let (min, max) = (f64::from(a) / 100.0, f64::from(a + step) / 100.0);
+                let old = (format_amplitude_value(min), format_amplitude_value(max));
+                assert_eq!(labels(min, max, None), old, "{min} {max}");
+                kept += 1;
+                // (thirds of hundredths: not exact in two decimals)
+                let (min, max) = (min + 1.0 / 300.0, max + 2.0 / 300.0);
+                if step >= 50 && min.abs() >= 0.005 && max.abs() >= 0.005 {
+                    let old = (format_amplitude_value(min), format_amplitude_value(max));
+                    assert_eq!(labels(min, max, None), old, "{min} {max}");
+                    same += 1;
+                }
+            }
+        }
+        assert!(kept == 3000 && same > 1500, "{kept} {same}");
+    }
+
+    /// The digits are taken from the range shown: two bounds that two
+    /// decimals cannot tell apart get as many as it takes to read a tenth
+    /// of the range, and a bound is rounded as the decimal number it is.
+    #[test]
+    fn labels_have_the_digits_the_range_needs() {
+        // (the scale of `analog_slope_integrator`, and the round numbers
+        // the same was reported with)
+        assert_eq!(
+            labels(1.0, 1.000_017_497_500_000_5, None),
+            texts("1.000000", "1.000017")
+        );
+        assert_eq!(
+            labels(1.0, 1.000_017_5, None),
+            texts("1.000000", "1.000018")
+        );
+        assert_eq!(format_amplitude_value(1.000_017_5), "1.00");
+        // a tie is rounded away from zero (the binary number rounded to
+        // even is what the old labels had: 10.62)
+        assert_eq!(format_amplitude_value(10.625), "10.62");
+        assert_eq!(labels(0.0, 10.625, None), texts("0.00", "10.63"));
+        assert_eq!(labels(-10.625, 0.0, None), texts("-10.63", "0.00"));
+        assert_eq!(labels(0.125, 2.0, None), texts("0.13", "2.00"));
+        // (0.285 is a little less than that in binary; it is shown as
+        // 0.285 everywhere else, and rounded as that)
+        assert_eq!(labels(0.0, 0.285, None), texts("0.00", "0.29"));
+        // a narrow range around a large value, and a small one
+        assert_eq!(
+            labels(1000.0, 1000.001, None),
+            texts("1000.0000", "1000.0010")
+        );
+        assert_eq!(labels(0.0, 0.0123, None), texts("0.00", "0.012"));
+        assert_eq!(labels(0.001, 0.0123, None), texts("0.001", "0.012"));
+        assert_eq!(format_amplitude_value(0.002), "0.00");
+        assert_eq!(labels(0.001, 0.002, None), texts("0.0010", "0.0020"));
+        assert_eq!(format_amplitude_value(-0.004), "-0.00");
+        assert_eq!(labels(-0.004, 100.3, None), texts("0.00", "100.30"));
+        // large and small values keep their exponent, each bound its own;
+        // rounding up to the next power of ten moves it
+        assert_eq!(labels(0.0, 65535.0, None), texts("0.00", "6.55e4"));
+        assert_eq!(labels(-32768.0, 32767.0, None), texts("-3.28e4", "3.28e4"));
+        assert_eq!(labels(-1e9, 2.9375, None), texts("-1.00e9", "2.94"));
+        assert_eq!(labels(101.0, 20001.0, None), texts("101.00", "2.00e4"));
+        assert_eq!(labels(0.0, 99996.0, None), texts("0.00", "1.00e5"));
+        assert_eq!(labels(0.0, 9.9996e-4, None), texts("0.00", "1.00e-3"));
+        assert_eq!(
+            labels(30000.0, 30001.0, None),
+            texts("3.00000e4", "3.00010e4")
+        );
+        assert_eq!(
+            labels(1.234e-7, 1.239e-7, None),
+            texts("1.2340e-7", "1.2390e-7")
+        );
+        // bounds too far apart for their distance to be a number
+        assert_eq!(labels(-1e308, 1e308, None), texts("-1.00e308", "1.00e308"));
+        assert_eq!(labels(-f64::MAX, f64::MAX, None).1, "1.80e308");
+        // the smallest number there is (4.94e-324 reads back as it)
+        assert_eq!(labels(0.0, 5e-324, None), texts("0.00", "4.94e-324"));
+        assert_eq!(labels(-5e-324, 5e-324, None).1, "4.94e-324");
+
+        // Whatever the bounds, the two labels differ, and each reads back
+        // as its bound to within a tenth of the range (a made-up sequence
+        // of values and ranges of every size)
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for round in 0..20_000 {
+            let centre_exp = (next() % 25) as i32 - 12;
+            let range_exp = centre_exp - (next() % 12) as i32 + 2;
+            let centre = ((next() % 20_001) as f64 / 10_000.0 - 1.0) * 10f64.powi(centre_exp);
+            let range = ((next() % 9_000) as f64 / 1_000.0 + 1.0) * 10f64.powi(range_exp);
+            let (min, max) = (centre, centre + range);
+            if max - min < range / 2.0 {
+                continue; // (more digits apart than an f64 has)
+            }
+            let unit = [None, Some("V"), Some("dB")][round % 3];
+            let (low, high) = labels(min, max, unit);
+            assert_ne!(low, high, "{min:e} {max:e}");
+            for (label, bound) in [(&low, min), (&high, max)] {
+                let number = label.split(' ').next().unwrap();
+                let scale = match label.split(' ').nth(1) {
+                    Some("dB" | "V") | None => 1.0,
+                    Some(prefixed) => {
+                        let prefix = prefixed.strip_suffix('V').unwrap();
+                        let exp = (-30..=30)
+                            .step_by(3)
+                            .find(|exp| si_prefix(*exp) == Some(prefix))
+                            .unwrap();
+                        10f64.powi(exp)
+                    }
+                };
+                let read = number.parse::<f64>().unwrap() * scale;
+                assert!(
+                    (read - bound).abs() <= (max - min) / 10.0,
+                    "{label} for {bound:e} of {min:e}..{max:e}"
+                );
+            }
+        }
+    }
+
+    /// The unit of the signal is on the labels; a value that is not written
+    /// out has the SI prefix of its unit where the unit takes one.
+    #[test]
+    fn labels_have_the_unit() {
+        assert_eq!(labels(0.0, 19.0, Some("V")), texts("0.00 V", "19.00 V"));
+        assert_eq!(labels(0.0, 10.625, Some("V")), texts("0.00 V", "10.63 V"));
+        assert_eq!(labels(2.0, 2.9375, Some("V")), texts("2.00 V", "2.94 V"));
+        assert_eq!(labels(-1e9, 2.9375, Some("V")), texts("-1.00 GV", "2.94 V"));
+        assert_eq!(
+            labels(0.0, 2.5e-6, Some("A")),
+            texts("0.00 A", "2.50 \u{3bc}A")
+        );
+        assert_eq!(
+            labels(-4.7e-10, 4.7e-10, Some("F")),
+            texts("-470.00 pF", "470.00 pF")
+        );
+        assert_eq!(
+            labels(9.0e9, 1.0e10, Some("Hz")),
+            texts("9.00 GHz", "10.00 GHz")
+        );
+        assert_eq!(labels(0.0, 20000.0, Some("V")), texts("0.00 V", "20.00 kV"));
+        // rounding up to a thousand is the next prefix
+        assert_eq!(
+            labels(0.0, 999_999.6, Some("V")),
+            texts("0.00 V", "1.00 MV")
+        );
+        // a narrow range of a prefixed value
+        assert_eq!(
+            labels(1.0e-6 - 1.0e-12, 1.0e-6 + 1.0e-12, Some("A")),
+            texts("999.9990 nA", "1.0000010 \u{3bc}A")
+        );
+        // beyond the prefixes there are: an exponent
+        assert_eq!(labels(0.0, 3.0e40, Some("V")), texts("0.00 V", "3.00e40 V"));
+        // a unit that is not the bare symbol of one takes no prefix: it may
+        // have one already, or not be a unit that has them
+        for unit in ["mV", "dB", "V/V", "%", "degC"] {
+            assert_eq!(
+                labels(0.0, 20000.0, Some(unit)),
+                (format!("0.00 {unit}"), format!("2.00e4 {unit}")),
+            );
+            assert_eq!(
+                labels(0.0, 2.5e-6, Some(unit)),
+                (format!("0.00 {unit}"), format!("2.50e-6 {unit}")),
+            );
+        }
+        assert!(takes_si_prefix("V") && takes_si_prefix("Hz") && takes_si_prefix("\u{3a9}"));
+        assert!(!takes_si_prefix("mV") && !takes_si_prefix("") && !takes_si_prefix("v"));
+        // every prefix, and none beyond
+        assert_eq!(si_prefix(-30), Some("q"));
+        assert_eq!(si_prefix(-6), Some("\u{3bc}"));
+        assert_eq!(si_prefix(0), Some(""));
+        assert_eq!(si_prefix(3), Some("k"));
+        assert_eq!(si_prefix(30), Some("Q"));
+        assert_eq!(si_prefix(33), None);
+        assert_eq!(si_prefix(-33), None);
+        assert_eq!(si_prefix(4), None);
     }
 }

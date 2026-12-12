@@ -4187,6 +4187,110 @@ snapshot_ui! {analog_levels_interpolated, || store_state(
     analog_rows(&["f64"], crate::displayed_item::AnalogRenderStyle::Interpolated),
 )}
 
+// Rows that nobody has said how to draw (the variables are added, and that
+// is all): `a` has ramps and comes up as an analog row of the usual height,
+// `b` (levels only) and `d` (a bit vector) are rows of texts as they always
+// were.  From 70 to 130 ns the run did not record `a` and `b`: the analog
+// row is hatched there, with no trace -- nothing is known -- where the
+// rows of texts say so in their way.
+#[cfg(all(not(windows), not(target_arch = "wasm32")))]
+snapshot_ui! {analog_slope_default_rows, || store_state(
+    "examples/svcd/ams-select.svcd",
+    vec![
+        Message::AddVariables(
+            ["a", "b", "d"]
+                .iter()
+                .map(|name| VariableRef::from_hierarchy_string(&format!("top.{name}")))
+                .collect(),
+        ),
+        Message::AddTimeLine(None),
+    ],
+)}
+
+/// Surfer showing real signals made in memory (`top.<name>` each, see
+/// `tests/analog_slope.rs`), every one an analog row `height` rows high,
+/// then a time line
+fn analog_state_of(
+    signals: &[crate::tests::analog_slope::Trace],
+    end: u64,
+    height: f32,
+) -> SystemState {
+    use crate::tests::analog_slope::{program::state_of, real_waves, var};
+    let waves = real_waves(
+        wellen::Timescale::new(1, wellen::TimescaleUnit::NanoSeconds),
+        signals,
+        Some(end),
+    );
+    let mut state = state_of(waves);
+    state.update(Message::AddVariables(
+        signals.iter().map(|(name, _)| var(name)).collect(),
+    ));
+    wait_for_waves_fully_loaded(&mut state, 10);
+    for row in 0..signals.len() {
+        let target = MessageTarget::Explicit(VisibleItemIndex(row));
+        state.update(Message::SetAnalogSettings(
+            target,
+            Some(crate::displayed_item::AnalogSettings::default()),
+        ));
+        state.update(Message::ItemHeightScalingFactorChange(target, height));
+    }
+    state.update(Message::AddTimeLine(None));
+    state
+}
+
+// What an analog row has where there is no number to draw, in a row with
+// ramps (`ramps`) and in a row of levels (`levels`), from left to right:
+// a NaN, +inf and -inf are the solid blocks they always were (the colours
+// of the undefined, of an error and of "don't care"); a span that was not
+// recorded is no value at all and looks like it: hatched grey, no trace.
+// `fine` is recorded and not recorded in turn in its second half, 1250
+// times, more than twice a pixel: a pixel with a span not recorded
+// in it is hatched (as one with a NaN in it is a bar of that), and the
+// hatching of the pixels side by side is one pattern.
+snapshot_ui! {analog_not_recorded_and_bad_values, || {
+    use crate::tests::analog_slope::Ev;
+    use surfer_translation_types::NAN_UNRECORDED;
+    const K: u64 = 1000; // ticks (ns) to a tenth of the picture
+    let levels = [
+        (0, Ev::Level(0.5)),
+        (K, Ev::Level(f64::NAN)),
+        (2 * K, Ev::Level(1.0)),
+        (3 * K, Ev::Level(f64::INFINITY)),
+        (4 * K, Ev::Level(1.5)),
+        (5 * K, Ev::Level(f64::NEG_INFINITY)),
+        (6 * K, Ev::Level(2.0)),
+        (7 * K, Ev::Level(NAN_UNRECORDED)),
+        (9 * K, Ev::Level(1.0)),
+    ];
+    // (1 per 1000 ns)
+    let up = 1.0e6;
+    let ramps = [
+        (0, Ev::Slope(0.5, up)),
+        (K, Ev::Level(f64::NAN)),
+        (2 * K, Ev::Slope(1.0, up)),
+        (3 * K, Ev::Level(f64::INFINITY)),
+        (4 * K, Ev::Slope(1.5, up)),
+        (5 * K, Ev::Level(f64::NEG_INFINITY)),
+        (6 * K, Ev::Slope(2.0, up)),
+        (7 * K, Ev::Level(NAN_UNRECORDED)),
+        (9 * K, Ev::Slope(1.0, up)),
+    ];
+    let mut fine = vec![(0, Ev::Level(0.5)), (5 * K / 2, Ev::Level(1.0))];
+    for k in 0..2500u64 {
+        let event = if k % 2 == 0 {
+            Ev::Level(NAN_UNRECORDED)
+        } else {
+            Ev::Level(1.0 + k as f64 / 2500.0)
+        };
+        fine.push((5 * K + 2 * k, event));
+    }
+    analog_state_of(
+        &[("ramps", &ramps), ("levels", &levels), ("fine", &fine)],
+        10 * K,
+        4.0,
+    )
+}}
+
 /// Not a comparison with an accepted picture: in the picture of
 /// `analog_slope_triangle`, the trace in the column at the middle of the
 /// piece from 2 to 3 us is half way between the trace at its two ends.  A

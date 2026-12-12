@@ -13,7 +13,7 @@
 //! - `slope: Vec<f64>` = 8N bytes, only for a signal with level + slope events
 //!
 //! Sparse table storage (B = 64 default block size):
-//! - `MinMax` struct = 24 bytes (8 + 8 + 1 + padding)
+//! - `MinMax` struct = 24 bytes (8 + 8 + 2 + padding)
 //! - `num_blocks` = ⌈N/B⌉
 //! - `num_levels` = 1 + ⌊`log₂(num_blocks)`⌋
 //! - Sparse table = `num_blocks` × `num_levels` × 24 bytes
@@ -43,13 +43,19 @@ use crate::translation::DynTranslator;
 use crate::wave_container::{AnalogCacheKey, AnalogEvent, SignalAccessor, VariableMeta};
 use std::sync::OnceLock;
 
-pub use surfer_translation_types::{NAN_HIGHIMP, NAN_UNDEF, is_nan_highimp};
+pub use surfer_translation_types::{
+    NAN_HIGHIMP, NAN_UNDEF, NAN_UNRECORDED, is_nan_highimp, is_nan_unrecorded,
+};
 
 #[derive(Clone, Copy, PartialEq)]
 struct MinMax {
     min: f64,
     max: f64,
     has_non_finite: bool,
+    /// One of the non-finite values is a value: a NaN or an infinity the
+    /// signal had (or an undefined or high-impedance one), not the mark of a
+    /// span that was not recorded ([`NAN_UNRECORDED`]), which is no value
+    has_invalid: bool,
 }
 
 impl MinMax {
@@ -59,6 +65,7 @@ impl MinMax {
                 min: value,
                 max: value,
                 has_non_finite: false,
+                has_invalid: false,
             }
         } else {
             // Use identity values for min/max operations:
@@ -68,6 +75,7 @@ impl MinMax {
                 min: f64::INFINITY,
                 max: f64::NEG_INFINITY,
                 has_non_finite: true,
+                has_invalid: !is_nan_unrecorded(value),
             }
         }
     }
@@ -77,6 +85,7 @@ impl MinMax {
             min: self.min.min(other.min),
             max: self.max.max(other.max),
             has_non_finite: self.has_non_finite || other.has_non_finite,
+            has_invalid: self.has_invalid || other.has_invalid,
         }
     }
 
@@ -562,7 +571,9 @@ impl AnalogSignalCache {
     /// range ends before the first event.  For any other signal: of the
     /// samples whose time is in the range; `None` when there is none.
     ///
-    /// A range holding a non-finite value gives `(min, NAN_UNDEF)`.
+    /// A range holding a non-finite value gives `(min, NAN_UNDEF)`; one
+    /// whose only non-finite values are the mark of a span that was not
+    /// recorded gives `(min, NAN_UNRECORDED)`.
     #[must_use]
     pub fn query_time_range(&self, start: u64, end: u64) -> Option<(f64, f64)> {
         let result = if self.rmq.is_sloped() {
@@ -570,9 +581,12 @@ impl AnalogSignalCache {
         } else {
             self.rmq.query_time_range(start, end)?
         };
-        if result.has_non_finite {
+        if result.has_invalid {
             // Propagate NaN so renderer draws undefined for ranges containing non-finite values
             Some((result.min, NAN_UNDEF))
+        } else if result.has_non_finite {
+            // (nothing in the range but what was recorded and what was not)
+            Some((result.min, NAN_UNRECORDED))
         } else {
             Some((result.min, result.max))
         }
@@ -925,6 +939,63 @@ mod tests {
         assert!(!result.has_non_finite);
         assert_eq!(result.min, 15.0);
         assert_eq!(result.max, 25.0);
+    }
+
+    /// A span that was not recorded is told from a value that is not
+    /// finite: a range with nothing but recorded values and such spans says
+    /// so, a range that also has a NaN or an infinity of the signal's own
+    /// is as it was.
+    #[test]
+    fn test_not_recorded_is_not_a_nan() {
+        let signal = vec![
+            (0, 1.0),
+            (10, NAN_UNRECORDED),
+            (20, 3.0),
+            (30, f64::NAN),
+            (40, NAN_UNRECORDED),
+            (50, 5.0),
+            (60, f64::NEG_INFINITY),
+            (70, NAN_HIGHIMP),
+            (80, 7.0),
+        ];
+        let rmq = SignalRMQ::new(signal.clone(), 2);
+        let flags = |from: u64, to: u64| {
+            let result = rmq.query_time_range(from, to).unwrap();
+            (result.has_non_finite, result.has_invalid)
+        };
+        assert_eq!(flags(0, 9), (false, false));
+        assert_eq!(flags(0, 29), (true, false));
+        assert_eq!(flags(10, 10), (true, false));
+        assert_eq!(flags(0, 39), (true, true));
+        assert_eq!(flags(30, 30), (true, true));
+        assert_eq!(flags(40, 59), (true, false));
+        assert_eq!(flags(40, 69), (true, true));
+        assert_eq!(flags(70, 70), (true, true));
+        assert_eq!(flags(0, 80), (true, true));
+        // (the finite values are what they were)
+        let result = rmq.query_time_range(0, 29).unwrap();
+        assert_eq!((result.min, result.max), (1.0, 3.0));
+
+        // what the renderer is given: the mark of each kind, bit for bit,
+        // whatever the block size (2: the sparse table is asked)
+        for block_size in [2, 64] {
+            let cache =
+                AnalogSignalCache::from_rmq(SignalRMQ::new(signal.clone(), block_size), 100)
+                    .unwrap();
+            let range = |from: u64, to: u64| {
+                let (min, max) = cache.query_time_range(from, to).unwrap();
+                (min, max.to_bits())
+            };
+            assert_eq!(range(0, 9), (1.0, 1.0f64.to_bits()));
+            assert_eq!(range(0, 29), (1.0, NAN_UNRECORDED.to_bits()));
+            assert_eq!(range(10, 19), (f64::INFINITY, NAN_UNRECORDED.to_bits()));
+            assert_eq!(range(40, 59), (5.0, NAN_UNRECORDED.to_bits()));
+            assert_eq!(range(0, 39), (1.0, NAN_UNDEF.to_bits()));
+            assert_eq!(range(40, 69), (5.0, NAN_UNDEF.to_bits()));
+            assert_eq!(range(0, 80), (1.0, NAN_UNDEF.to_bits()));
+            // (the scale of the row is of the finite values, as before)
+            assert_eq!((cache.global_min, cache.global_max), (1.0, 7.0));
+        }
     }
 
     #[test]

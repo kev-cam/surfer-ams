@@ -1174,6 +1174,31 @@ impl WellenContainer {
     pub fn is_signal_loaded(&self, signal_ref: SignalRef) -> bool {
         self.signals.contains_key(&signal_ref)
     }
+
+    /// Whether the signal of `variable` is a real one that has level + slope
+    /// events (`Signal::has_slopes`): one that moves between its events.
+    /// It is known from the data, so only once the signal is loaded and has a
+    /// change: `None` until then (a variable just added, a run that has
+    /// written nothing of it yet).
+    #[must_use]
+    pub fn has_slopes(&self, variable: &VariableRef) -> Option<bool> {
+        let signal = self.signals.get(&self.signal_ref(variable).ok()?)?;
+        (!signal.time_indices().is_empty()).then(|| signal.has_slopes())
+    }
+
+    /// Whether the signal of `variable` can still come to have level + slope
+    /// events: a real signal of a Super-VCD store whose reals are events
+    /// (one that has a view unit).  Such a store grows while its run is
+    /// followed, and a signal that is levels so far can get its first slope
+    /// then, or when the store is read again.  False for everything else:
+    /// no other waveform has such events.
+    #[must_use]
+    pub fn may_get_slopes(&self, variable: &VariableRef) -> bool {
+        self.svcd_view_exp.is_some()
+            && self.signal_ref(variable).is_ok_and(|signal| {
+                self.hierarchy.get_signal_tpe(signal) == Some(SignalEncoding::Real)
+            })
+    }
 }
 
 /// Wellen-specific accessor for iterating through signal changes in a time range

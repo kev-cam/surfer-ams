@@ -59,15 +59,24 @@ pub(crate) fn variable_tooltip_text_with_unit(
 
 /// The tooltip line of a variable whose value at the cursor is on a level +
 /// slope event: the value there, and the event it comes from (`began` is the
-/// time the event had its level at, as text).
+/// time the event had its level at, as text).  A slope is per second, of the
+/// physical unit of the variable where the waveform has one (`unit`: "V"
+/// gives "V/s").
 #[must_use]
-pub(crate) fn ramp_tooltip_text(value: f64, level: f64, slope: f64, began: &str) -> String {
+pub(crate) fn ramp_tooltip_text(
+    value: f64,
+    level: f64,
+    slope: f64,
+    began: &str,
+    unit: Option<&str>,
+) -> String {
     use crate::translation::numeric_translators::shortest_float_representation as short;
     format!(
-        "At cursor: {}  (level {} at {began}, slope {} /s)",
+        "At cursor: {}  (level {} at {began}, slope {} {}/s)",
         short(value),
         short(level),
-        short(slope)
+        short(slope),
+        unit.unwrap_or_default()
     )
 }
 

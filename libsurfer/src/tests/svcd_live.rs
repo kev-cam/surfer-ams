@@ -2168,12 +2168,18 @@ fn value_column_shows_the_interpolated_value() {
     };
     let tri = tip(&state, "tri");
     assert!(tri.contains("\nType: real [V]\n"), "{tri}");
+    // (a slope of volts is in volts per second)
     assert!(
-        tri.ends_with("\nAt cursor: 0.75  (level 1 at 1000000 ps, slope -1e6 /s)"),
+        tri.ends_with("\nAt cursor: 0.75  (level 1 at 1000000 ps, slope -1e6 V/s)"),
         "{tri}"
     );
     let saw = tip(&state, "saw");
     assert!(saw.contains("\nType: real\n"), "{saw}");
+    // (no unit is known of `saw`: its slope is per second of whatever it is)
+    assert!(
+        saw.ends_with("\nAt cursor: 0.25  (level 0 at 1000000 ps, slope 1e6 /s)"),
+        "{saw}"
+    );
     let gate = tip(&state, "gate");
     assert!(!gate.contains('['), "{gate}");
 }
@@ -2916,4 +2922,475 @@ fn a_view_narrower_than_an_f64_resolves_is_drawn() {
     let (left, right) = view_edges(&state);
     assert!(left < right, "{left:e} .. {right:e}");
     assert_eq!(frame(&mut state), Some(Drawn::Ready));
+}
+
+// defaults: how a row is drawn when nobody has said.  A real signal that
+// has level + slope events moves between its events, which a row of texts
+// cannot show: such a signal comes up as an analog row.
+
+use crate::displayed_item::{AnalogSettings, AnalogYAxisScale, DisplayedItem, DisplayedVariable};
+use crate::displayed_item_tree::VisibleItemIndex;
+use crate::message::MessageTarget;
+
+/// What a signal with slopes is drawn as when it is added
+const ANALOG_DEFAULT: AnalogSettings = AnalogSettings {
+    render_style: AnalogRenderStyle::Step,
+    y_axis_scale: AnalogYAxisScale::Viewport,
+};
+
+/// The rows of `top.<name>`, from the top of the screen
+fn rows<'a>(state: &'a SystemState, name: &str) -> Vec<&'a DisplayedVariable> {
+    let waves = state.user.waves.as_ref().unwrap();
+    let want = var(&format!("top.{name}"));
+    waves
+        .items_tree
+        .iter_visible()
+        .filter_map(|node| match waves.displayed_items.get(&node.item_ref) {
+            Some(DisplayedItem::Variable(v)) if v.variable_ref == want => Some(v),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The one row of `top.<name>`
+fn row<'a>(state: &'a SystemState, name: &str) -> &'a DisplayedVariable {
+    let rows = rows(state, name);
+    assert_eq!(rows.len(), 1, "rows of {name}");
+    rows[0]
+}
+
+/// (the analog settings of the row, its height, whether it is still to be
+/// decided)
+fn shown(state: &SystemState, name: &str) -> (Option<AnalogSettings>, Option<f32>, bool) {
+    let row = row(state, name);
+    (
+        row.analog.as_ref().map(|analog| analog.settings),
+        row.height_scaling_factor,
+        row.analog_default_pending,
+    )
+}
+
+fn names(names: &[&str]) -> Vec<crate::wave_container::VariableRef> {
+    names.iter().map(|n| var(&format!("top.{n}"))).collect()
+}
+
+/// `ams-select` has `a` (ramps), `b` and `c` (reals of levels only) and `d`
+/// (a bit vector).  Added without a word about how to draw them, `a` is an
+/// analog row of the usual height once its values are in -- they are loaded
+/// after the variable is added, and nothing is known before -- and the
+/// others are what they always were.  (`b` and `c` are reals of a store:
+/// rows of texts that would become analog ones if slopes came, see
+/// `a_signal_whose_slopes_come_later_becomes_an_analog_row`; `d` never
+/// can, and is decided.)
+#[test]
+fn a_signal_with_slopes_comes_up_as_an_analog_row() {
+    let _rt = runtime();
+    let mut state = load(&example("examples/svcd/ams-select.svcd"));
+    waves_only(&mut state);
+    let height = state.user.config.layout.analog_waveform_multiplier;
+    assert!(height > 1.0);
+
+    state.update(Message::AddVariables(names(&["a", "b", "c", "d"])));
+    // the values are on their way: nothing is decided
+    assert!(!state.waves_fully_loaded());
+    for name in ["a", "b", "c", "d"] {
+        assert_eq!(shown(&state, name), (None, None, true), "{name}");
+    }
+    {
+        let waves = state.user.waves.as_ref().unwrap().inner.as_waves().unwrap();
+        assert_eq!(waves.has_slopes(&var("top.a")), None);
+    }
+
+    wait_loaded(&mut state);
+    assert_eq!(
+        shown(&state, "a"),
+        (Some(ANALOG_DEFAULT), Some(height), false)
+    );
+    for name in ["b", "c"] {
+        assert_eq!(shown(&state, name), (None, None, true), "{name}");
+    }
+    assert_eq!(shown(&state, "d"), (None, None, false));
+    {
+        let waves = state.user.waves.as_ref().unwrap().inner.as_waves().unwrap();
+        assert_eq!(waves.has_slopes(&var("top.a")), Some(true));
+        assert_eq!(waves.has_slopes(&var("top.b")), Some(false));
+        assert_eq!(waves.has_slopes(&var("top.d")), Some(false));
+        assert_eq!(waves.has_slopes(&var("top.nope")), None);
+        // a real of a store can still get slopes, nothing else can
+        assert!(waves.may_get_slopes(&var("top.b")));
+        assert!(!waves.may_get_slopes(&var("top.d")));
+        assert!(!waves.may_get_slopes(&var("top.nope")));
+    }
+    // the row is drawn as one: a trace with its scale, not texts
+    settle(&mut state);
+    let texts = texts_on_screen(&mut state);
+    assert!(
+        texts.iter().any(|t| t == "19.00") && texts.iter().any(|t| t == "0.00"),
+        "{texts:?}"
+    );
+    // (`b` is a row of texts as before)
+    assert!(texts.iter().any(|t| t == "0.5"), "{texts:?}");
+
+    // A variable whose signal is already here is decided when it is added:
+    // no values are to come that could bring it.
+    state.update(Message::AddVariables(names(&["a", "b"])));
+    assert!(state.waves_fully_loaded());
+    for row in rows(&state, "a") {
+        assert_eq!(
+            row.analog.as_ref().map(|analog| analog.settings),
+            Some(ANALOG_DEFAULT)
+        );
+        assert_eq!(row.height_scaling_factor, Some(height));
+        assert!(!row.analog_default_pending);
+    }
+    for row in rows(&state, "b") {
+        assert!(row.analog.is_none() && row.analog_default_pending);
+    }
+    assert_eq!((rows(&state, "a").len(), rows(&state, "b").len()), (2, 2));
+
+    // It is one step with the adding: undone, the rows are gone.
+    state.update(Message::Undo(1));
+    assert_eq!((rows(&state, "a").len(), rows(&state, "b").len()), (1, 1));
+    state.update(Message::Undo(1));
+    assert!(rows(&state, "a").is_empty() && rows(&state, "d").is_empty());
+    // and done again, they are what they were
+    state.update(Message::Redo(1));
+    assert_eq!(
+        shown(&state, "a"),
+        (Some(ANALOG_DEFAULT), Some(height), false)
+    );
+    assert_eq!(shown(&state, "b"), (None, None, true));
+}
+
+/// What the user has chosen for a row is not touched: a choice made before
+/// the values are in stays, whatever it is; a row switched off stays off
+/// while the run is followed and when it is reloaded; an undo back to before
+/// the values were in does not lose the default.
+#[test]
+fn the_analog_default_does_not_override_a_choice() {
+    let _rt = runtime();
+    let first = MessageTarget::Explicit(VisibleItemIndex(0));
+    let second = MessageTarget::Explicit(VisibleItemIndex(1));
+
+    // chosen before the values are in: off, and another style and height
+    let mut state = load(&example("examples/svcd/ams-tri.svcd"));
+    waves_only(&mut state);
+    let height = state.user.config.layout.analog_waveform_multiplier;
+    state.update(Message::AddVariables(names(&["tri", "saw"])));
+    let other = AnalogSettings {
+        render_style: AnalogRenderStyle::Interpolated,
+        y_axis_scale: AnalogYAxisScale::Global,
+    };
+    state.update(Message::SetAnalogSettings(first, None));
+    state.update(Message::SetAnalogSettings(second, Some(other)));
+    state.update(Message::ItemHeightScalingFactorChange(second, 8.0));
+    assert!(!state.waves_fully_loaded());
+    assert_eq!(shown(&state, "tri"), (None, None, false));
+    assert_eq!(shown(&state, "saw"), (Some(other), Some(8.0), false));
+    wait_loaded(&mut state);
+    assert_eq!(shown(&state, "tri"), (None, None, false));
+    assert_eq!(shown(&state, "saw"), (Some(other), Some(8.0), false));
+
+    // a height given before the values are in is kept by the default
+    let mut state = load(&example("examples/svcd/ams-tri.svcd"));
+    waves_only(&mut state);
+    state.update(Message::AddVariables(names(&["tri"])));
+    state.update(Message::ItemHeightScalingFactorChange(first, 2.0));
+    wait_loaded(&mut state);
+    assert_eq!(
+        shown(&state, "tri"),
+        (Some(ANALOG_DEFAULT), Some(2.0), false)
+    );
+
+    // A run followed in place (the triangle as far as its third segment):
+    // the row comes up analog, is switched off, and stays off when the rest
+    // of the run arrives and its signal is loaded again, and when the store
+    // is reloaded.
+    let run = Growing::new("examples/svcd/ams-tri.svcd", 3);
+    let mut state = load(&run.store);
+    waves_only(&mut state);
+    state.update(Message::AddVariables(names(&["tri", "saw"])));
+    wait_loaded(&mut state);
+    assert_eq!(
+        shown(&state, "tri"),
+        (Some(ANALOG_DEFAULT), Some(height), false)
+    );
+    state.update(Message::SetAnalogSettings(first, None));
+    state.update(Message::SetAnalogSettings(second, Some(other)));
+    let chosen = (None, Some(height), false);
+    assert_eq!(shown(&state, "tri"), chosen);
+    run.rest();
+    follow_to(&mut state, 50 * PS_US);
+    assert!(state.user.waves.as_ref().unwrap().signal_generation > 0);
+    assert_eq!(shown(&state, "tri"), chosen);
+    assert_eq!(shown(&state, "saw"), (Some(other), Some(height), false));
+    state.update(Message::ReloadWaveform(true));
+    let start = Instant::now();
+    while state.waves_fully_loaded() {
+        state.handle_async_messages();
+        state.handle_batch_commands();
+        assert!(start.elapsed() < Duration::from_secs(20), "no reload");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    wait_loaded(&mut state);
+    assert_eq!(shown(&state, "tri"), chosen);
+    assert_eq!(shown(&state, "saw"), (Some(other), Some(height), false));
+    // (and the choice undone, the row is what it was before it)
+    state.update(Message::Undo(2));
+    assert_eq!(
+        shown(&state, "tri"),
+        (Some(ANALOG_DEFAULT), Some(height), false)
+    );
+
+    // An undo back to before the values were in: `tri` was added, `gate`
+    // right after it, and only then did the values arrive.  The rows as
+    // they were before `gate` have `tri` not decided yet; its values are
+    // here now, and it is decided at once.
+    let mut state = load(&example("examples/svcd/ams-tri.svcd"));
+    waves_only(&mut state);
+    state.update(Message::AddVariables(names(&["tri"])));
+    state.update(Message::AddVariables(names(&["gate"])));
+    wait_loaded(&mut state);
+    assert_eq!(
+        shown(&state, "tri"),
+        (Some(ANALOG_DEFAULT), Some(height), false)
+    );
+    assert_eq!(shown(&state, "gate"), (None, None, false));
+    state.update(Message::Undo(1));
+    assert!(rows(&state, "gate").is_empty());
+    assert_eq!(
+        shown(&state, "tri"),
+        (Some(ANALOG_DEFAULT), Some(height), false)
+    );
+}
+
+/// A saved state keeps what it says: a row that was switched off is off when
+/// the state is loaded, on waves that are on screen and at startup, and so
+/// is a row saved before its values had come (nothing was decided: the
+/// state says it is not analog).
+#[test]
+fn a_saved_state_keeps_its_rows_as_they_were_saved() {
+    let _rt = runtime();
+    let path = example("examples/svcd/ams-tri.svcd");
+    let mut state = load(&path);
+    waves_only(&mut state);
+    let height = state.user.config.layout.analog_waveform_multiplier;
+    state.update(Message::AddVariables(names(&["tri", "saw", "gate"])));
+    // (saved here, the values are not in: no row is analog)
+    let early = state.encode_state().unwrap();
+    assert!(!early.contains("analog_default_pending"), "{early}");
+    wait_loaded(&mut state);
+    state.update(Message::SetAnalogSettings(
+        MessageTarget::Explicit(VisibleItemIndex(0)),
+        None,
+    ));
+    assert_eq!(shown(&state, "tri"), (None, Some(height), false));
+    assert_eq!(
+        shown(&state, "saw"),
+        (Some(ANALOG_DEFAULT), Some(height), false)
+    );
+    let late = state.encode_state().unwrap();
+
+    for (saved, saw, what) in [
+        (&late, (Some(ANALOG_DEFAULT), Some(height), false), "late"),
+        (&early, (None, None, false), "early"),
+    ] {
+        let tri = if what == "late" {
+            (None, Some(height), false)
+        } else {
+            (None, None, false)
+        };
+        // taken in as a state file is, over the store on screen
+        let mut state = load(&path);
+        waves_only(&mut state);
+        let restored: crate::state::UserState = ron::from_str(saved).unwrap();
+        state.update(Message::LoadState(Box::new(restored), None));
+        wait_loaded(&mut state);
+        assert_eq!(shown(&state, "tri"), tri, "{what}");
+        assert_eq!(shown(&state, "saw"), saw, "{what}");
+        assert_eq!(shown(&state, "gate"), (None, None, false), "{what}");
+
+        // given at startup (as `main` does: the state's waves are there
+        // before the file is loaded)
+        let restored: crate::state::UserState = ron::from_str(saved).unwrap();
+        let mut state = SystemState::new_default_config().unwrap();
+        state.user.waves = restored.waves;
+        let mut state = state.with_params(StartupParams {
+            waves: Some(WaveSource::File(
+                Utf8PathBuf::from_path_buf(path.clone()).unwrap(),
+            )),
+            ..Default::default()
+        });
+        wait_loaded(&mut state);
+        assert_eq!(shown(&state, "tri"), tri, "{what} at startup");
+        assert_eq!(shown(&state, "saw"), saw, "{what} at startup");
+        assert_eq!(shown(&state, "gate"), (None, None, false), "{what}");
+    }
+}
+
+/// A signal that has only levels when it is added can get its slopes
+/// later.  `v` of the burst fixture is levels for its first 4 ms and has its
+/// slopes in the burst after that: added while a followed run has only the
+/// levels (a run followed from its start), it is a row of texts that is
+/// still to be decided, and it becomes an analog row when the burst arrives
+/// -- with the height it was given meanwhile, and not at all if the user
+/// has chosen for the row.  `clk` is a bit: decided at once.
+#[test]
+fn a_signal_whose_slopes_come_later_becomes_an_analog_row() {
+    let _rt = runtime();
+    let second = MessageTarget::Explicit(VisibleItemIndex(1));
+    let third = MessageTarget::Explicit(VisibleItemIndex(2));
+    let of = |row: &DisplayedVariable| {
+        (
+            row.analog.as_ref().map(|analog| analog.settings),
+            row.height_scaling_factor,
+            row.analog_default_pending,
+        )
+    };
+    let run = Growing::new("examples/svcd/ams-burst.svcd", 1);
+    let mut state = load(&run.store);
+    waves_only(&mut state);
+    let height = state.user.config.layout.analog_waveform_multiplier;
+    // three rows of `v`, and `clk`
+    for _ in 0..3 {
+        state.update(Message::AddVariables(names(&["v"])));
+    }
+    state.update(Message::AddVariables(names(&["clk"])));
+    wait_loaded(&mut state);
+    for row in rows(&state, "v") {
+        assert_eq!(of(row), (None, None, true));
+    }
+    assert_eq!(shown(&state, "clk"), (None, None, false));
+    {
+        let waves = state.user.waves.as_ref().unwrap().inner.as_waves().unwrap();
+        assert_eq!(waves.has_slopes(&var("top.v")), Some(false));
+        assert!(waves.may_get_slopes(&var("top.v")));
+        assert!(!waves.may_get_slopes(&var("top.clk")));
+    }
+    // the second row is switched off, the third is given a height
+    state.update(Message::SetAnalogSettings(second, None));
+    state.update(Message::ItemHeightScalingFactorChange(third, 2.0));
+    let before: Vec<_> = rows(&state, "v").into_iter().map(of).collect();
+    assert_eq!(
+        before,
+        [
+            (None, None, true),
+            (None, None, false),
+            (None, Some(2.0), true)
+        ]
+    );
+
+    // the burst arrives
+    run.rest();
+    follow_to(&mut state, 6 * AS_MS);
+    {
+        let waves = state.user.waves.as_ref().unwrap().inner.as_waves().unwrap();
+        assert_eq!(waves.has_slopes(&var("top.v")), Some(true));
+    }
+    let after: Vec<_> = rows(&state, "v").into_iter().map(of).collect();
+    assert_eq!(
+        after,
+        [
+            (Some(ANALOG_DEFAULT), Some(height), false),
+            (None, None, false),
+            (Some(ANALOG_DEFAULT), Some(2.0), false)
+        ]
+    );
+    assert_eq!(shown(&state, "clk"), (None, None, false));
+    // (added now, it is an analog row at once)
+    state.update(Message::AddVariables(names(&["v"])));
+    let rows = rows(&state, "v");
+    assert_eq!(rows.len(), 4);
+    assert_eq!(of(rows[3]), (Some(ANALOG_DEFAULT), Some(height), false));
+    // and the row is drawn as one: a trace with its scale
+    settle(&mut state);
+    let texts = texts_on_screen(&mut state);
+    assert!(texts.iter().any(|t| t.ends_with(" V")), "{texts:?}");
+}
+
+/// The same when the store is read again instead of followed: the row
+/// added while `v` had only levels is still to be decided after the reload,
+/// and its signal has slopes then.
+#[test]
+fn a_signal_whose_slopes_come_with_a_reload_becomes_an_analog_row() {
+    let _rt = runtime();
+    let run = Growing::new("examples/svcd/ams-burst.svcd", 1);
+    let mut state = load(&run.store);
+    waves_only(&mut state);
+    let height = state.user.config.layout.analog_waveform_multiplier;
+    state.update(Message::AddVariables(names(&["v", "clk"])));
+    wait_loaded(&mut state);
+    assert_eq!(shown(&state, "v"), (None, None, true));
+    assert_eq!(shown(&state, "clk"), (None, None, false));
+    run.rest();
+    state.update(Message::ReloadWaveform(true));
+    let start = Instant::now();
+    while state.waves_fully_loaded() {
+        state.handle_async_messages();
+        state.handle_batch_commands();
+        assert!(start.elapsed() < Duration::from_secs(20), "no reload");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    wait_loaded(&mut state);
+    assert_eq!(max_time(&state), Some(BigInt::from(6 * AS_MS)));
+    assert_eq!(
+        shown(&state, "v"),
+        (Some(ANALOG_DEFAULT), Some(height), false)
+    );
+    assert_eq!(shown(&state, "clk"), (None, None, false));
+}
+
+/// What is on screen at the two ends of the scale of an analog row: the
+/// digits the range shown needs, each bound rounded as a decimal number,
+/// and the unit the store has for the signal.
+#[test]
+fn the_scale_of_an_analog_row_has_its_digits_and_its_unit() {
+    let _rt = runtime();
+    let labels_of = |store: &str, name: &str, height: Option<f32>| {
+        let mut state = load(&example(store));
+        waves_only(&mut state);
+        add_analog(&mut state, name, AnalogRenderStyle::Step);
+        if let Some(height) = height {
+            state.update(Message::ItemHeightScalingFactorChange(
+                MessageTarget::Explicit(VisibleItemIndex(0)),
+                height,
+            ));
+        }
+        settle(&mut state);
+        texts_on_screen(&mut state)
+    };
+    let has = |texts: &[String], label: &str| {
+        assert!(texts.iter().any(|t| t == label), "{label} in {texts:?}");
+    };
+    let has_not = |texts: &[String], label: &str| {
+        assert!(!texts.iter().any(|t| t == label), "{label} in {texts:?}");
+    };
+
+    // `tri` is in volts and its last ramp ends at 10.625 V: 10.63, not the
+    // 10.62 of the binary number rounded to even
+    let tri = labels_of("examples/svcd/ams-tri.svcd", "tri", None);
+    has(&tri, "10.63 V");
+    has(&tri, "0.00 V");
+    has_not(&tri, "10.62");
+    // (in a row too low for two labels: both in one, the unit once)
+    let tri = labels_of("examples/svcd/ams-tri.svcd", "tri", Some(1.0));
+    has(&tri, "[0.00, 10.63] V");
+    // `saw` has no unit (its last tooth runs on to 10): the numbers alone,
+    // which two decimals say exactly
+    let saw = labels_of("examples/svcd/ams-tri.svcd", "saw", None);
+    has(&saw, "10.00");
+    has(&saw, "0.00");
+
+    // the integrator goes from 1 to 1.0000174975: two decimals are "1.00"
+    // twice
+    let integ = labels_of("examples/svcd/ams-integ.svcd", "x", None);
+    has(&integ, "1.000000");
+    has(&integ, "1.000017");
+    has_not(&integ, "1.00");
+
+    // the whole burst run: a ramp left behind runs to -1e9 V, which with
+    // a unit is a prefix and not an exponent; the top is 2.9375 V
+    let burst = labels_of("examples/svcd/ams-burst.svcd", "v", None);
+    has(&burst, "-1.00 GV");
+    has(&burst, "2.94 V");
 }

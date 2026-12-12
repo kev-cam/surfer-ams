@@ -74,6 +74,9 @@ pub enum AnalogDrawingCommands {
         /// Pixel position of last timestamp (end of signal data).
         max_valid_pixel: f32,
         analog_settings: AnalogSettings,
+        /// The physical unit of the signal ("V", "A", ...), if the waveform
+        /// has one for it: the labels of the scale end with it
+        unit: Option<String>,
     },
 }
 #[derive(Clone, PartialEq, Debug)]

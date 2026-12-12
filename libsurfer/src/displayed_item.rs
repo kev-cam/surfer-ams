@@ -202,6 +202,16 @@ pub struct DisplayedVariable {
     /// expanded to show their own subfields.
     #[serde(default)]
     pub unfolded_fields: AHashSet<Vec<String>>,
+    /// True from when the variable is added until the data of its signal
+    /// says how the row is shown when nobody has said (see
+    /// `WaveData::apply_analog_defaults`): the row of a real signal that has
+    /// level + slope events is made an analog one.  A real signal of a store
+    /// that has only levels so far can still get slopes (a run followed from
+    /// its start): its row stays undecided until it does.  It ends at once
+    /// when the user chooses for the row (`Message::SetAnalogSettings`), and
+    /// it is not saved: a row of a saved state is what the state says.
+    #[serde(skip)]
+    pub analog_default_pending: bool,
 }
 
 impl DisplayedVariable {
@@ -368,6 +378,8 @@ impl DisplayedPlaceholder {
             height_scaling_factor: self.height_scaling_factor,
             analog: self.analog,
             unfolded_fields: AHashSet::new(),
+            // (a row that was there before: it keeps what it was)
+            analog_default_pending: false,
         }
     }
 

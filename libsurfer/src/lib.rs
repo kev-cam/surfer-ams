@@ -311,6 +311,29 @@ struct CanvasState {
 
 impl SystemState {
     pub fn update(&mut self, message: Message) -> Option<()> {
+        let result = self.update_message(message);
+        // Whatever the message was (signals that have arrived, a variable
+        // added whose signal was already here, an undo back to a row not
+        // yet decided): rows whose data is first seen now get the default
+        // of such data.
+        self.apply_analog_defaults();
+        result
+    }
+
+    /// See [`WaveData::apply_analog_defaults`]
+    fn apply_analog_defaults(&mut self) {
+        let height = self.user.config.layout.analog_waveform_multiplier;
+        if self
+            .user
+            .waves
+            .as_mut()
+            .is_some_and(|waves| waves.apply_analog_defaults(height))
+        {
+            self.invalidate_draw_commands();
+        }
+    }
+
+    fn update_message(&mut self, message: Message) -> Option<()> {
         if tracing::enabled!(tracing::Level::TRACE)
             && !matches!(message, Message::CommandPromptUpdate { .. })
         {
@@ -1102,6 +1125,8 @@ impl SystemState {
                 // Update settings while preserving existing cache
                 let update = |item: &mut DisplayedItem| {
                     if let DisplayedItem::Variable(var) = item {
+                        // (the user has chosen: no default comes after)
+                        var.analog_default_pending = false;
                         match (&mut var.analog, new_settings) {
                             (Some(s), Some(new)) => s.settings = new,
                             (None, Some(new)) => {

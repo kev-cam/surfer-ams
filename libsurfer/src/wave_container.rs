@@ -651,6 +651,28 @@ impl WaveContainer {
         }
     }
 
+    /// See [`WellenContainer::has_slopes`]: whether the signal of `var` is a
+    /// real one with level + slope events, once its data is here.  `None`
+    /// until then, and for containers that have no such signals.
+    #[must_use]
+    pub fn has_slopes(&self, var: &VariableRef) -> Option<bool> {
+        match self {
+            WaveContainer::Wellen(f) => f.has_slopes(var),
+            WaveContainer::Empty | WaveContainer::Cxxrtl(_) => None,
+        }
+    }
+
+    /// See [`WellenContainer::may_get_slopes`]: whether the signal of `var`,
+    /// without slopes so far, can still come to have them.  Never for the
+    /// other containers.
+    #[must_use]
+    pub fn may_get_slopes(&self, var: &VariableRef) -> bool {
+        match self {
+            WaveContainer::Wellen(f) => f.may_get_slopes(var),
+            WaveContainer::Empty | WaveContainer::Cxxrtl(_) => false,
+        }
+    }
+
     /// See [`WellenContainer::signals_behind_time_table`]: true between the
     /// new time table of a follow and the arrival of the signals it loads
     /// again.  Never for the other containers (nothing is followed in place).

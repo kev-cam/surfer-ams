@@ -27,11 +27,21 @@ Note: The Analog submenu is only shown for waveforms loaded via the wellen backe
 When a variable is switched to analog rendering, Surfer applies a default row-height multiplier from the configuration key `layout.analog_waveform_multiplier` (default: `4`).
 You can still override the row height per item afterwards using the item height controls.
 
+A real signal of a Super-VCD store whose values move between its events (a signal with level + slope events) is added as an analog row (Step, Viewport) of that height: a row of texts cannot show it.
+The slopes are drawn as the lines they are in either style; in Step a level is held until the next event, which is what the store says of it.
+This is decided when the values of the added variable are loaded, and it is only a default: switch it **Off** or to another style as for any row, and a saved state keeps the rows as they were saved.
+Reals of levels only and all other signals are added as before.
+A real signal of a store that has only levels so far (a run followed from its start, where a signal has just its initial level) is a row of texts until its first slope arrives; the row becomes an analog one then, unless you have chosen a style for it, or **Off**, in the meantime.
+
 ### Amplitude Labels
 
 Min and max value labels are displayed at the right edge of the waveform area, showing the current Y-axis range. These update based on the selected scaling mode:
 - In Viewport mode: shows the visible min/max
 - In Global mode: shows the overall signal min/max
+
+The labels have two decimals where that says both bounds exactly. Otherwise they have as many as it takes to read a tenth of the range shown (`1.000000` and `1.000017`, not `1.00` twice), each bound rounded as a decimal number.
+Values of 10000 and more, or below 0.001, are written with an exponent (`6.55e4`).
+Where the waveform has a physical unit for the signal (a Super-VCD store can), the labels end with it, and such values have its SI prefix instead of an exponent (`2.50 μA`, `-1.00 GV`).
 
 ### Anti-Aliasing Behavior
 
@@ -52,6 +62,8 @@ Analog mode works with any translator that produces numeric output:
 Non-numeric values are rendered as highlighted regions rather than plotted points:
 - **X (undefined)**: Red highlighting
 - **Z (high-impedance)**: Yellow highlighting
+
+A span in which a signal was not recorded (a Super-VCD store whose run stopped recording the variable for a while) is not a value: the row is hatched in grey there, with no trace.
 
 ---
 
@@ -85,6 +97,7 @@ Two complementary structures handle analog signals:
 
 Signal values are converted to f64 via translators. Non-finite values get special handling: undefined (X) and high-impedance (Z) are encoded as quiet NaNs with distinguishing payloads (`NAN_UNDEF`, `NAN_HIGHIMP`).
 Infinity is treated like NaN. Range queries always return finite min/max values, with a flag indicating if non-finite values were present.
+A span that was not recorded is a third payload (`NAN_UNRECORDED`), kept apart from the others: a range with such spans and no other non-finite value says so.
 
 ### Analog Cache Architecture
 

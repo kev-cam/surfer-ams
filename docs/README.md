@@ -83,7 +83,7 @@ Commands:
   help    Print this message or the help of the given subcommand(s)
 
 Arguments:
-  [WAVE_FILE]  Waveform file in VCD, FST, or GHW format
+  [WAVE_FILE]  Waveform file in VCD, FST, or GHW format, or a Super-VCD store (a directory)
 
 Options:
   -c, --command-file <COMMAND_FILE>  Path to a file containing SUCL commands to run after a waveform has been loaded.

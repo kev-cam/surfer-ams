@@ -1289,8 +1289,18 @@ impl SystemState {
             &self.user.wanted_timeunit,
             &self.get_time_format(),
         );
+        // (a slope of volts is in V/s)
+        let unit = waves
+            .inner
+            .as_waves()?
+            .physical_unit(var)
+            .filter(|unit| !unit.trim().is_empty());
         Some(crate::tooltips::ramp_tooltip_text(
-            value, level, slope, &began,
+            value,
+            level,
+            slope,
+            &began,
+            unit.as_deref(),
         ))
     }
 

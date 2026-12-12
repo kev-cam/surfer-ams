@@ -633,6 +633,9 @@ impl WaveData {
                 height_scaling_factor: None,
                 analog: None,
                 unfolded_fields: ahash::AHashSet::new(),
+                // (decided when the signal's data is in: see
+                // `apply_analog_defaults`)
+                analog_default_pending: true,
             });
 
             indices.push(self.insert_item(new_variable, Some(target_position), true));
@@ -646,6 +649,65 @@ impl WaveData {
             self.compute_variable_display_names();
         }
         (res, indices)
+    }
+
+    /// How a variable added since is shown when nobody has said: the row of
+    /// a real signal that has level + slope events (`Signal::has_slopes`)
+    /// becomes an analog one, `height` rows high unless a height was given.
+    /// Such a signal moves between its events, which a row of texts cannot
+    /// show.  The style is Step: a slope is drawn as the line it is in either
+    /// style, and a level is held until the next event, which is what the
+    /// store says of it.
+    ///
+    /// It is a default taken from the data and not kept with it.  It is
+    /// decided for each variable added when the data of its signal says
+    /// which it is: signals load after the variable is added, and a signal
+    /// without a single change yet has no data to go by.  A signal with
+    /// slopes is decided then.  One without is decided too, unless it can
+    /// still get them (`WaveContainer::may_get_slopes`: a real signal of a
+    /// store, whose run may be followed from its start, when it has only
+    /// an initial level): that row waits, and becomes an analog one when
+    /// the first slope has arrived.  Nothing else is touched: a plain real
+    /// or a digital signal stays as it is, and so does a row the user has
+    /// chosen for meanwhile, or one that comes from a saved state (see
+    /// `DisplayedVariable::analog_default_pending`).
+    ///
+    /// True when a row was changed.
+    pub fn apply_analog_defaults(&mut self, height: f32) -> bool {
+        let Some(waves) = self.inner.as_waves() else {
+            return false;
+        };
+        let mut changed = false;
+        for item in self.displayed_items.values_mut() {
+            let DisplayedItem::Variable(var) = item else {
+                continue;
+            };
+            if !var.analog_default_pending {
+                continue;
+            }
+            let Some(has_slopes) = waves.has_slopes(&var.variable_ref) else {
+                continue; // not loaded yet
+            };
+            if !has_slopes {
+                // levels so far: for good, or until the slopes come
+                var.analog_default_pending = waves.may_get_slopes(&var.variable_ref);
+                continue;
+            }
+            var.analog_default_pending = false;
+            if var.analog.is_none() {
+                var.analog = Some(crate::displayed_item::AnalogVarState::new(
+                    crate::displayed_item::AnalogSettings {
+                        render_style: crate::displayed_item::AnalogRenderStyle::Step,
+                        y_axis_scale: crate::displayed_item::AnalogYAxisScale::Viewport,
+                    },
+                ));
+                if var.height_scaling_factor.is_none() {
+                    var.height_scaling_factor = Some(height);
+                }
+                changed = true;
+            }
+        }
+        changed
     }
 
     /// Remove a single item, it's legal to call this function with an invalid ID

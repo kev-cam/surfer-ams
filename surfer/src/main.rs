@@ -42,7 +42,13 @@ mod main_impl {
     #[derive(clap::Parser, Default)]
     #[command(version = concat!(env!("CARGO_PKG_VERSION"), " (git: ", env!("VERGEN_GIT_DESCRIBE"), ")"), about)]
     struct Args {
-        /// Waveform file in VCD, FST, or GHW format.
+        // (a store is a directory, and is read on the systems libsvcd is
+        // built for)
+        #[cfg_attr(
+            not(windows),
+            doc = "Waveform file in VCD, FST, or GHW format, or a Super-VCD store (a directory)."
+        )]
+        #[cfg_attr(windows, doc = "Waveform file in VCD, FST, or GHW format.")]
         wave_file: Option<String>,
         /// Path to a file containing SUCL commands to run after a waveform has been loaded.
         /// The commands are the same as those used in the command line interface inside the program.
@@ -331,6 +337,24 @@ mod main_impl {
             let args = Args::parse_from(["surfer", "--script", "C:/tmp/scr.sucl"]);
             let cf = args.command_file().unwrap();
             assert!(cf.ends_with("scr.sucl"));
+        }
+
+        /// What `surfer --help` says can be opened: the file formats, and
+        /// (where they can be read) Super-VCD stores, which are directories
+        #[test]
+        fn help_names_what_can_be_opened() {
+            use clap::CommandFactory;
+            let help = Args::command().render_help().to_string();
+            let line = help
+                .lines()
+                .find(|line| line.contains("[WAVE_FILE]") && !line.starts_with("Usage"))
+                .unwrap_or_else(|| panic!("no line for the argument in:\n{help}"));
+            assert!(line.contains("VCD, FST, or GHW"), "{line}");
+            assert_eq!(
+                line.contains("Super-VCD store (a directory)"),
+                cfg!(not(windows)),
+                "{line}"
+            );
         }
 
         #[test]
