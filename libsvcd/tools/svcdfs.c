@@ -268,10 +268,11 @@ static int fs_open(const char *path, struct fuse_file_info *fi)
     free(store);
     if (!e) return -eno;
     fi->fh = (uint64_t)(uintptr_t)e;
-    /* the page cache holds what was made from the same store; a store that
-     * is being written grows: past the size the kernel was told */
+    /* the page cache holds what was made from the same store.  (A store
+     * that is being written grows: a reader gets as much as the size it
+     * was told, a whole header and the points then.  No direct I/O: readers
+     * map raw files.) */
     fi->keep_cache = 0;
-    fi->direct_io = e->live;
     return 0;
 }
 
