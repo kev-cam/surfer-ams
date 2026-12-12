@@ -6,6 +6,7 @@
  *
  *   svcdfs [-f] MOUNTPOINT        (returns once mounted; -f: stays)
  *   svcdfs -u MOUNTPOINT          (unmount)
+ *   svcdfs --where                (where simulators mount it; shared or private)
  *
  * The mount shows the file system's directories by their absolute paths,
  * read-only, with the raw file X.raw beside each store X.svcd of a SPICE
@@ -20,6 +21,14 @@
  * MiB (default 1024) of raw files no one has open are kept.  The root has
  * a file .svcdfs, which tells a writer that svcdfs is mounted there and
  * what it can do ("svcdfs N", SVCD_SPICE_FS_PROTO).
+ *
+ * Who may read what: the mount shows each directory with its owner and
+ * mode, each symbolic link as one (an absolute target taken through the
+ * mount), and a raw file with its store's owner, readable by those who may
+ * read the store; the kernel checks them (default_permissions).  Where
+ * /etc/fuse.conf has user_allow_other (or as root) the mount is shared
+ * (allow_other), so other users read the raw files of the stores they may
+ * read; else only its owner sees it.  SVCDFS_PRIVATE=1: not shared.
  */
 #define _GNU_SOURCE
 #define FUSE_USE_VERSION 31
@@ -58,10 +67,72 @@ static unsigned long clock_ticks;
 static size_t cache_limit = (size_t)1024 << 20;
 static char *mount_path; /* (not shown in itself) */
 
+static int under(const char *path, const char *top)
+{
+    size_t n = strlen(top);
+    return n && !strncmp(path, top, n) && (path[n] == 0 || path[n] == '/' || !strcmp(top, "/"));
+}
+
+/* the svcdfs mounts there are (other users' too: going through one that
+ * goes through this one would never end), from /proc/self/mountinfo, read
+ * again a second after it was last read */
+static pthread_mutex_t mounts_lock = PTHREAD_MUTEX_INITIALIZER;
+static char **mounts;
+static size_t n_mounts;
+static struct timespec mounts_read;
+
+static void unescape_mi(char *s)
+{
+    char *d = s;
+    for (; *s; ++s, ++d) {
+        if (s[0] == '\\' && s[1] >= '0' && s[1] <= '3' && s[2] >= '0' && s[2] <= '7' &&
+            s[3] >= '0' && s[3] <= '7') {
+            *d = (char)((s[1] - '0') << 6 | (s[2] - '0') << 3 | (s[3] - '0'));
+            s += 3;
+        } else {
+            *d = *s;
+        }
+    }
+    *d = 0;
+}
+
+static void read_mounts(void)
+{
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    if (mounts_read.tv_sec && now.tv_sec - mounts_read.tv_sec < 1) return;
+    FILE *f = fopen("/proc/self/mountinfo", "r");
+    if (!f) return;
+    for (size_t i = 0; i < n_mounts; ++i) free(mounts[i]);
+    n_mounts = 0;
+    char line[8192];
+    while (fgets(line, sizeof line, f)) {
+        char *dash = strstr(line, " - fuse.svcdfs ");
+        if (!dash) continue;
+        char *fld[5], *save = NULL, *p = line;
+        int i;
+        for (i = 0; i < 5; ++i, p = NULL)
+            if (!(fld[i] = strtok_r(p, " ", &save))) break;
+        if (i < 5) continue;
+        unescape_mi(fld[4]);
+        char **m = realloc(mounts, (n_mounts + 1) * sizeof *m);
+        if (!m) break;
+        mounts = m;
+        if ((mounts[n_mounts] = strdup(fld[4]))) ++n_mounts;
+    }
+    fclose(f);
+    mounts_read = now;
+}
+
 static int is_mount(const char *path)
 {
-    size_t n = mount_path ? strlen(mount_path) : 0;
-    return n && !strncmp(path, mount_path, n) && (path[n] == 0 || path[n] == '/');
+    if (mount_path && under(path, mount_path)) return 1;
+    pthread_mutex_lock(&mounts_lock);
+    read_mounts();
+    int r = 0;
+    for (size_t i = 0; i < n_mounts && !r; ++i) r = under(path, mounts[i]);
+    pthread_mutex_unlock(&mounts_lock);
+    return r;
 }
 
 /* path (in the mount) of a raw file: the store's path, or NULL.  A real
@@ -196,6 +267,39 @@ static void *fs_init(struct fuse_conn_info *conn, struct fuse_config *cfg)
     return NULL;
 }
 
+/* the permission bits of a raw file: a class may read it if it may list
+ * and enter the store and read its manifest (as the store's files say:
+ * the kernel checks them, default_permissions).  Owner and group are the
+ * store's; where the manifest's differ, only what both give everyone. */
+static mode_t raw_mode(const struct stat *sd, const struct stat *sm)
+{
+    mode_t m = 0;
+    if (sd->st_uid == sm->st_uid && sd->st_gid == sm->st_gid) {
+        for (int sh = 0; sh <= 6; sh += 3)
+            if ((sd->st_mode >> sh & 5) == 5 && (sm->st_mode >> sh & 4)) m |= (mode_t)4 << sh;
+    } else if ((sd->st_mode & 5) == 5 && (sm->st_mode & 4)) {
+        m = 0444;
+    }
+    return m;
+}
+
+/* what a symbolic link in the mirror points at: an absolute target is
+ * taken through the mount too (so the kernel checks every directory on the
+ * way, as it would outside); n: the buffer's size */
+static int mirror_link(const char *path, char *buf, size_t n)
+{
+    char t[4096];
+    ssize_t k = readlink(path, t, sizeof t - 1);
+    if (k < 0) return -errno;
+    t[k] = 0;
+    int w;
+    if (t[0] == '/' && !is_mount(t))
+        w = snprintf(buf, n, "%s%s", mount_path, t);
+    else
+        w = snprintf(buf, n, "%s", t);
+    return w < 0 || (size_t)w >= n ? -ENAMETOOLONG : w;
+}
+
 static int fs_getattr(const char *path, struct stat *st, struct fuse_file_info *fi)
 {
     (void)fi;
@@ -211,29 +315,56 @@ static int fs_getattr(const char *path, struct stat *st, struct fuse_file_info *
     if (is_mount(path)) return -ENOENT;
     char *store = store_of(path);
     if (store) {
+        /* the store a directory of its own (not a link to one elsewhere,
+         * whose directories the kernel would not check) */
+        struct stat sd, sm;
+        if (lstat(store, &sd) < 0 || !S_ISDIR(sd.st_mode)) {
+            free(store);
+            return -ENOENT;
+        }
         int eno = 0;
         ent *e = get(store, 0, &eno);
-        struct stat sb;
-        if (e && manifest_stat(store, &sb) == 0) {
-            st->st_mode = S_IFREG | 0444;
+        if (e && manifest_stat(store, &sm) == 0) {
+            st->st_mode = S_IFREG | raw_mode(&sd, &sm);
+            st->st_uid = sd.st_uid;
+            st->st_gid = sd.st_gid;
             st->st_nlink = 1;
             st->st_size = (off_t)e->len;
-            st->st_mtim = sb.st_mtim;
-            st->st_ctim = sb.st_mtim;
-            st->st_atim = sb.st_mtim;
+            st->st_mtim = sm.st_mtim;
+            st->st_ctim = sm.st_mtim;
+            st->st_atim = sm.st_mtim;
         }
         free(store);
         return e ? 0 : -eno;
     }
     struct stat sb;
-    if (stat(path, &sb) < 0) return -errno;
-    if (!S_ISDIR(sb.st_mode)) return -ENOENT;
-    st->st_mode = S_IFDIR | 0555;
-    st->st_nlink = 2;
+    if (lstat(path, &sb) < 0) return -errno;
+    st->st_uid = sb.st_uid;
+    st->st_gid = sb.st_gid;
     st->st_mtim = sb.st_mtim;
     st->st_ctim = sb.st_ctim;
     st->st_atim = sb.st_atim;
+    if (S_ISLNK(sb.st_mode)) {
+        char t[4096];
+        int n = mirror_link(path, t, sizeof t);
+        if (n < 0) return n;
+        st->st_mode = S_IFLNK | 0777;
+        st->st_nlink = 1;
+        st->st_size = n;
+        return 0;
+    }
+    if (!S_ISDIR(sb.st_mode)) return -ENOENT;
+    /* the directory's own bits, read-only (sticky and set-id dropped) */
+    st->st_mode = S_IFDIR | (sb.st_mode & 0555);
+    st->st_nlink = 2;
     return 0;
+}
+
+static int fs_readlink(const char *path, char *buf, size_t size)
+{
+    if (is_mount(path)) return -ENOENT;
+    int n = mirror_link(path, buf, size);
+    return n < 0 ? n : 0;
 }
 
 static int fs_readdir(const char *path, void *buf, fuse_fill_dir_t fill, off_t off,
@@ -256,7 +387,20 @@ static int fs_readdir(const char *path, void *buf, fuse_fill_dir_t fill, off_t o
             (int)sizeof full)
             continue;
         struct stat sb;
-        if (is_mount(full) || stat(full, &sb) < 0 || !S_ISDIR(sb.st_mode)) continue;
+        if (is_mount(full) || lstat(full, &sb) < 0) continue;
+        if (S_ISLNK(sb.st_mode)) {
+            /* a link to a directory (one to a file shows nothing here; nor
+             * one into an svcdfs mount, which stat would follow into this
+             * one or another: a writer's raw link is shown from its store) */
+            char t[4096];
+            ssize_t k = readlink(full, t, sizeof t - 1);
+            if (k <= 0) continue;
+            t[k] = 0;
+            if (t[0] == '/' && is_mount(t)) continue;
+            if (stat(full, &sb) == 0 && S_ISDIR(sb.st_mode)) fill(buf, de->d_name, NULL, 0, 0);
+            continue;
+        }
+        if (!S_ISDIR(sb.st_mode)) continue;
         size_t n = strlen(de->d_name);
         if (n > 5 && !strcmp(de->d_name + n - 5, ".svcd")) {
             if (!svcd_spice_is_run(full)) continue;
@@ -337,6 +481,7 @@ static int fs_release(const char *path, struct fuse_file_info *fi)
 static const struct fuse_operations ops = {
     .init = fs_init,
     .getattr = fs_getattr,
+    .readlink = fs_readlink,
     .readdir = fs_readdir,
     .open = fs_open,
     .read = fs_read,
@@ -354,8 +499,15 @@ int main(int argc, char **argv)
             execlp("fusermount3", "fusermount3", "-u", argv[i + 1], (char *)NULL);
             perror("svcdfs: fusermount3");
             return 1;
+        } else if (!strcmp(argv[i], "--where")) {
+            /* where a simulator mounts it, and whether other users read
+             * the raw files there */
+            char w[4096];
+            if (svcd_spice_fs_mount(w, sizeof w) < 0) return 1;
+            printf("%s %s\n", w, svcd_spice_fs_shared() ? "shared" : "private");
+            return 0;
         } else if (!strcmp(argv[i], "-h") || !strcmp(argv[i], "--help")) {
-            printf("usage: svcdfs [-f] MOUNTPOINT | svcdfs -u MOUNTPOINT\n");
+            printf("usage: svcdfs [-f] MOUNTPOINT | svcdfs -u MOUNTPOINT | svcdfs --where\n");
             return 0;
         } else if (!mnt) {
             mnt = argv[i];
@@ -375,7 +527,15 @@ int main(int argc, char **argv)
     snprintf(marker, sizeof marker, "svcdfs %d\n", tp && *tp ? atoi(tp) : SVCD_SPICE_FS_PROTO);
     const char *c = getenv("SVCDFS_CACHE");
     if (c && atol(c) > 0) cache_limit = (size_t)atol(c) << 20;
-    char *fargv[] = {argv[0], (char *)mnt, "-o", "ro,fsname=svcdfs,subtype=svcdfs,auto_unmount",
+    /* Other users read raw files too where fuse.conf lets a user's mount
+     * be shared (user_allow_other; root may anyway): allow_other, with the
+     * kernel checking the owners and modes svcdfs reports, which are the
+     * files' own (default_permissions, on in either case).
+     * SVCDFS_PRIVATE=1: not shared (svcd_spice_fs_shared). */
+    int shared = svcd_spice_fs_shared();
+    char *fargv[] = {argv[0], (char *)mnt, "-o",
+                     shared ? "ro,fsname=svcdfs,subtype=svcdfs,auto_unmount,default_permissions,allow_other"
+                            : "ro,fsname=svcdfs,subtype=svcdfs,auto_unmount,default_permissions",
                      fg ? "-f" : NULL, NULL};
     int fargc = fg ? 5 : 4;
     /* As fuse_main(), declaring the oldest libfuse 3 that has the

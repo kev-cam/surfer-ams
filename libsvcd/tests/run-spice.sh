@@ -93,7 +93,7 @@ else
     else
         bad "round trip, raw file a link into svcdfs (mounted on demand)"; cat "$W/link.out"
     fi
-    if [ "$(cat "$W/mnt/.svcdfs")" = "svcdfs 4" ]; then ok "the older svcdfs replaced"; else bad "the older svcdfs replaced: $(cat "$W/mnt/.svcdfs")"; fi
+    if [ "$(cat "$W/mnt/.svcdfs")" = "svcdfs $(sed -n "s/^#define SVCD_SPICE_FS_PROTO \([0-9]*\).*/\1/p" "$here/include/svcd_spice.h")" ]; then ok "the older svcdfs replaced"; else bad "the older svcdfs replaced: $(cat "$W/mnt/.svcdfs")"; fi
     # a run in a directory named X.raw: the directory is a directory
     mkdir -p "$W/dir.raw"
     if "$rt" "$W/dir.raw" link "$W/dir.raw/run.raw" >"$W/dirraw.out" 2>&1 &&
@@ -133,6 +133,41 @@ else
     # the store gone: the link dangles
     rm -rf "${W:?}/link/run.svcd"
     if [ ! -e "$W/link/run.raw" ]; then ok "a store removed takes its raw file"; else bad "a store removed takes its raw file"; fi
+fi
+
+# shared with other users (allow_other), as root of a user namespace with
+# subordinate ids: tests/svcdfs-share.sh
+if [ -x "$SVCDFS" ] && [ -w /dev/fuse ] && command -v setpriv >/dev/null 2>&1 &&
+   unshare --user --map-root-user --map-auto --mount true 2>/dev/null &&
+   unshare --user --map-root-user --map-auto --mount sh -c 'setpriv --reuid=1000 --regid=1000 --clear-groups true' 2>/dev/null; then
+    S=$(mktemp -d /tmp/svcdfs-share.XXXXXX)
+    unshare --user --map-root-user --map-auto --mount sh "$here/tests/svcdfs-share.sh" "$S" "$B" >"$W/share.out" 2>&1
+    cat "$W/share.out"
+    n=$(grep -c '^FAIL' "$W/share.out")
+    grep -q '^ok' "$W/share.out" || n=$((n + 1))
+    fails=$((fails + n))
+    rm -rf "${S:?}"
+else
+    echo "skip svcdfs shared with other users (no user namespaces with subordinate ids)"
+fi
+# where a simulator mounts svcdfs: /tmp/svcdfs-UID if it is shared (not if
+# someone else's is there), else the user's own place
+if [ -x "$SVCDFS" ]; then
+    printf 'user_allow_other\n' >"$W/fuse.conf"
+    sh_where=$(env -u SVCDFS_MOUNT SVCDFS_FUSE_CONF="$W/fuse.conf" HOME="$W/home" XDG_RUNTIME_DIR= "$SVCDFS" --where)
+    pr_where=$(env -u SVCDFS_MOUNT SVCDFS_FUSE_CONF="$W/fuse.conf" SVCDFS_PRIVATE=1 HOME="$W/home" XDG_RUNTIME_DIR= "$SVCDFS" --where)
+    no_where=$(env -u SVCDFS_MOUNT SVCDFS_FUSE_CONF=/nonexistent HOME="$W/home" XDG_RUNTIME_DIR= "$SVCDFS" --where)
+    t=/tmp/svcdfs-$(id -u)
+    if [ "$sh_where" = "$t shared" ] || { [ -e "$t" ] && [ ! -O "$t" ] && [ "$sh_where" = "$W/home/.cache/svcd/rawfs shared" ]; }; then
+        ok "shared: mounted at $t"
+    else
+        bad "shared: mounted at $t: $sh_where"
+    fi
+    if [ "$pr_where" = "$W/home/.cache/svcd/rawfs private" ] && [ "$no_where" = "$W/home/.cache/svcd/rawfs private" ]; then
+        ok "not shared (fuse.conf, SVCDFS_PRIVATE=1): the user's own place"
+    else
+        bad "not shared: the user's own place: $pr_where / $no_where"
+    fi
 fi
 
 if [ "$fails" -eq 0 ]; then echo "run-spice: all passed"; else echo "run-spice: $fails failed"; exit 1; fi

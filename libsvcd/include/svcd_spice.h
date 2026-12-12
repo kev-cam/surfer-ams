@@ -42,12 +42,13 @@ extern "C" {
  * with as many of the spaces after it as it needs: "%POINTS%" gives
  * "2000", "%POINTS%        " (a field of 16) "2000" and 12 spaces */
 #define SVCD_SPICE_POINTS "%POINTS%"
-/* What svcdfs's root file .svcdfs says ("svcdfs 4\n"): what it can do.  2:
+/* What svcdfs's root file .svcdfs says ("svcdfs 5\n"): what it can do.  2:
  * the raw files of runs that are going on or were killed; 3: those can be
- * mapped (no direct I/O); 4: a directory named X.raw is a directory.  A
- * writer that finds an older svcdfs mounted mounts its own
- * (svcd_spice_link_raw). */
-#define SVCD_SPICE_FS_PROTO 4
+ * mapped (no direct I/O); 4: a directory named X.raw is a directory; 5:
+ * files' own owners and modes, checked by the kernel, and shared with other
+ * users where fuse.conf allows it.  A writer that finds an older svcdfs
+ * mounted mounts its own (svcd_spice_link_raw). */
+#define SVCD_SPICE_FS_PROTO 5
 /* What the store's INFO section starts with */
 #define SVCD_SPICE_INFO "svcd-spice-raw 1\n"
 
@@ -100,9 +101,15 @@ int svcd_spice_raw_mem(const char *dir, char **buf, size_t *len, int *live, char
 /* Whether the store dir is a SPICE run (svcd_spice_open's) */
 int svcd_spice_is_run(const char *dir);
 
-/* The mount point of svcdfs: $SVCDFS_MOUNT, else $XDG_RUNTIME_DIR/svcdfs,
- * else $HOME/.cache/svcd/rawfs.  Into buf; 0 or -1. */
+/* The mount point of svcdfs: $SVCDFS_MOUNT; else, if it is shared
+ * (svcd_spice_fs_shared), /tmp/svcdfs-UID (where other users can reach
+ * it; not if it is someone else's); else $XDG_RUNTIME_DIR/svcdfs, else
+ * $HOME/.cache/svcd/rawfs.  Into buf; 0 or -1. */
 int svcd_spice_fs_mount(char *buf, size_t n);
+/* Whether this user's svcdfs is shared with other users (allow_other: root,
+ * or user_allow_other in /etc/fuse.conf; not with SVCDFS_PRIVATE=1).  They
+ * read the raw files of the stores they may read, no others. */
+int svcd_spice_fs_shared(void);
 /* raw (a path) made to be the raw file of the store dir: a symbolic link
  * to it in svcdfs, svcdfs mounted first if it is not; with
  * $SVCD_RAW=file, or where svcdfs cannot be had, the file itself.

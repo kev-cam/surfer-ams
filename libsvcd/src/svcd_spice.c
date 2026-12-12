@@ -453,10 +453,106 @@ int svcd_spice_raw(const char *dir, FILE *f, char *err, size_t errlen)
 /*----------------------------------------------------------------------
  * The raw file where the simulator would have written it
  */
+/* whether a user's svcdfs is shared with other users: /etc/fuse.conf
+ * ($SVCDFS_FUSE_CONF, for tests: it only decides what is asked for; fusermount3
+ * reads the real one) has user_allow_other, or root; not SVCDFS_PRIVATE=1 */
+int svcd_spice_fs_shared(void)
+{
+    const char *priv = getenv("SVCDFS_PRIVATE");
+    if (priv && *priv && strcmp(priv, "0")) return 0;
+    if (geteuid() == 0) return 1;
+    const char *conf = getenv("SVCDFS_FUSE_CONF");
+    FILE *f = fopen(conf && *conf ? conf : "/etc/fuse.conf", "r");
+    if (!f) return 0;
+    char line[512];
+    int yes = 0;
+    while (fgets(line, sizeof line, f)) {
+        char *p = line;
+        while (*p == ' ' || *p == '\t') ++p;
+        size_t k = strlen("user_allow_other");
+        if (!strncmp(p, "user_allow_other", k) && strchr(" \t\r\n", p[k])) yes = 1;
+    }
+    fclose(f);
+    return yes;
+}
+
+/* /proc/self/mountinfo's mount point field, unescaped (\040 and so on) */
+static void unescape_mi(char *s)
+{
+    char *d = s;
+    for (; *s; ++s, ++d) {
+        if (s[0] == '\\' && s[1] >= '0' && s[1] <= '3' && s[2] >= '0' && s[2] <= '7' &&
+            s[3] >= '0' && s[3] <= '7') {
+            *d = (char)((s[1] - '0') << 6 | (s[2] - '0') << 3 | (s[3] - '0'));
+            s += 3;
+        } else {
+            *d = *s;
+        }
+    }
+    *d = 0;
+}
+
+/* what is mounted at mnt (a full path): 0 nothing, 1 this user's svcdfs
+ * (the kernel's user_id, which a file system cannot make up), -1 anything
+ * else */
+static int mount_at(const char *mnt)
+{
+    FILE *f = fopen("/proc/self/mountinfo", "r");
+    if (!f) return -1;
+    char line[8192];
+    int r = 0;
+    char uid[32];
+    snprintf(uid, sizeof uid, "user_id=%u", (unsigned)getuid());
+    while (fgets(line, sizeof line, f)) {
+        /* id parent maj:min root mountpoint opts [optional...] - fstype source superopts */
+        char *fld[5], *save = NULL, *p = line;
+        int i;
+        for (i = 0; i < 5; ++i, p = NULL)
+            if (!(fld[i] = strtok_r(p, " ", &save))) break;
+        if (i < 5) continue;
+        char *rest = save;
+        unescape_mi(fld[4]);
+        if (strcmp(fld[4], mnt)) continue;
+        char *dash = rest ? strstr(rest, " - ") : NULL;
+        if (!dash) { r = -1; continue; }
+        char fstype[64] = "", src[256] = "", opts[1024] = "";
+        if (sscanf(dash + 3, "%63s %255s %1023s", fstype, src, opts) < 3) { r = -1; continue; }
+        int ours = !strcmp(fstype, "fuse.svcdfs");
+        if (ours) {
+            ours = 0;
+            for (char *o = strtok_r(opts, ",", &save); o; o = strtok_r(NULL, ",", &save))
+                if (!strcmp(o, uid)) ours = 1;
+        }
+        /* (the last mount at a place is the one seen) */
+        r = ours ? 1 : -1;
+    }
+    fclose(f);
+    return r;
+}
+
+/* the shared place /tmp/svcdfs-UID usable: made if missing; a directory of
+ * this user's that no one else can write, or this user's svcdfs mounted
+ * there (else someone else's: not used) */
+static int shared_dir(char *buf, size_t n)
+{
+    if (snprintf(buf, n, "/tmp/svcdfs-%u", (unsigned)getuid()) >= (int)n) return -1;
+    int m = mount_at(buf);
+    if (m == 1) return 0;
+    if (m < 0) return -1;
+    struct stat sb;
+    if (lstat(buf, &sb) < 0) {
+        if (errno != ENOENT || mkdir(buf, 0755) < 0) return -1;
+        if (chmod(buf, 0755) < 0 || lstat(buf, &sb) < 0) return -1;
+    }
+    if (!S_ISDIR(sb.st_mode) || sb.st_uid != getuid() || (sb.st_mode & 022)) return -1;
+    return 0;
+}
+
 int svcd_spice_fs_mount(char *buf, size_t n)
 {
     const char *m = getenv("SVCDFS_MOUNT");
     if (m && *m) return snprintf(buf, n, "%s", m) < (int)n ? 0 : -1;
+    if (svcd_spice_fs_shared() && shared_dir(buf, n) == 0) return 0;
     const char *x = getenv("XDG_RUNTIME_DIR");
     struct stat sb;
     if (x && *x && stat(x, &sb) == 0 && S_ISDIR(sb.st_mode))
@@ -468,13 +564,19 @@ int svcd_spice_fs_mount(char *buf, size_t n)
 
 /* Whether svcdfs is mounted at mnt: 0 no, 1 one older than
  * SVCD_SPICE_FS_PROTO, 2 yes (the marker file svcdfs keeps at its root
- * says which) */
+ * says which), -1 something else is mounted there (another user's, say:
+ * not to be used or unmounted) */
 static int fs_mounted(const char *mnt)
 {
+    char *full = realpath(mnt, NULL);
+    int at = full ? mount_at(full) : 0;
+    free(full);
+    if (at < 0) return -1;
+    if (at == 0) return 0;
     char p[4096], buf[64] = "";
     if (snprintf(p, sizeof p, "%s/.svcdfs", mnt) >= (int)sizeof p) return 0;
     int fd = open(p, O_RDONLY | O_CLOEXEC);
-    if (fd < 0) return 0;
+    if (fd < 0) return 1;
     ssize_t n = read(fd, buf, sizeof buf - 1);
     close(fd);
     int proto = 0;
@@ -514,8 +616,13 @@ static int fs_ensure(const char *mnt)
     if (mkdirs(mnt) < 0) return -1;
     char lock[4096];
     if (snprintf(lock, sizeof lock, "%s.lock", mnt) >= (int)sizeof lock) return -1;
-    int fd = open(lock, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    int fd = open(lock, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
     if (fd < 0) return -1;
+    struct stat lb;
+    if (fstat(fd, &lb) < 0 || lb.st_uid != getuid()) {
+        close(fd);
+        return -1;
+    }
     int r = -1;
     if (flock(fd, LOCK_EX) == 0) {
         int m = fs_mounted(mnt);
