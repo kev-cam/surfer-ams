@@ -7,14 +7,24 @@ CFLAGS ?= -O2 -g
 # the same bits
 CFLAGS += -Wall -Wextra -fPIC -Iinclude -Isrc -ffp-contract=off
 PREFIX ?= /usr/local
-SRCS = src/svcd_util.c src/svcd_cache.c src/svcd_ctl.c src/svcd_writer.c src/svcd_reader.c src/svcd_vlt.c src/svcd_nvc.c src/svcd_nvcw.c src/svcd_ring.c src/svcd_index.c
+SRCS = src/svcd_util.c src/svcd_cache.c src/svcd_ctl.c src/svcd_writer.c src/svcd_reader.c src/svcd_vlt.c src/svcd_nvc.c src/svcd_nvcw.c src/svcd_spice.c src/svcd_ring.c src/svcd_index.c
 OBJS = $(SRCS:src/%.c=build/%.o)
 
 CTL_TESTS = build/ctl_writer build/ctl_lease build/ctl_close_race
 
-all: build/libsvcd.a build/libsvcd.so build/svcd
+# svcdfs (FUSE): built where libfuse 3's headers are (the user's libfuse
+# fork's tree by default), linked with the system's libfuse3
+FUSE_INC ?= /usr/local/src/libfuse/include
+FUSE_CFG ?= /usr/local/src/libfuse/build
+FUSE_LIB ?= -l:libfuse3.so.4
+SVCDFS = $(if $(wildcard $(FUSE_INC)/fuse.h),build/svcdfs)
 
-build/%.o: src/%.c include/svcd.h include/svcd_vlt.h include/svcd_ring.h include/svcd_nvc.h include/svcd_nvcw.h include/svcd_index.h src/svcd_internal.h
+all: build/libsvcd.a build/libsvcd.so build/svcd $(SVCDFS)
+
+build/svcdfs: tools/svcdfs.c build/libsvcd.a include/svcd_spice.h
+	$(CC) $(CFLAGS) -pthread -I$(FUSE_INC) -I$(FUSE_CFG) -o $@ $< build/libsvcd.a $(FUSE_LIB)
+
+build/%.o: src/%.c include/svcd.h include/svcd_vlt.h include/svcd_ring.h include/svcd_nvc.h include/svcd_nvcw.h include/svcd_spice.h include/svcd_index.h src/svcd_internal.h
 	@mkdir -p build
 	$(CC) $(CFLAGS) -c -o $@ $<
 
@@ -24,7 +34,7 @@ build/libsvcd.a: $(OBJS)
 build/libsvcd.so: $(OBJS)
 	$(CC) -shared -o $@ $^
 
-build/svcd: tools/svcd.c build/libsvcd.a include/svcd.h include/svcd_vlt.h include/svcd_nvc.h include/svcd_index.h
+build/svcd: tools/svcd.c build/libsvcd.a include/svcd.h include/svcd_vlt.h include/svcd_nvc.h include/svcd_index.h include/svcd_spice.h
 	$(CC) $(CFLAGS) -o $@ $< build/libsvcd.a
 
 # Control channel test helpers (tests/run-ctl.sh builds its own copies)
@@ -48,15 +58,19 @@ build/ams_gen: tests/ams_gen.c build/libsvcd.a include/svcd.h include/svcd_nvc.h
 	$(CC) $(CFLAGS) -ffp-contract=off -o $@ $< build/libsvcd.a
 
 # The store layer of format 2 (tests/run-ams.sh)
+build/spice_rt: tests/spice_rt.c build/libsvcd.a include/svcd.h include/svcd_nvc.h include/svcd_spice.h
+	$(CC) $(CFLAGS) -o $@ $< build/libsvcd.a -lm
+
 build/store2: tests/store2.c build/libsvcd.a include/svcd.h
 	$(CC) $(CFLAGS) -o $@ $< build/libsvcd.a
 
-test: all $(CTL_TESTS) build/nvc_parts build/ams_gen build/eval_vectors build/eval_vectors_2limb build/store2
+test: all $(CTL_TESTS) build/nvc_parts build/ams_gen build/eval_vectors build/eval_vectors_2limb build/store2 build/spice_rt
 	tests/run-ctl.sh
 	tests/run-vlt-ctl.sh
 	tests/run-live.sh
 	tests/run-cache.sh
 	tests/run-ams.sh
+	tests/run-spice.sh
 	tests/run-compat.sh
 	tests/run-index.sh
 	tests/run-verilator.sh

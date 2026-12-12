@@ -7,6 +7,7 @@
 #include "svcd_vlt.h"
 #include "svcd_nvc.h"
 #include "svcd_index.h"
+#include "svcd_spice.h"
 
 #include <dirent.h>
 #include <errno.h>
@@ -26,6 +27,7 @@ static int usage(void)
             "       svcd cache STORE       (map every segment through the cache; the open one)\n"
             "       svcd export-vcd STORE [-o FILE]  (-o needed for an nvc store)\n"
             "       svcd export-events STORE [-o FILE] [--reals] [--parts]  (lossless text, exact times)\n"
+            "       svcd export-raw STORE [-o FILE]  (the SPICE3 raw file of a SPICE run's store)\n"
             "       svcd eval STORE TIME [GLOB...] [--from-start]  (real variables at TIME, e.g. 15ns)\n"
             "       svcd reindex [--clear] PATH...  (every store under the paths)\n"
             "       svcd find                 (runs, newest first; -n N, default 50)\n"
@@ -1903,6 +1905,25 @@ int main(int argc, char **argv)
                     fprintf(stderr, "svcd: cannot write %s\n", out ? out : "the output");
                     rc = 1;
                 }
+            }
+        }
+    } else if (!strcmp(cmd, "export-raw")) {
+        const char *out = NULL;
+        for (int i = 3; i < argc; ++i)
+            if (!strcmp(argv[i], "-o") && i + 1 < argc) out = argv[++i];
+            else { svcd_store_close(s); return usage(); }
+        FILE *f = out ? fopen(out, "wb") : stdout;
+        if (!f) {
+            fprintf(stderr, "svcd: cannot write %s\n", out);
+            rc = 1;
+        } else {
+            if (svcd_spice_raw(dir, f, err, sizeof err)) {
+                say(err);
+                rc = 1;
+            }
+            if ((out ? fclose(f) : fflush(f)) != 0 && !rc) {
+                fprintf(stderr, "svcd: cannot write %s\n", out ? out : "the output");
+                rc = 1;
             }
         }
     } else if (!strcmp(cmd, "eval")) {

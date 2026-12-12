@@ -1,0 +1,101 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# A SPICE run as a store (svcd_spice.h): tests/spice_rt.c writes a
+# transient run and reads back the raw file the simulator would have
+# written, byte for byte, and the straight line between two points; then
+# the raw file where the simulator would have put it: written as a file
+# (SVCD_RAW=file), not at all (SVCD_RAW=none), and -- where FUSE can be
+# had -- a symbolic link into svcdfs, mounted on demand, that follows the
+# store when it is written again.  `svcd export-raw` gives the same bytes.
+#
+# tests/run-spice.sh [WORK]   (without WORK: a directory of its own, removed)
+set -u
+here=$(cd "$(dirname "$0")/.." && pwd)
+if [ $# -ge 1 ]; then W=$1; own=; else W=$(mktemp -d); own=1; fi
+mkdir -p "$W"; W=$(cd "$W" && pwd)
+B=${SVCD_BUILD:-$here/build}
+svcd=$B/svcd
+rt=$B/spice_rt
+[ -x "$rt" ] && [ -x "$svcd" ] || { echo "run-spice: build first (smak build/svcd build/spice_rt)" >&2; exit 2; }
+unset SVCD_INDEX SVCD_SEGMENT SVCD_INTERVAL SVCD_CACHE SVCD_CTL SVCD_PAUSE SVCD_RECORD SVCD_DEFER SVCD_ZSTD SVCD_NOFORK SVCD_SAVERS SVCD_SYNC SVCD_RAW
+export SVCD_CACHE_DIR=$W/shm
+export SVCDFS_MOUNT=$W/mnt SVCDFS=$B/svcdfs
+fails=0
+ok() { echo "ok   $1"; }
+bad() { echo "FAIL $1"; fails=$((fails + 1)); }
+done_() {
+    [ -x "$SVCDFS" ] && grep -q " $W/mnt " /proc/self/mountinfo 2>/dev/null && "$SVCDFS" -u "$W/mnt"
+    [ -n "$own" ] && rm -rf "${W:?}"
+}
+trap done_ EXIT
+rm -rf "${W:?}/file" "${W:?}/none" "${W:?}/link" "${W:?}/shm"
+
+# the raw file written as a file
+mkdir -p "$W/file"
+if SVCD_RAW=file "$rt" "$W/file" link "$W/file/run.raw" >"$W/file.out" 2>&1 &&
+   grep -q ': file, identical' "$W/file.out" && [ -f "$W/file/run.raw" ] && [ ! -L "$W/file/run.raw" ]; then
+    ok "round trip, raw file written as a file"
+else
+    bad "round trip, raw file written as a file"; cat "$W/file.out"
+fi
+if "$svcd" export-raw "$W/file/run.svcd" -o "$W/file/export.raw" && cmp -s "$W/file/export.raw" "$W/file/run.raw"; then
+    ok "svcd export-raw"
+else
+    bad "svcd export-raw"
+fi
+if "$svcd" check "$W/file/run.svcd" >/dev/null 2>&1; then ok "svcd check"; else bad "svcd check"; fi
+if ! "$svcd" export-raw "$here/tests/golden/does-not-exist.svcd" >/dev/null 2>&1; then
+    ok "export-raw of no store fails"
+else
+    bad "export-raw of no store fails"
+fi
+
+# no raw file at all
+mkdir -p "$W/none"
+if SVCD_RAW=none "$rt" "$W/none" link "$W/none/run.raw" >"$W/none.out" 2>&1; then
+    bad "SVCD_RAW=none leaves no raw file"; cat "$W/none.out"
+elif [ ! -e "$W/none/run.raw" ] && [ ! -L "$W/none/run.raw" ]; then
+    ok "SVCD_RAW=none leaves no raw file"
+else
+    bad "SVCD_RAW=none leaves no raw file"
+fi
+
+# a link into svcdfs
+if [ ! -x "$SVCDFS" ] || [ ! -w /dev/fuse ] || ! command -v fusermount3 >/dev/null 2>&1; then
+    echo "skip svcdfs (no build/svcdfs, /dev/fuse or fusermount3)"
+else
+    mkdir -p "$W/link"
+    if "$rt" "$W/link" link "$W/link/run.raw" >"$W/link.out" 2>&1 &&
+       grep -q ': link, identical' "$W/link.out" && [ -L "$W/link/run.raw" ] && ! grep -q warning "$W/link.out"; then
+        ok "round trip, raw file a link into svcdfs (mounted on demand)"
+    else
+        bad "round trip, raw file a link into svcdfs (mounted on demand)"; cat "$W/link.out"
+    fi
+    case $(readlink "$W/link/run.raw") in
+        "$W/mnt$W/link/run.raw") ok "the link names the store's path in the mount" ;;
+        *) bad "the link names the store's path in the mount: $(readlink "$W/link/run.raw")" ;;
+    esac
+    # written again with the mount up: the raw file follows the new store
+    rm -rf "${W:?}/link/run.svcd"
+    SVCD_RAW=file "$rt" "$W/link" >/dev/null 2>&1
+    "$svcd" export-raw "$W/link/run.svcd" -o "$W/link/export.raw"
+    if cmp -s "$W/link/export.raw" "$W/link/run.raw"; then
+        ok "the raw file follows a store written again"
+    else
+        bad "the raw file follows a store written again"
+    fi
+    # what is not a SPICE run's store has no raw file; the mount is not in itself
+    mkdir -p "$W/link/plain.svcd"
+    if [ ! -e "$W/mnt$W/link/plain.raw" ] && [ ! -e "$W/mnt$W/mnt" ] &&
+       ls "$W/mnt$W/link" | grep -qx run.raw && ! ls "$W/mnt$W/link" | grep -q plain; then
+        ok "only SPICE runs' stores show, the mount does not"
+    else
+        bad "only SPICE runs' stores show, the mount does not"
+    fi
+    if ! sh -c ": > '$W/mnt$W/link/x.raw'" 2>/dev/null; then ok "read-only"; else bad "read-only"; fi
+    # the store gone: the link dangles
+    rm -rf "${W:?}/link/run.svcd"
+    if [ ! -e "$W/link/run.raw" ]; then ok "a store removed takes its raw file"; else bad "a store removed takes its raw file"; fi
+fi
+
+if [ "$fails" -eq 0 ]; then echo "run-spice: all passed"; else echo "run-spice: $fails failed"; exit 1; fi

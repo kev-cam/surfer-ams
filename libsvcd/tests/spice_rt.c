@@ -1,0 +1,167 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later
+ * SPDX-FileCopyrightText: 2026 D. Kevin Cameron
+ *
+ * svcd_spice round trip: a transient run written as a store gives back the
+ * raw file the simulator would have written, byte for byte; between two
+ * points the store is the straight line between them.
+ *
+ *   spice_rt DIR            write DIR/run.svcd, compare its raw file
+ *   spice_rt DIR link RAW   also svcd_spice_link_raw(DIR/run.svcd, RAW),
+ *                           and compare RAW (read through whatever it is)
+ */
+#define _GNU_SOURCE
+#include "svcd.h"
+#include "svcd_nvc.h"
+#include "svcd_spice.h"
+
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define NV 5
+#define NP 2000
+
+static void die(const char *what)
+{
+    fprintf(stderr, "spice_rt: %s\n", what);
+    exit(1);
+}
+
+static const char *const names[NV] = {"time", "v(out)", "v(in)", "i(vdd)", "v(flat)"};
+static const char *const units[NV] = {"s", "V", "V", "A", "V"};
+
+static const char header[] = "Title: spice_rt\n"
+                             "Date: Thu Jan  1 00:00:00 1970\n"
+                             "Plotname: Transient Analysis\n"
+                             "Flags: real\n"
+                             "No. Variables: 5\n"
+                             "No. Points: " SVCD_SPICE_POINTS "        \n"
+                             "Variables:\n"
+                             "\t0\ttime\ttime\n"
+                             "\t1\tv(out)\tvoltage\n"
+                             "\t2\tv(in)\tvoltage\n"
+                             "\t3\ti(vdd)\tcurrent\n"
+                             "\t4\tv(flat)\tvoltage\n"
+                             "Binary:\n";
+
+/* the points: uneven steps, two closer than the store unit (1 as here), a
+ * step of the input, flat spans, and a second run of a sweep from 1600 */
+static void point(int k, double *v)
+{
+    double t = k * 1e-9 + (k % 7) * 1.3e-11;
+    if (k == 500) t = 500e-9 + 4e-19; /* within an attosecond of the last */
+    if (k == 499) t = 500e-9;
+    if (k >= 1600) t = (k - 1600) * 1e-9; /* the next run of a sweep: from 0 again */
+    v[0] = t;
+    v[1] = sin(2 * M_PI * 1e6 * t) * (k < 1500 ? 1.0 : 0.5);
+    v[2] = k < 1000 ? 0.0 : 1.8; /* a level, a step, a level */
+    v[3] = -1e-3 * v[1] + 1e-6 * k;
+    v[4] = 0.9; /* never changes */
+}
+
+static svcd_nvc_event vout;
+static int found;
+static void on_event(void *user, const svcd_nvc_event *ev)
+{
+    (void)user;
+    if (ev->var == 1) {
+        vout = *ev;
+        found = 1;
+    }
+}
+
+int main(int argc, char **argv)
+{
+    if (argc < 2) die("usage: spice_rt DIR [link RAW]");
+    char store[4096], err[512] = "";
+    snprintf(store, sizeof store, "%s/run.svcd", argv[1]);
+
+    svcd_spice_opts o = {header, NV, names, units, "tran1", 3e-6};
+    svcd_spice *s = svcd_spice_open(store, &o, err, sizeof err);
+    if (!s) die(err);
+
+    /* the raw file the simulator would have written */
+    char *raw;
+    size_t rawlen;
+    FILE *want = open_memstream(&raw, &rawlen);
+    char hdr[sizeof header + 32];
+    {
+        const char *m = strstr(header, SVCD_SPICE_POINTS);
+        /* the count in the field of the marker and the 8 spaces after it */
+        snprintf(hdr, sizeof hdr, "%.*s%-16d%s", (int)(m - header), header, NP,
+                 m + strlen(SVCD_SPICE_POINTS) + 8);
+        fputs(hdr, want);
+    }
+    double v[NV];
+    for (int k = 0; k < NP; ++k) {
+        point(k, v);
+        fwrite(v, sizeof(double), NV, want);
+        if (svcd_spice_point(s, v)) die("svcd_spice_point");
+    }
+    fclose(want);
+    if (svcd_spice_points(s) != NP) die("svcd_spice_points");
+    if (svcd_spice_close(s, err, sizeof err)) die(err);
+    if (!svcd_spice_is_run(store)) die("not seen as a SPICE run");
+
+    char *got;
+    size_t gotlen;
+    if (svcd_spice_raw_mem(store, &got, &gotlen, err, sizeof err)) die(err);
+    if (gotlen != rawlen || memcmp(got, raw, rawlen)) {
+        size_t i = 0;
+        while (i < gotlen && i < rawlen && got[i] == raw[i]) ++i;
+        fprintf(stderr, "spice_rt: raw file differs at byte %zu (%zu vs %zu bytes)\n", i, gotlen,
+                rawlen);
+        return 1;
+    }
+    printf("raw: %zu bytes, %d points, identical\n", gotlen, NP);
+
+    /* between points 10 and 11: the straight line (by the store's times) */
+    {
+        svcd_store *st = svcd_store_open(store, err, sizeof err);
+        if (!st) die(err);
+        double a[NV], b[NV];
+        point(10, a);
+        point(11, b);
+        /* a third of the way, in attoseconds */
+        uint64_t ta = (uint64_t)(a[0] * 1e18 + 0.5), tb = (uint64_t)(b[0] * 1e18 + 0.5);
+        uint64_t tm = ta + (tb - ta) / 3;
+        svcd_time t;
+        svcd_time_set(&t, tm, 0, -18);
+        found = 0;
+        if (svcd_nvc_reals_at(st, &t, NULL, 0, on_event, NULL, err, sizeof err) < 0) die(err);
+        int checked = 0;
+        if (found) {
+            const double f = (double)(tm - ta) / (double)(tb - ta);
+            const double line = a[1] + (b[1] - a[1]) * f;
+            const double at = svcd_analog_eval(vout.level, vout.slope,
+                                               (vout.flags & SVCD_NVC_EV_SLOPE) != 0, &t,
+                                               &vout.t_event);
+            if (fabs(at - line) > 1e-12 * (fabs(line) + 1e-3)) {
+                fprintf(stderr, "spice_rt: v(out) between points %.17g, the line %.17g\n", at,
+                        line);
+                return 1;
+            }
+            checked = 1;
+        }
+        if (!checked) die("v(out) not found between points");
+        svcd_store_close(st);
+        printf("between points: on the line\n");
+    }
+
+    if (argc >= 4 && !strcmp(argv[2], "link")) {
+        const char *how = NULL;
+        if (svcd_spice_link_raw(store, argv[3], &how, err, sizeof err)) die(err);
+        FILE *f = fopen(argv[3], "rb");
+        if (!f) die("cannot read the linked raw file");
+        char *back = (char *)malloc(rawlen + 1);
+        size_t n = fread(back, 1, rawlen + 1, f);
+        fclose(f);
+        if (n != rawlen || memcmp(back, raw, rawlen)) die("the linked raw file differs");
+        printf("%s: %s, identical\n", argv[3], how);
+        free(back);
+    }
+    free(raw);
+    free(got);
+    return 0;
+}
