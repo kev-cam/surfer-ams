@@ -64,11 +64,29 @@ static int is_mount(const char *path)
     return n && !strncmp(path, mount_path, n) && (path[n] == 0 || path[n] == '/');
 }
 
-/* path (in the mount) of a raw file: the store's path, or NULL */
+/* path (in the mount) of a raw file: the store's path, or NULL.  A real
+ * directory named X.raw is a directory (a run's directory can be named so:
+ * vamos's tests) */
 static char *store_of(const char *path)
 {
     size_t n = strlen(path);
     if (n < 5 || strcmp(path + n - 4, ".raw")) return NULL;
+    /* (lstat: X.raw is mostly a writer's link into this mount, which stat
+     * would follow back into svcdfs and wait for itself.  A link elsewhere
+     * is followed.) */
+    struct stat sb;
+    if (lstat(path, &sb) == 0) {
+        if (S_ISLNK(sb.st_mode)) {
+            char t[4096];
+            ssize_t k = readlink(path, t, sizeof t - 1);
+            if (k > 0) {
+                t[k] = 0;
+                if (!(t[0] == '/' && is_mount(t)) && stat(path, &sb) == 0 && S_ISDIR(sb.st_mode)) return NULL;
+            }
+        } else if (S_ISDIR(sb.st_mode)) {
+            return NULL;
+        }
+    }
     char *s = (char *)malloc(n + 2);
     if (!s) return NULL;
     memcpy(s, path, n - 4);

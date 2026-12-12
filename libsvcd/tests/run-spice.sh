@@ -93,7 +93,15 @@ else
     else
         bad "round trip, raw file a link into svcdfs (mounted on demand)"; cat "$W/link.out"
     fi
-    if [ "$(cat "$W/mnt/.svcdfs")" = "svcdfs 3" ]; then ok "the older svcdfs replaced"; else bad "the older svcdfs replaced: $(cat "$W/mnt/.svcdfs")"; fi
+    if [ "$(cat "$W/mnt/.svcdfs")" = "svcdfs 4" ]; then ok "the older svcdfs replaced"; else bad "the older svcdfs replaced: $(cat "$W/mnt/.svcdfs")"; fi
+    # a run in a directory named X.raw: the directory is a directory
+    mkdir -p "$W/dir.raw"
+    if "$rt" "$W/dir.raw" link "$W/dir.raw/run.raw" >"$W/dirraw.out" 2>&1 &&
+       grep -q ': link, identical' "$W/dirraw.out"; then
+        ok "a raw file in a directory named *.raw"
+    else
+        bad "a raw file in a directory named *.raw: $(tail -3 "$W/dirraw.out")"
+    fi
     case $(readlink "$W/link/run.raw") in
         "$W/mnt$W/link/run.raw") ok "the link names the store's path in the mount" ;;
         *) bad "the link names the store's path in the mount: $(readlink "$W/link/run.raw")" ;;
