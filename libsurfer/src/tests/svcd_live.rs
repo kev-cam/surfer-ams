@@ -3394,3 +3394,138 @@ fn the_scale_of_an_analog_row_has_its_digits_and_its_unit() {
     has(&burst, "-1.00 GV");
     has(&burst, "2.94 V");
 }
+
+/// Handles messages until `done` holds (or fails the test after 10 s)
+fn pump_until(state: &mut SystemState, what: &str, done: impl Fn(&SystemState) -> bool) {
+    let start = Instant::now();
+    while !done(state) {
+        state.handle_async_messages();
+        state.handle_batch_commands();
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "{what}: timed out"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// Handles messages for a while, for checking that nothing happens
+fn pump_for(state: &mut SystemState, how_long: Duration) {
+    let start = Instant::now();
+    while start.elapsed() < how_long {
+        state.handle_async_messages();
+        state.handle_batch_commands();
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// A store whose run seals a segment, or ends, is followed in place by
+/// default: no dialog, though files are reloaded only when the user says
+/// so; the new part is added to what was shown, which is not loaded again
+#[test]
+fn a_store_whose_run_seals_more_is_followed_without_asking() {
+    let _rt = runtime();
+    let run = Growing::new("examples/svcd/ams-tri.svcd", 3);
+    let mut state = load(&run.store);
+    assert_eq!(state.autoreload_files(), crate::config::AutoLoad::Ask);
+    assert!(state.follow_live_stores());
+    assert_eq!(max_time(&state), Some(BigInt::from(22 * PS_US)));
+    let cache_generation = state.user.waves.as_ref().unwrap().cache_generation;
+
+    run.rest();
+    state.update(Message::SvcdSealed);
+    assert!(state.user.show_reload_suggestion.is_none(), "no dialog");
+    pump_until(&mut state, "follow", |s| {
+        s.waves_fully_loaded() && max_time(s) == Some(BigInt::from(50 * PS_US))
+    });
+    assert!(state.user.show_reload_suggestion.is_none(), "no dialog");
+    // followed, not reloaded: the list of variables was not rebuilt
+    assert_eq!(
+        state.user.waves.as_ref().unwrap().cache_generation,
+        cache_generation
+    );
+}
+
+/// The segment a run is still writing grew: followed in place by default
+#[test]
+fn a_store_whose_open_segment_grows_is_followed_without_asking() {
+    let _rt = runtime();
+    let run = Growing::new("examples/svcd/ams-tri.svcd", 3);
+    let mut state = load(&run.store);
+    run.rest();
+    state.update(Message::SvcdTailGrew);
+    pump_until(&mut state, "follow", |s| {
+        s.waves_fully_loaded() && max_time(s) == Some(BigInt::from(50 * PS_US))
+    });
+    assert!(state.user.show_reload_suggestion.is_none(), "no dialog");
+}
+
+/// With `follow_live_stores = false` a growing store is a changed file
+/// again: the open segment's growth is not followed, and a sealed segment
+/// asks (`autoreload_files = "Ask"`, the default)
+#[test]
+fn without_following_a_growing_store_is_a_changed_file() {
+    let _rt = runtime();
+    let run = Growing::new("examples/svcd/ams-tri.svcd", 3);
+    let mut state = load(&run.store);
+    state.user.config.follow_live_stores = false;
+    assert!(!state.follow_live_stores());
+    run.rest();
+
+    state.update(Message::SvcdTailGrew);
+    pump_for(&mut state, Duration::from_millis(300));
+    assert_eq!(max_time(&state), Some(BigInt::from(22 * PS_US)));
+    assert!(state.user.show_reload_suggestion.is_none());
+
+    state.update(Message::SvcdSealed);
+    assert!(state.user.show_reload_suggestion.is_some(), "asks");
+    pump_for(&mut state, Duration::from_millis(300));
+    assert_eq!(max_time(&state), Some(BigInt::from(22 * PS_US)));
+}
+
+/// A plain file that changes still asks by default (the setting is about
+/// stores only)
+#[test]
+fn a_changed_file_still_asks() {
+    let _rt = runtime();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("counter.vcd");
+    std::fs::copy(example("examples/counter.vcd"), &path).unwrap();
+    let mut state = load(&path);
+    assert!(state.follow_live_stores());
+    state.update(Message::SuggestReloadWaveform);
+    assert!(state.user.show_reload_suggestion.is_some(), "asks");
+}
+
+/// A seal while Surfer is still loading the store (as when it is started
+/// on a run that seals at once) is followed after the load, not asked about
+#[test]
+fn a_seal_during_the_load_is_followed_after_it() {
+    let _rt = runtime();
+    let run = Growing::new("examples/svcd/ams-tri.svcd", 3);
+    let mut state = SystemState::new_default_config()
+        .unwrap()
+        .with_params(StartupParams {
+            waves: Some(WaveSource::File(
+                Utf8PathBuf::from_path_buf(run.store.clone()).unwrap(),
+            )),
+            ..Default::default()
+        });
+    // (the store is not on screen yet)
+    assert!(
+        state
+            .user
+            .waves
+            .as_ref()
+            .is_none_or(|w| !w.inner.body_loaded())
+    );
+    run.rest();
+    state.update(Message::SvcdSealed);
+    assert!(state.user.show_reload_suggestion.is_none(), "no dialog");
+    pump_until(&mut state, "load and follow", |s| {
+        s.user.waves.is_some()
+            && s.waves_fully_loaded()
+            && max_time(s) == Some(BigInt::from(50 * PS_US))
+    });
+    assert!(state.user.show_reload_suggestion.is_none(), "no dialog");
+}

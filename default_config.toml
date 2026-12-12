@@ -4,6 +4,7 @@ snap_distance = 6
 theme = ""
 undo_stack_size = 50
 autoreload_files = "Ask"
+follow_live_stores = true
 autoload_sibling_state_files = "Ask"
 live_session_restore = "Ask"
 animation_time = 0.1

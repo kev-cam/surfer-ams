@@ -1700,6 +1700,32 @@ impl SystemState {
                     self.user.show_reload_suggestion = Some(ReloadWaveformDialog::default());
                 }
             },
+            Message::SvcdSealed => {
+                // The run sealed a segment (or ended): followed in place, what
+                // is shown stays and the rest is added; a store that a new run
+                // replaced is loaded again (`SvcdUpdated(None)`).  Before the
+                // store is on screen (a seal while Surfer starts), after the
+                // load.
+                #[cfg(all(not(windows), not(target_arch = "wasm32")))]
+                let followed = self.follow_live_stores() && {
+                    let loading = self
+                        .user
+                        .waves
+                        .as_ref()
+                        .is_none_or(|w| !w.inner.body_loaded());
+                    if loading {
+                        self.svcd_follow_pending = true;
+                        true
+                    } else {
+                        self.svcd_follow()
+                    }
+                };
+                #[cfg(not(all(not(windows), not(target_arch = "wasm32"))))]
+                let followed = false;
+                if !followed {
+                    self.update(Message::SuggestReloadWaveform)?;
+                }
+            }
             Message::SvcdTailGrew => {
                 #[cfg(all(not(windows), not(target_arch = "wasm32")))]
                 self.svcd_live_retry();
@@ -1708,9 +1734,10 @@ impl SystemState {
                 #[cfg(not(all(not(windows), not(target_arch = "wasm32"))))]
                 let we_run = false;
                 // (not while a load is still going; a run Surfer set going
-                // is followed in place whatever the autoreload setting)
+                // is followed in place whatever the settings, and any run
+                // unless following live stores is switched off)
                 if self.progress_tracker.is_none() {
-                    if we_run {
+                    if we_run || self.follow_live_stores() {
                         self.svcd_follow();
                     } else if self.autoreload_files() == AutoLoad::Always && !self.svcd_follow() {
                         self.update(Message::ReloadWaveform(true))?;

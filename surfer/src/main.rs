@@ -208,7 +208,8 @@ mod main_impl {
                 // A Super-VCD store is a directory; its manifest gets a line
                 // for every sealed segment, so a running simulation shows up
                 // as changes to that file.
-                let path = if path.is_dir() && path.join("schema").is_file() {
+                let store = path.is_dir() && path.join("schema").is_file();
+                let path = if store {
                     // and the segment it is still writing grows in between
                     let sender = sender.clone();
                     libsurfer::file_watcher::follow_svcd_tail(path.clone().into(), move || {
@@ -223,7 +224,12 @@ mod main_impl {
                     path
                 };
                 FileWatcher::new(&path, move || {
-                    if let Err(e) = sender.send(Message::SuggestReloadWaveform) {
+                    let msg = if store {
+                        Message::SvcdSealed
+                    } else {
+                        Message::SuggestReloadWaveform
+                    };
+                    if let Err(e) = sender.send(msg) {
                         error!("Message ReloadWaveform did not send:\n{e}");
                     }
                     // Force refresh UI to process messages. Otherwise, it is

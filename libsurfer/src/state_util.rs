@@ -183,6 +183,12 @@ impl SystemState {
     }
 
     #[inline]
+    /// Whether a Super-VCD store on screen is followed in place as its run
+    /// adds to it (without asking, whatever `autoreload_files` says)
+    pub fn follow_live_stores(&self) -> bool {
+        self.user.config.follow_live_stores()
+    }
+
     pub fn autoreload_files(&self) -> AutoLoad {
         self.user
             .autoreload_files

@@ -247,10 +247,17 @@ pub enum Message {
     #[serde(skip)]
     SuggestReloadWaveform,
     /// The segment a running simulation is still writing into the
-    /// Super-VCD store on screen has grown: reloaded if files are reloaded
-    /// without asking (a new segment asks with `SuggestReloadWaveform`).
+    /// Super-VCD store on screen has grown: followed in place (unless
+    /// `follow_live_stores` is off; then reloaded only if files are reloaded
+    /// without asking).
     #[serde(skip)]
     SvcdTailGrew,
+    /// The Super-VCD store on screen has a new segment (its manifest
+    /// changed: a seal, or the end of the run): followed in place, or after
+    /// the load if the store is still loading; with `follow_live_stores`
+    /// off, a changed file (`SuggestReloadWaveform`).
+    #[serde(skip)]
+    SvcdSealed,
     /// A newer snapshot of the Super-VCD store on screen, taken in place;
     /// `None` if a new run has replaced the store (it is loaded again).
     #[cfg(all(not(windows), not(target_arch = "wasm32")))]

@@ -172,6 +172,11 @@ pub struct SurferConfig {
     pub undo_stack_size: usize,
     /// Reload changed waves
     autoreload_files: AutoLoad,
+    /// Follow a Super-VCD store on screen in place while its run adds to
+    /// it, whatever `autoreload_files` says (that setting is for files that
+    /// change; a growing run only gains what comes after what is shown)
+    #[serde(default = "follow_live_stores_default")]
+    pub(crate) follow_live_stores: bool,
     /// Load state file
     autoload_sibling_state_files: AutoLoad,
     /// Restore the control state and view of a live Super-VCD run that an
@@ -213,6 +218,11 @@ impl SurferConfig {
     #[must_use]
     pub fn autoreload_files(&self) -> AutoLoad {
         self.autoreload_files
+    }
+
+    #[must_use]
+    pub fn follow_live_stores(&self) -> bool {
+        self.follow_live_stores
     }
 
     #[must_use]
@@ -1321,6 +1331,10 @@ where
 {
     let buf = String::deserialize(deserializer)?;
     SurferTheme::new(Some(buf)).map_err(de::Error::custom)
+}
+
+fn follow_live_stores_default() -> bool {
+    true
 }
 
 fn deserialize_non_negative_f32<'de, D>(deserializer: D) -> Result<f32, D::Error>
