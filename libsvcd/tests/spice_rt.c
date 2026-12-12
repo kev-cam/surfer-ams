@@ -66,6 +66,40 @@ static void point(int k, double *v)
     v[4] = 0.9; /* never changes */
 }
 
+/* The raw file of the first n points */
+static void raw_of(int n, char **raw, size_t *rawlen)
+{
+    FILE *want = open_memstream(raw, rawlen);
+    const char *m = strstr(header, SVCD_SPICE_POINTS);
+    fprintf(want, "%.*s%-16d%s", (int)(m - header), header, n, m + strlen(SVCD_SPICE_POINTS) + 8);
+    double v[NV];
+    for (int k = 0; k < n; ++k) {
+        point(k, v);
+        fwrite(v, sizeof(double), NV, want);
+    }
+    fclose(want);
+}
+
+/* A run that ends before its first point (a co-simulation stopped before the
+ * .tran start): a store, and a raw file with no points */
+static void empty(const char *dir)
+{
+    char store[4096], err[512] = "";
+    snprintf(store, sizeof store, "%s/empty.svcd", dir);
+    svcd_spice_opts o = {header, NV, names, units, "tran1", 3e-6, 0, NULL};
+    svcd_spice *s = svcd_spice_open(store, &o, err, sizeof err);
+    if (!s) die(err);
+    if (svcd_spice_close(s, err, sizeof err)) die(err);
+    char *raw, *got;
+    size_t rawlen, gotlen;
+    raw_of(0, &raw, &rawlen);
+    if (svcd_spice_raw_mem(store, &got, &gotlen, NULL, err, sizeof err)) die(err);
+    if (gotlen != rawlen || memcmp(got, raw, rawlen)) die("the empty run's raw file differs");
+    printf("empty: %zu bytes, no points, identical\n", gotlen);
+    free(raw);
+    free(got);
+}
+
 static svcd_nvc_event vout;
 static int found;
 static void on_event(void *user, const svcd_nvc_event *ev)
@@ -121,20 +155,6 @@ static void sweep(const char *dir)
     /* an axis that is not a variable */
     o.axis = 3;
     if (svcd_spice_open(store, &o, err, sizeof err)) die("an axis past the variables opened");
-}
-
-/* The raw file of the first n points */
-static void raw_of(int n, char **raw, size_t *rawlen)
-{
-    FILE *want = open_memstream(raw, rawlen);
-    const char *m = strstr(header, SVCD_SPICE_POINTS);
-    fprintf(want, "%.*s%-16d%s", (int)(m - header), header, n, m + strlen(SVCD_SPICE_POINTS) + 8);
-    double v[NV];
-    for (int k = 0; k < n; ++k) {
-        point(k, v);
-        fwrite(v, sizeof(double), NV, want);
-    }
-    fclose(want);
 }
 
 static int killed(const char *dir, const char *rawpath)
@@ -257,6 +277,7 @@ int main(int argc, char **argv)
     }
 
     sweep(argv[1]);
+    empty(argv[1]);
 
     if (argc >= 4 && !strcmp(argv[2], "link")) {
         const char *how = NULL;

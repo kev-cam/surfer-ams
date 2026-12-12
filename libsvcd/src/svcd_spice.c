@@ -157,7 +157,11 @@ svcd_spice *svcd_spice_open(const char *dir, const svcd_spice_opts *o, char *err
     }
     return s;
 bad:
-    if (s->w) svcd_nvcw_close(s->w, NULL, NULL, 0);
+    if (s->w) {
+        svcd_time zero;
+        svcd_time_set(&zero, 0, 0, s->exp);
+        svcd_nvcw_close(s->w, &zero, NULL, 0);
+    }
     free(s->dir);
     free(s->var);
     free(s->prev);
@@ -239,7 +243,8 @@ int svcd_spice_close(svcd_spice *s, char *err, size_t errlen)
         r = fail(err, errlen, "svcd_spice: the last point");
     svcd_time end;
     svcd_time_set(&end, s->tick, 0, s->exp);
-    if (svcd_nvcw_close(s->w, s->written ? &end : NULL, err, errlen) < 0) r = -1;
+    /* (no point: the run ends at 0) */
+    if (svcd_nvcw_close(s->w, &end, err, errlen) < 0) r = -1;
     if (r == 0 && s->raw) {
         FILE *f = fopen(s->raw, "wb");
         if (!f) {

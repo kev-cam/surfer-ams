@@ -34,10 +34,11 @@ rm -rf "${W:?}/file" "${W:?}/none" "${W:?}/link" "${W:?}/shm"
 mkdir -p "$W/file"
 if SVCD_RAW=file "$rt" "$W/file" link "$W/file/run.raw" >"$W/file.out" 2>&1 &&
    grep -q ': file, identical' "$W/file.out" && grep -q '^sweep: .*identical' "$W/file.out" &&
+   grep -q '^empty: .*identical' "$W/file.out" &&
    [ -f "$W/file/run.raw" ] && [ ! -L "$W/file/run.raw" ]; then
-    ok "round trip, raw file written as a file; a sweep (time second)"
+    ok "round trip, raw file written as a file; a sweep (time second); no points"
 else
-    bad "round trip, raw file written as a file; a sweep (time second)"; cat "$W/file.out"
+    bad "round trip, raw file written as a file; a sweep (time second); no points"; cat "$W/file.out"
 fi
 if "$svcd" export-raw "$W/file/run.svcd" -o "$W/file/export.raw" && cmp -s "$W/file/export.raw" "$W/file/run.raw"; then
     ok "svcd export-raw"
