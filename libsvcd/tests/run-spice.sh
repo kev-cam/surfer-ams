@@ -51,6 +51,23 @@ else
     bad "export-raw of no store fails"
 fi
 
+# the same under AddressSanitizer (where the compiler has it): the raw
+# file is made from the store's own memory
+asan=$W/spice_rt_asan
+if ${CC:-cc} -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -I"$here/include" -I"$here/src" \
+       -ffp-contract=off -o "$asan" "$here/tests/spice_rt.c" "$here/src/svcd_util.c" "$here/src/svcd_cache.c" \
+       "$here/src/svcd_ctl.c" "$here/src/svcd_writer.c" "$here/src/svcd_reader.c" "$here/src/svcd_nvc.c" \
+       "$here/src/svcd_nvcw.c" "$here/src/svcd_spice.c" "$here/src/svcd_index.c" -lm -ldl 2>/dev/null; then
+    rm -rf "${W:?}/asan"; mkdir -p "$W/asan"
+    if SVCD_NOFORK=1 SVCD_RAW=file "$asan" "$W/asan" link "$W/asan/run.raw" >"$W/asan.out" 2>&1; then
+        ok "round trip under AddressSanitizer"
+    else
+        bad "round trip under AddressSanitizer"; grep -m3 'ERROR\|SUMMARY\|spice_rt' "$W/asan.out"
+    fi
+else
+    echo "skip AddressSanitizer (the compiler has none)"
+fi
+
 # no raw file at all
 mkdir -p "$W/none"
 if SVCD_RAW=none "$rt" "$W/none" link "$W/none/run.raw" >"$W/none.out" 2>&1; then

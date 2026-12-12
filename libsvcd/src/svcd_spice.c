@@ -354,8 +354,9 @@ int svcd_spice_raw_mem(const char *dir, char **out, size_t *outlen, char *err, s
     svcd_nvc_sink k = {rows_time, rows_value, rows_event, &r};
     int rc = r.cur ? svcd_nvc_xreplay(st, NULL, 0, &k, err, errlen) : -1;
     rows_flush(&r);
-    svcd_store_close(st);
+    /* (the store stays open: text is in its schema) */
     if (rc < 0 || r.oom) {
+        svcd_store_close(st);
         free(r.cur);
         free(r.buf);
         return rc < 0 ? -1 : fail(err, errlen, "out of memory");
@@ -376,6 +377,7 @@ int svcd_spice_raw_mem(const char *dir, char **out, size_t *outlen, char *err, s
     const size_t total = before + (mark ? width : 0) + after + r.len;
     char *b = (char *)malloc(total ? total : 1);
     if (!b) {
+        svcd_store_close(st);
         free(r.cur);
         free(r.buf);
         return fail(err, errlen, "out of memory");
@@ -390,6 +392,7 @@ int svcd_spice_raw_mem(const char *dir, char **out, size_t *outlen, char *err, s
         at += after;
     }
     if (r.len) memcpy(b + at, r.buf, r.len);
+    svcd_store_close(st);
     free(r.cur);
     free(r.buf);
     *out = b;
