@@ -17,7 +17,7 @@
  *
  *   s = svcd_spice_open(dir, &o, err, sizeof err);   (o: header, variables)
  *   for each accepted point:
- *       svcd_spice_point(s, values);   (values[0]: the axis, time in s)
+ *       svcd_spice_point(s, values);   (values[o.axis]: time in s)
  *   svcd_spice_close(s, err, sizeof err);
  *   svcd_spice_link_raw(dir, raw, err, sizeof err);  (raw: "tran1.raw")
  *
@@ -50,18 +50,20 @@ typedef struct svcd_spice_opts {
      * "Binary:\n" included, with SVCD_SPICE_POINTS where the number of
      * points goes.  Real data only, one double per variable per point. */
     const char *header;
-    size_t nvars;             /* variables, the axis (time) first */
+    size_t nvars;             /* variables, as in the raw file */
     const char *const *names; /* as in the header ("time", "v(out)") */
     const char *const *units; /* physical units ("s", "V", "A"), NULL or
                                  entries NULL: none */
     const char *scope;        /* the scope the variables are in ("tran1") */
     double t_stop;            /* the run's end, s: picks the store unit (the
                                  finest of as .. s it fits); 0: 1 fs */
+    size_t axis;              /* which variable is time (0 unless a sweep's
+                                 parameters come first) */
 } svcd_spice_opts;
 
 svcd_spice *svcd_spice_open(const char *dir, const svcd_spice_opts *o, char *err,
                             size_t errlen);
-/* One accepted point: values[0] the axis (time in s), then the others.
+/* One accepted point: the variables' values, values[axis] the time in s.
  * The store's time goes on: a point no later than the one before is
  * written one store unit after it, and a point earlier than it (the next
  * run of a sweep, from 0 again) starts a stretch of store time after it;

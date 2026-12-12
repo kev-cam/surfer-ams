@@ -71,13 +71,59 @@ static void on_event(void *user, const svcd_nvc_event *ev)
     }
 }
 
+/* A sweep as VACASK writes it: the sweep's parameter first, time second,
+ * the second run from 0 again with another value of the parameter */
+static void sweep(const char *dir)
+{
+    static const char sh[] = "Title: sweep\n"
+                             "Date: x\n"
+                             "Plotname: Transient Analysis\n"
+                             "Flags: real\n"
+                             "No. Variables: 3\n"
+                             "No. Points: " SVCD_SPICE_POINTS "\n"
+                             "Variables:\n"
+                             "\t0\tscale\tnotype\n"
+                             "\t1\ttime\tnotype\n"
+                             "\t2\t1\tnotype\n"
+                             "Binary:\n";
+    static const char *const sn[3] = {"scale", "time", "1"};
+    char store[4096], err[512] = "";
+    snprintf(store, sizeof store, "%s/sweep.svcd", dir);
+    svcd_spice_opts o = {sh, 3, sn, NULL, "tran1", 0, 1};
+    svcd_spice *s = svcd_spice_open(store, &o, err, sizeof err);
+    if (!s) die(err);
+    char *raw;
+    size_t rawlen;
+    FILE *want = open_memstream(&raw, &rawlen);
+    const char *m = strstr(sh, SVCD_SPICE_POINTS);
+    fprintf(want, "%.*s%d%s", (int)(m - sh), sh, 2 * 300, m + strlen(SVCD_SPICE_POINTS));
+    for (int run = 0; run < 2; ++run)
+        for (int k = 0; k < 300; ++k) {
+            double v[3] = {run ? 2.0 : 1.0, k * 1e-6, (run ? 2.0 : 1.0) * sin(k * 0.05)};
+            fwrite(v, sizeof(double), 3, want);
+            if (svcd_spice_point(s, v)) die("svcd_spice_point (sweep)");
+        }
+    fclose(want);
+    if (svcd_spice_close(s, err, sizeof err)) die(err);
+    char *got;
+    size_t gotlen;
+    if (svcd_spice_raw_mem(store, &got, &gotlen, err, sizeof err)) die(err);
+    if (gotlen != rawlen || memcmp(got, raw, rawlen)) die("the sweep's raw file differs");
+    printf("sweep: %zu bytes, identical\n", gotlen);
+    free(raw);
+    free(got);
+    /* an axis that is not a variable */
+    o.axis = 3;
+    if (svcd_spice_open(store, &o, err, sizeof err)) die("an axis past the variables opened");
+}
+
 int main(int argc, char **argv)
 {
     if (argc < 2) die("usage: spice_rt DIR [link RAW]");
     char store[4096], err[512] = "";
     snprintf(store, sizeof store, "%s/run.svcd", argv[1]);
 
-    svcd_spice_opts o = {header, NV, names, units, "tran1", 3e-6};
+    svcd_spice_opts o = {header, NV, names, units, "tran1", 3e-6, 0};
     svcd_spice *s = svcd_spice_open(store, &o, err, sizeof err);
     if (!s) die(err);
 
@@ -148,6 +194,8 @@ int main(int argc, char **argv)
         svcd_store_close(st);
         printf("between points: on the line\n");
     }
+
+    sweep(argv[1]);
 
     if (argc >= 4 && !strcmp(argv[2], "link")) {
         const char *how = NULL;

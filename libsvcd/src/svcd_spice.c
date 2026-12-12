@@ -43,7 +43,7 @@ static int fail(char *err, size_t errlen, const char *fmt, ...)
  */
 struct svcd_spice {
     svcd_nvcw *w;
-    size_t n;
+    size_t n, axis;
     int *var;            /* the nvcw variable of each raw variable */
     double *prev;        /* the point given last, not written yet */
     double *level;       /* the last event written per variable */
@@ -95,6 +95,10 @@ svcd_spice *svcd_spice_open(const char *dir, const svcd_spice_opts *o, char *err
         fail(err, errlen, "svcd_spice_open: a header and at least the axis");
         return NULL;
     }
+    if (o->axis >= o->nvars) {
+        fail(err, errlen, "svcd_spice_open: the axis is not one of the variables");
+        return NULL;
+    }
     if (!strstr(o->header, SVCD_SPICE_POINTS)) {
         fail(err, errlen, "svcd_spice_open: the header has no %s", SVCD_SPICE_POINTS);
         return NULL;
@@ -119,6 +123,7 @@ svcd_spice *svcd_spice_open(const char *dir, const svcd_spice_opts *o, char *err
     }
     snprintf(info, infolen, "%s%s", SVCD_SPICE_INFO, o->header);
     s->n = o->nvars;
+    s->axis = o->axis;
     s->exp = exp;
     s->var = (int *)calloc(s->n, sizeof *s->var);
     s->prev = (double *)calloc(s->n, sizeof *s->prev);
@@ -164,13 +169,15 @@ static int point_time(svcd_spice *s, double t, svcd_time *out)
 static int write_point(svcd_spice *s, const double *p, const double *next)
 {
     svcd_time t;
-    point_time(s, p[0], &t);
+    const size_t ax = s->axis;
+    point_time(s, p[ax], &t);
     if (svcd_nvcw_time(s->w, &t) < 0) return -1;
     /* the axis: its exact time, every point (the point is a step of the
      * store even where nothing else changes) */
-    if (svcd_nvcw_level(s->w, s->var[0], p[0]) < 0) return -1;
-    const double dt = next ? next[0] - p[0] : 0.0;
-    for (size_t i = 1; i < s->n; ++i) {
+    if (svcd_nvcw_level(s->w, s->var[ax], p[ax]) < 0) return -1;
+    const double dt = next ? next[ax] - p[ax] : 0.0;
+    for (size_t i = 0; i < s->n; ++i) {
+        if (i == ax) continue;
         double slope = 0.0;
         if (next && dt > 0) {
             slope = (next[i] - p[i]) / dt;
@@ -364,7 +371,8 @@ int svcd_spice_raw_mem(const char *dir, char **out, size_t *outlen, char *err, s
     size_t field = mlen;
     while (mark && before + field < tlen && text[before + field] == ' ') ++field;
     const size_t after = mark ? tlen - before - field : 0;
-    const size_t width = clen > field ? clen : field;
+    /* (a marker with no spaces after it: the count alone) */
+    const size_t width = field == mlen || clen > field ? clen : field;
     const size_t total = before + (mark ? width : 0) + after + r.len;
     char *b = (char *)malloc(total ? total : 1);
     if (!b) {
