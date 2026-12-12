@@ -40,11 +40,19 @@ static int usage(void)
     return 2;
 }
 
+/* A message of the library on stderr, as this tool's own: with "svcd: "
+ * before it unless it says svcd already ("svcd: ...", "svcd export: ...") */
+static void say(const char *msg)
+{
+    const int own = !strncmp(msg, "svcd", 4) && (msg[4] == ':' || msg[4] == ' ');
+    fprintf(stderr, "%s%s\n", own ? "" : "svcd: ", msg);
+}
+
 static svcd_store *open_store(const char *dir)
 {
     char err[512] = "";
     svcd_store *s = svcd_store_open(dir, err, sizeof err);
-    if (!s) fprintf(stderr, "%s\n", err);
+    if (!s) say(err);
     return s;
 }
 
@@ -114,9 +122,16 @@ static void ctl_reached(const char *store, svcd_ctl_status *st)
     char err[512];
     svcd_store *s = svcd_store_open(store, err, sizeof err);
     if (!s) return;
-    uint64_t seq, c, t = 0;
-    size_t n = svcd_store_nsegs(s);
-    if (svcd_store_tail_at(s, &seq, &c, &t) != 0) t = n ? svcd_store_seg(s, n - 1)->t_last : 0;
+    /* (one look: behind a segment that is still being saved the open
+     * one is further on) */
+    svcd_unsaved *u = NULL;
+    size_t nu = 0;
+    if (svcd_store_unsaved(s, &u, &nu) != 0) nu = 0;
+    const size_t n = svcd_store_nsegs(s);
+    uint64_t t = n ? svcd_store_seg(s, n - 1)->t_last : 0;
+    for (size_t i = 0; i < nu; ++i)
+        if (u[i].t_last > t) t = u[i].t_last;
+    svcd_store_unsaved_free(u, nu);
     if (t > st->t) st->t = t;
     svcd_store_close(s);
 }
@@ -770,7 +785,7 @@ static svcd_index *open_index(const char *addr)
 {
     char err[512] = "";
     svcd_index *ix = svcd_index_open(addr, err, sizeof err);
-    if (!ix) fprintf(stderr, "%s\n", err[0] ? err : "svcd: no index: set SVCD_INDEX or use -x ADDR");
+    if (!ix) say(err[0] ? err : "svcd: no index: set SVCD_INDEX or use -x ADDR");
     return ix;
 }
 
@@ -780,7 +795,7 @@ static svcd_ixreply **ask(svcd_index *ix, svcd_ixcmds *c)
     char err[512] = "";
     svcd_ixreply **r = NULL;
     if (svcd_index_send(ix, c, &r, 30000, err, sizeof err) != 0) {
-        fprintf(stderr, "%s\n", err);
+        say(err);
         return NULL;
     }
     return r;
@@ -1152,7 +1167,7 @@ static int index_main(const char *addr, int argc, char **argv)
         char err[512] = "";
         rc = 0;
         if (clear && svcd_index_clear(ix, err, sizeof err) != 0) {
-            fprintf(stderr, "%s\n", err);
+            say(err);
             rc = 1;
         }
         for (; !rc && i < argc; ++i) rc |= reindex_tree(ix, argv[i], &n);
@@ -1165,26 +1180,82 @@ static int index_main(const char *addr, int argc, char **argv)
     return rc;
 }
 
-/* info: "units     1 ns x 1 segment, 1 as x 4, 1 ns x 1": runs of equal
- * segment units, in order; nothing if every segment has the store's unit
- * (or none) */
-static void info_units(svcd_store *s)
+/* What is not saved yet of a store that is being written, as one look
+ * gives it (svcd_store_unsaved; the segments are listed again when the
+ * writer has saved some since): the segments sealed and still being
+ * saved, and the open one after them.  Everything `svcd info` says of a
+ * running store is of one such look. */
+typedef struct live_look {
+    svcd_unsaved *u;
+    size_t n;
+    int open; /* the last one is the open segment */
+} live_look;
+
+static void look_live(svcd_store *s, live_look *l)
 {
-    const size_t n = svcd_store_nsegs(s);
+    memset(l, 0, sizeof *l);
+    if (svcd_store_unsaved(s, &l->u, &l->n) != 0) {
+        l->u = NULL;
+        l->n = 0;
+    }
+    l->open = l->n && l->u[l->n - 1].state == SVCD_SEG_OPEN;
+}
+
+/* Its time base, if it has one: bytes are committed in a format 2 segment */
+static int live_base(const svcd_unsaved *u, svcd_time *base)
+{
+    return u->committed > 0 && svcd_view_base(u->v, base) == 0;
+}
+
+static void print_live(const live_look *l)
+{
+    for (size_t i = 0; i < l->n; ++i) {
+        const svcd_unsaved *u = &l->u[i];
+        if (u->state == SVCD_SEG_OPEN)
+            printf("open      segment %llu, %llu bytes committed through t %llu (open)\n",
+                   (unsigned long long)u->seq, (unsigned long long)u->committed,
+                   (unsigned long long)u->t_last);
+        else
+            printf("sealed    segment %llu, %llu bytes through t %llu (%s)\n",
+                   (unsigned long long)u->seq, (unsigned long long)u->committed,
+                   (unsigned long long)u->t_last,
+                   u->state == SVCD_SEG_SAVING ? "being saved" : "saved");
+    }
+}
+
+/* info: "units     1 ns x 1 segment, 1 as x 4, 1 ns x 1": runs of equal
+ * segment units, in order (after the saved ones' those of the segments
+ * that are not saved yet, when they have one); nothing if every segment
+ * has the store's unit (or none) */
+static void info_units(svcd_store *s, const live_look *l)
+{
+    const size_t nsaved = svcd_store_nsegs(s);
+    size_t n = nsaved;
     uint32_t umul = 0;
     int32_t uexp = 0;
     int differ = 0, first = 1;
+    uint32_t last_state = 0; /* of the last unsaved one that has a unit */
     const int have_unit = svcd_store_unit(s, &umul, &uexp) == 0;
-    for (size_t i = 0; i < n; ++i) {
-        const int32_t e = svcd_store_seg(s, i)->time_exp;
-        if (e != SVCD_EXP_NONE && !(have_unit && umul == 1 && e == uexp)) differ = 1;
+    int32_t *exps = (int32_t *)calloc(nsaved + l->n + 1, sizeof *exps);
+    if (!exps) return;
+    for (size_t i = 0; i < nsaved; ++i) exps[i] = svcd_store_seg(s, i)->time_exp;
+    for (size_t i = 0; i < l->n; ++i) {
+        svcd_time base;
+        if (!live_base(&l->u[i], &base)) continue;
+        exps[n++] = base.exp;
+        last_state = l->u[i].state;
     }
-    if (!differ) return;
+    for (size_t i = 0; i < n; ++i)
+        if (exps[i] != SVCD_EXP_NONE && !(have_unit && umul == 1 && exps[i] == uexp)) differ = 1;
+    if (!differ) {
+        free(exps);
+        return;
+    }
     printf("units     ");
     for (size_t i = 0; i < n;) {
-        const int32_t e = svcd_store_seg(s, i)->time_exp;
+        const int32_t e = exps[i];
         size_t j = i;
-        while (j < n && svcd_store_seg(s, j)->time_exp == e) ++j;
+        while (j < n && exps[j] == e) ++j;
         if (!first) printf(", ");
         if (e == SVCD_EXP_NONE)
             printf("none");
@@ -1201,7 +1272,33 @@ static void info_units(svcd_store *s)
         first = 0;
         i = j;
     }
-    printf("\n");
+    printf("%s\n", n == nsaved                    ? ""
+                   : last_state == SVCD_SEG_OPEN   ? " (the last is the open one)"
+                   : last_state == SVCD_SEG_SAVING ? " (the last is being saved)"
+                                                   : " (the last is saved ahead)");
+    free(exps);
+}
+
+/* After an export: segment files after a missing number are not in it
+ * (the segments are 0, 1, ... as far as they are there).  While the run
+ * is going that is a moment -- a saver that finished before an earlier
+ * one -- and the export is the run so far.  In a store nobody is writing
+ * a segment is lost: said, and the exit is 1. */
+static int lost_segment(svcd_store *s, const char *dir, const char *cmd)
+{
+    uint64_t missing = 0;
+    svcd_ident id;
+    if (!svcd_store_gap(s, &missing)) return 0;
+    if (svcd_ident_read(dir, &id) == 0 && !strcmp(id.state, "running")) return 0;
+    /* (a run that ended between the two looks has saved them all by now) */
+    if (svcd_store_rescan(s) < 0) return 0;
+    const size_t after = svcd_store_gap(s, &missing);
+    if (!after) return 0;
+    fprintf(stderr,
+            "svcd: %s: segment %llu is missing: the export ends before it (%zu later segment "
+            "file%s not read)\n",
+            cmd, (unsigned long long)missing, after, after == 1 ? " is" : "s are");
+    return 1;
 }
 
 /*----------------------------------------------------------------------
@@ -1209,6 +1306,15 @@ static void info_units(svcd_store *s)
  * variable at TIME.  From the keyframe before the segment holding TIME
  * (svcd_nvc_reals_at), or with --from-start from a replay of the whole
  * store: the same lines, bit for bit.
+ *
+ * A store that is being written: the bytes committed in its open segment
+ * count, and a value is defined up to the time reached; a later TIME is
+ * refused (exit 1), nothing is carried on past what the run has done.
+ * The same when the run is not finished and its open segment cannot be
+ * read from here (another host or user, no cache), and when a segment is
+ * missing before one that is there: up to the end of the segments that
+ * can be read.  A finished store: a TIME after its end gives the last
+ * events, a slope carried on.
  */
 typedef struct eval_ctx {
     svcd_time t;
@@ -1266,17 +1372,64 @@ static void eval_name_cb(void *user, const char *path, uint32_t var, uint32_t ha
     sel_name_cb(user, path, handle, handle);
 }
 
-static int eval_main(svcd_store *s, int argc, char **argv)
+/* 1 if the text is a number with an exponent, alone or before a unit
+ * ("1e-7", "100e-9s", "1E3ns"): digits and points with a digit among
+ * them, e or E, a sign or none, digits, then nothing or letters.  (Not
+ * what strtod takes: that is also "inf", "nan" and "0x10".) */
+static int eval_has_exponent(const char *s)
+{
+    const size_t num = strspn(s, "0123456789.");
+    const char *p = s + num;
+    if (strcspn(s, "0123456789") >= num || (*p != 'e' && *p != 'E')) return 0;
+    ++p;
+    if (*p == '+' || *p == '-') ++p;
+    const size_t digits = strspn(p, "0123456789");
+    if (!digits) return 0;
+    p += digits;
+    while ((*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z')) ++p;
+    return !*p;
+}
+
+/* Why TIME is not a time, for the message: a number without a unit is
+ * the usual slip, one with an exponent the next */
+static void eval_bad_time(const char *when)
+{
+    const size_t num = strspn(when, "0123456789.");
+    /* "15" could be "15ns": said only if that is a time ("." and "1.2.3"
+     * are no better with a unit) */
+    char with_unit[80];
+    svcd_time t;
+    const int unit_helps = num && !when[num] && num + 3 <= sizeof with_unit
+                           && snprintf(with_unit, sizeof with_unit, "%sns", when) > 0
+                           && svcd_time_parse_exact(with_unit, &t) == 0;
+    if (unit_helps)
+        fprintf(stderr,
+                "svcd: eval: '%s' is not a time: it needs a unit (s ms us ns ps fs as zs), e.g. "
+                "%s\n",
+                when, with_unit);
+    else if (eval_has_exponent(when))
+        fprintf(stderr,
+                "svcd: eval: '%s' is not a time: a time is a decimal number with a unit (s ms us "
+                "ns ps fs as zs) and no exponent, e.g. 100ns, 1.5us, 250as\n",
+                when);
+    else
+        fprintf(stderr,
+                "svcd: eval: '%s' is not a time: a decimal number with a unit (s ms us ns ps fs "
+                "as zs), e.g. 102ns, 1.5us, 250as; 0 needs none\n",
+                when);
+}
+
+static int eval_main(svcd_store *s, const char *dir, int argc, char **argv)
 {
     char err[512] = "";
     eval_ctx c;
     sel_names ns = {NULL, 0, 0, 0};
     const char *when = NULL;
-    int from_start = 0, rc = 1, nglobs = 0;
-    uint8_t *want = NULL, *match = NULL; /* per handle; per name */
+    int from_start = 0, rc = 1, nglobs = 0, nomatch = 0;
+    uint8_t *want = NULL, *match = NULL, *real = NULL; /* per handle; per name; per handle */
     uint32_t records = 0, maxh = 0;
     const char *text;
-    size_t tlen;
+    size_t tlen, nreal = 0;
     memset(&c, 0, sizeof c);
     for (int i = 3; i < argc; ++i) {
         if (!strcmp(argv[i], "--from-start")) from_start = 1;
@@ -1291,51 +1444,133 @@ static int eval_main(svcd_store *s, int argc, char **argv)
     }
     if (svcd_nvc_schema_info(s, &records, NULL, NULL, err, sizeof err)
         || svcd_nvc_vcd_header(s, &text, &tlen, &maxh, err, sizeof err)) {
-        fprintf(stderr, "%s\n", err);
+        say(err);
         return 1;
     }
     if (records != 2) {
-        fprintf(stderr, "eval: this store has r1 records\n");
+        fprintf(stderr,
+                "svcd: eval: this store has r1 records: its reals are values at the time steps, "
+                "with nothing to work out between them; svcd export-events %s --reals lists "
+                "them\n",
+                dir);
         return 1;
     }
     if (svcd_time_parse_exact(when, &c.t)) {
-        fprintf(stderr, "svcd: eval: '%s' is not a time (102ns, 1.5us, 250as, 0)\n", when);
+        eval_bad_time(when);
         return 1;
     }
     c.n = (size_t)maxh + 1;
     c.ev = (svcd_nvc_event *)calloc(c.n, sizeof *c.ev);
     c.have = (uint8_t *)calloc(c.n, 1);
-    if (!c.ev || !c.have || svcd_nvc_names(s, eval_name_cb, &ns, err, sizeof err) || ns.oom) {
+    real = (uint8_t *)calloc(c.n, 1);
+    if (!c.ev || !c.have || !real || svcd_nvc_names(s, eval_name_cb, &ns, err, sizeof err) || ns.oom
+        || svcd_nvc_real_handles(s, real, c.n, err, sizeof err)) {
         fprintf(stderr, "svcd: eval: %s\n", *err ? err : "out of memory");
         goto done;
     }
     qsort(ns.v, ns.n, sizeof *ns.v, eval_by_handle);
-    /* With GLOBs only the handles of the paths they match are asked for */
+    for (size_t h = 0; h < c.n; ++h) nreal += real[h];
+    if (!nreal) {
+        fprintf(stderr, "svcd: eval: this store has no real variables\n");
+        goto done;
+    }
+    /* With GLOBs only the handles of the paths they match are asked for.
+     * One that gives no line -- no path matches it, or none that is a
+     * real variable -- is said (and the exit is 1): no silence for a
+     * mistyped name */
     if (nglobs) {
         if (!(want = (uint8_t *)calloc(c.n, 1)) || !(match = (uint8_t *)calloc(ns.n + 1, 1))) {
             fprintf(stderr, "svcd: eval: out of memory\n");
             goto done;
         }
-        for (size_t i = 0; i < ns.n; ++i)
-            for (int a = 3; a < argc && !match[i]; ++a)
-                if (strcmp(argv[a], "--from-start") && argv[a] != when
-                    && sel_match(argv[a], ns.v[i].path)) {
-                    match[i] = 1;
-                    if (ns.v[i].var < c.n) want[ns.v[i].var] = 1;
-                }
+        for (int a = 3; a < argc; ++a) {
+            size_t any = 0, reals = 0;
+            if (!strcmp(argv[a], "--from-start") || argv[a] == when) continue;
+            for (size_t i = 0; i < ns.n; ++i) {
+                if (!sel_match(argv[a], ns.v[i].path)) continue;
+                ++any;
+                if (ns.v[i].var >= c.n || !real[ns.v[i].var]) continue;
+                ++reals;
+                match[i] = 1;
+                want[ns.v[i].var] = 1;
+            }
+            if (reals) continue;
+            ++nomatch;
+            if (any)
+                fprintf(stderr,
+                        "svcd: eval: '%s' matches no real variable (%zu that %s not real)\n",
+                        argv[a], any, any == 1 ? "is" : "are");
+            else
+                fprintf(stderr, "svcd: eval: no variable matches '%s'\n", argv[a]);
+        }
     }
-    if (from_start) {
-        svcd_nvc_sink k;
-        k.time = eval_time;
-        k.value = NULL;
-        k.event = eval_event;
-        k.user = &c;
-        if (svcd_nvc_xreplay(s, want, want ? c.n : 0, &k, err, sizeof err)) {
-            fprintf(stderr, "%s\n", err);
+    {
+        /* How far the store goes, and whether that is the end of a run.
+         * --from-start: the replay of the whole store first, with what
+         * is not saved yet as one look gives it, and how far that look
+         * goes: the values are of the look that says which times have
+         * one */
+        svcd_time reached;
+        unsigned rf = 0;
+        uint64_t missing = 0;
+        char at[64], got[64];
+        svcd_ident id;
+        if (from_start) {
+            svcd_nvc_sink k;
+            k.time = eval_time;
+            k.value = NULL;
+            k.event = eval_event;
+            k.user = &c;
+            if (svcd_nvc_xreplay_live(s, want, want ? c.n : 0, &k, &reached, &rf, err, sizeof err)) {
+                say(err);
+                goto done;
+            }
+        } else if (svcd_nvc_reached(s, &reached, &rf, err, sizeof err)) {
+            say(err);
             goto done;
         }
-    } else if (svcd_nvc_reals_at(s, &c.t, want, want ? c.n : 0, eval_event, &c, err, sizeof err)) {
-        fprintf(stderr, "%s\n", err);
+        const size_t after = svcd_store_gap(s, &missing);
+        const int open = (rf & SVCD_NVC_R_OPEN) != 0;
+        const int unfinished = !open && svcd_ident_read(dir, &id) == 0 && !strcmp(id.state, "running");
+        svcd_time_format_exact(&c.t, at, sizeof at);
+        svcd_time_format_exact(&reached, got, sizeof got);
+        if ((open || after || unfinished) && (rf & SVCD_NVC_R_NONE)) {
+            if (open)
+                fprintf(stderr, "svcd: eval: nothing is recorded yet (the run is at its start)\n");
+            else if (after)
+                fprintf(stderr,
+                        "svcd: eval: segment %llu is missing (%zu later segment file%s there): "
+                        "nothing can be read\n",
+                        (unsigned long long)missing, after, after == 1 ? " is" : "s are");
+            else
+                fprintf(stderr,
+                        "svcd: eval: no segment is saved yet, and the open segment of this run "
+                        "cannot be read from here\n");
+            goto done;
+        }
+        if ((open || after || unfinished) && svcd_time_cmp(&c.t, &reached) > 0) {
+            if (open)
+                fprintf(stderr,
+                        "svcd: eval: %s is after the time the run has reached (%s): not known "
+                        "yet\n",
+                        at, got);
+            else if (after)
+                fprintf(stderr,
+                        "svcd: eval: %s is after the end of segment %llu (%s), and segment %llu "
+                        "is missing (%zu later segment file%s there)\n",
+                        at, (unsigned long long)(missing - 1), got, (unsigned long long)missing,
+                        after, after == 1 ? " is" : "s are");
+            else
+                fprintf(stderr,
+                        "svcd: eval: %s is after the end of the last saved segment (%s); the run "
+                        "is not finished and its open segment cannot be read from here\n",
+                        at, got);
+            goto done;
+        }
+    }
+    if (!from_start
+        && svcd_nvc_reals_at(s, &c.t, want, want ? c.n : 0, eval_event, &c, err, sizeof err)) {
+        say(err);
         goto done;
     }
     /* One line per path of a real variable, in handle order */
@@ -1367,7 +1602,7 @@ static int eval_main(svcd_store *s, int argc, char **argv)
         } else
             printf("%s %016llx %s L\n", ns.v[i].path, (unsigned long long)bits, g);
     }
-    rc = 0;
+    rc = nomatch ? 1 : 0;
 
 done:
     for (size_t i = 0; i < ns.n; ++i) free(ns.v[i].path);
@@ -1376,6 +1611,7 @@ done:
     free(c.have);
     free(want);
     free(match);
+    free(real);
     return rc;
 }
 
@@ -1411,8 +1647,16 @@ int main(int argc, char **argv)
     int rc = 0;
     if (!strcmp(cmd, "info")) {
         uint64_t raw = 0, stored = 0, files = 0;
+        const int is_nvc = !strcmp(svcd_store_dialect(s), SVCD_NVC_DIALECT);
         svcd_nvc_counts nvc_reals;
         memset(&nvc_reals, 0, sizeof nvc_reals);
+        /* A store that is being written: what is not saved yet -- the
+         * segments being saved, what is committed in the open one -- is
+         * part of what the store holds now (the look lists the segments
+         * again if the writer has saved some meanwhile).  One look for
+         * every line below. */
+        live_look op;
+        look_live(s, &op);
         size_t n = svcd_store_nsegs(s);
         for (size_t i = 0; i < n; ++i) {
             const svcd_seg_info *g = svcd_store_seg(s, i);
@@ -1426,9 +1670,7 @@ int main(int argc, char **argv)
              * Verilator dialect has one layout in every format) */
             uint32_t records = 0, umul;
             int32_t uexp;
-            if (!strcmp(svcd_store_dialect(s), SVCD_NVC_DIALECT)
-                && svcd_nvc_schema_info(s, &records, NULL, NULL, NULL, 0) != 0)
-                records = 0;
+            if (is_nvc && svcd_nvc_schema_info(s, &records, NULL, NULL, NULL, 0) != 0) records = 0;
             if (records)
                 printf("format    %d, records r%u\n", svcd_store_format(s), records);
             else
@@ -1448,23 +1690,70 @@ int main(int argc, char **argv)
             printf("run       %s, slice %s (%s, pid %lld on %s)\n", id.run, id.slice, id.state,
                    id.pid, id.host);
         printf("segments  %zu\n", n);
-        if (n) {
-            /* Store units; with segment time bases also exact: the first
-             * base .. the time reached at the last seal */
-            const svcd_seg_info *g0 = svcd_store_seg(s, 0);
-            svcd_time t0, t1;
-            printf("time      %llu .. %llu", (unsigned long long)g0->t_first,
-                   (unsigned long long)svcd_store_seg(s, n - 1)->t_last);
-            if (g0->time_exp != SVCD_EXP_NONE && !strcmp(svcd_store_dialect(s), SVCD_NVC_DIALECT)
-                && svcd_nvc_seg_end(s, n - 1, &t1, NULL, 0) == 0) {
-                char a[64], b[64];
-                svcd_time_set(&t0, g0->base_lo, g0->base_hi, g0->time_exp);
-                svcd_time_format_exact(&t0, a, sizeof a);
-                svcd_time_format_exact(&t1, b, sizeof b);
-                printf("  (%s .. %s)", a, b);
+        {
+            /* Segment files after a number that has none are not segments
+             * (index i is segment i): saved ahead by a writer whose savers
+             * finish out of order, or left behind by a lost segment.  The
+             * ones the look has (after a segment that is being saved) are
+             * read: they are in its lines */
+            uint64_t missing = 0;
+            size_t after = svcd_store_gap(s, &missing), ahead = 0;
+            for (size_t i = 0; i < op.n; ++i) ahead += op.u[i].state == SVCD_SEG_SAVED;
+            if (after > ahead)
+                printf("gap       no segment %llu: %zu segment file%s after it %s not read "
+                       "(svcd check)\n",
+                       (unsigned long long)missing, after, after == 1 ? "" : "s",
+                       after == 1 ? "is" : "are");
+        }
+        print_live(&op);
+        {
+            /* The first unsaved segment that has a time base (bytes
+             * committed, format 2) */
+            svcd_time ubase;
+            int have_ubase = 0;
+            for (size_t i = 0; i < op.n && !have_ubase; ++i) have_ubase = live_base(&op.u[i], &ubase);
+            if (n || have_ubase) {
+                /* Store units; with segment time bases also exact: the
+                 * first base .. the time reached (at the last seal, or as
+                 * far as the unsaved segments of the look say: both ends
+                 * of the line are of that one look) */
+                uint32_t umul = 0;
+                int32_t uexp = 0;
+                const svcd_seg_info *g0 = n ? svcd_store_seg(s, 0) : NULL;
+                const int unit = svcd_store_unit(s, &umul, &uexp) == 0;
+                svcd_time t0, t1;
+                unsigned rf = 0;
+                uint64_t first = g0 ? g0->t_first : 0,
+                         last = n ? svcd_store_seg(s, n - 1)->t_last : 0;
+                const int based = g0 ? g0->time_exp != SVCD_EXP_NONE : 1;
+                if (g0)
+                    svcd_time_set(&t0, g0->base_lo, g0->base_hi, g0->time_exp);
+                else
+                    t0 = ubase;
+                if (!g0 && unit) first = svcd_time_to_units(&t0, umul, uexp, NULL);
+                for (size_t i = 0; i < op.n; ++i)
+                    if (op.u[i].t_last > last) last = op.u[i].t_last;
+                if (g0 || unit) {
+                    const int exact = based && is_nvc
+                                      && svcd_nvc_reached_at(s, op.u, op.n, &t1, &rf, NULL, 0) == 0
+                                      && !(rf & SVCD_NVC_R_NONE);
+                    /* (the end in store units is the exact one's floor:
+                     * a writer stores an open segment's bytes before its
+                     * time, so a look can have a step's bytes and not yet
+                     * its time) */
+                    if (exact && unit) last = svcd_time_to_units(&t1, umul, uexp, NULL);
+                    printf("time      %llu .. %llu", (unsigned long long)first,
+                           (unsigned long long)last);
+                    if (exact) {
+                        char a[64], b[64];
+                        svcd_time_format_exact(&t0, a, sizeof a);
+                        svcd_time_format_exact(&t1, b, sizeof b);
+                        printf("  (%s .. %s)", a, b);
+                    }
+                    printf("\n");
+                }
+                info_units(s, &op);
             }
-            printf("\n");
-            info_units(s);
         }
         printf("raw       %llu bytes\n", (unsigned long long)raw);
         printf("on disk   %llu bytes (%.2fx)\n", (unsigned long long)files,
@@ -1479,19 +1768,24 @@ int main(int argc, char **argv)
                     printf("parallel  %llu trace buffers\n", (unsigned long long)c.parallel_buffers);
             }
         }
-        if (!strcmp(svcd_store_dialect(s), SVCD_NVC_DIALECT)) {
+        if (is_nvc) {
             svcd_nvc_counts c;
-            if (svcd_nvc_count(s, &c, err, sizeof err) == 0) {
-                printf("changes   %llu of %llu variables in %llu time steps, %llu delta cycles\n",
+            /* (with what the look has of unsaved segments: 1) */
+            const int live = svcd_nvc_count_at(s, op.u, op.n, &c, err, sizeof err);
+            if (live >= 0) {
+                printf("changes   %llu of %llu variables in %llu time steps, %llu delta cycles%s\n",
                        (unsigned long long)c.values, (unsigned long long)c.vars,
-                       (unsigned long long)c.steps, (unsigned long long)c.deltas);
+                       (unsigned long long)c.steps, (unsigned long long)c.deltas,
+                       !live     ? ""
+                       : op.open ? " (with the open segment)"
+                                 : " (with the segments being saved)");
                 if (c.offs)
                     printf("not recorded: %llu span%s (%llu keyframe%s with an off-bitmap)\n",
                            (unsigned long long)c.offs, c.offs == 1 ? "" : "s",
                            (unsigned long long)c.kf_bitmaps, c.kf_bitmaps == 1 ? "" : "s");
                 nvc_reals = c;
             } else
-                fprintf(stderr, "%s\n", err);
+                say(err);
         }
         {
             int why;
@@ -1500,12 +1794,19 @@ int main(int argc, char **argv)
                 svcd_ctl_status st;
                 char line[512];
                 svcd_ctl_status_get(c, &st);
-                ctl_reached(dir, &st);
+                /* (as ctl_reached, of the look above) */
+                if (st.state == SVCD_CTL_RUNNING) {
+                    uint64_t t = n ? svcd_store_seg(s, n - 1)->t_last : 0;
+                    for (size_t i = 0; i < op.n; ++i)
+                        if (op.u[i].t_last > t) t = op.u[i].t_last;
+                    if (t > st.t) st.t = t;
+                }
                 ctl_line(&st, 1, line, sizeof line);
                 printf("control   %s\n", line);
                 svcd_ctl_close(c);
             }
         }
+        svcd_store_unsaved_free(op.u, op.n);
         if (nvc_reals.reals)
             printf("reals     %llu variable%s (%llu low-precision): %llu events, %llu with a slope; "
                    "narrow: %llu levels, %llu slopes\n",
@@ -1521,7 +1822,7 @@ int main(int argc, char **argv)
             size_t loglen, kflen;
             svcd_view *v;
             if (svcd_store_map(s, i, &log, &loglen, &kf, &kflen, &v, err, sizeof err)) {
-                fprintf(stderr, "%s\n", err);
+                say(err);
                 rc = 1;
                 break;
             }
@@ -1555,7 +1856,7 @@ int main(int argc, char **argv)
             rc = svcd_vlt_verify(s, err, sizeof err);
         else if (!rc && !strcmp(svcd_store_dialect(s), SVCD_NVC_DIALECT))
             rc = svcd_nvc_verify(s, err, sizeof err);
-        if (rc) fprintf(stderr, "%s\n", err);
+        if (rc) say(err);
         else printf("ok: %zu segments\n", svcd_store_nsegs(s));
     } else if (!strcmp(cmd, "export-vcd")) {
         const char *out = NULL;
@@ -1564,14 +1865,15 @@ int main(int argc, char **argv)
             else { svcd_store_close(s); return usage(); }
         if (!strcmp(svcd_store_dialect(s), SVCD_NVC_DIALECT)) {
             if (svcd_nvc_export_vcd(s, out, err, sizeof err)) {
-                fprintf(stderr, "%s\n", err);
+                say(err);
                 rc = 1;
-            }
+            } else if (lost_segment(s, dir, "export-vcd"))
+                rc = 1;
         } else if (strcmp(svcd_store_dialect(s), SVCD_VLT_DIALECT)) {
             fprintf(stderr, "svcd: no VCD exporter for dialect '%s' yet\n", svcd_store_dialect(s));
             rc = 1;
         } else if (svcd_vlt_export_vcd(s, out, err, sizeof err)) {
-            fprintf(stderr, "%s\n", err);
+            say(err);
             rc = 1;
         }
     } else if (!strcmp(cmd, "export-events")) {
@@ -1593,9 +1895,10 @@ int main(int argc, char **argv)
                 rc = 1;
             } else {
                 if (svcd_nvc_export_events(s, f, flags, err, sizeof err)) {
-                    fprintf(stderr, "%s\n", err);
+                    say(err);
                     rc = 1;
-                }
+                } else if (lost_segment(s, dir, "export-events"))
+                    rc = 1;
                 if ((out ? fclose(f) : fflush(f)) != 0 && !rc) {
                     fprintf(stderr, "svcd: cannot write %s\n", out ? out : "the output");
                     rc = 1;
@@ -1603,7 +1906,7 @@ int main(int argc, char **argv)
             }
         }
     } else if (!strcmp(cmd, "eval")) {
-        rc = eval_main(s, argc, argv);
+        rc = eval_main(s, dir, argc, argv);
         if (rc == 2) { svcd_store_close(s); return 2; }
     } else {
         rc = usage();

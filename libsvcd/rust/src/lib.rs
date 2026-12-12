@@ -156,6 +156,7 @@ unsafe extern "C" {
     fn svcd_store_dialect(s: *const RawStore) -> *const c_char;
     fn svcd_store_schema(s: *const RawStore, len: *mut usize) -> *const c_void;
     fn svcd_store_nsegs(s: *const RawStore) -> usize;
+    fn svcd_store_gap(s: *const RawStore, missing: *mut u64) -> usize;
     fn svcd_store_tail(s: *mut RawStore, seq: *mut u64, committed: *mut u64) -> c_int;
     fn svcd_store_tail_at(
         s: *mut RawStore,
@@ -424,12 +425,13 @@ impl Store {
         Ok(Self { raw, path })
     }
 
-    /// The segments the library lists now, and how many of them are
-    /// segments 0, 1, ... without a gap.  The library lists every segment
-    /// file by number.  Savers of a running writer can finish out of
-    /// order, so a later segment can be there before an earlier one: only
-    /// those up to the first gap are segments 0, 1, ... (the library's
-    /// calls take an index).
+    /// The segment files the library lists now, and how many of them are
+    /// segments 0, 1, ... without a gap.  Savers of a running writer can
+    /// finish out of order, so a later segment can be there before an
+    /// earlier one: only those up to the first gap are segments 0, 1, ...
+    /// (the library's calls take an index, and its own list of segments
+    /// stops at the first gap too: `svcd_store_nsegs`; the files after
+    /// it are counted by `svcd_store_gap`).
     ///
     /// Counted from the library's list each time, never kept: the
     /// library lists the segments again by itself inside a replay (when
@@ -438,16 +440,9 @@ impl Store {
     /// than it was before.
     fn listed(&self) -> (usize, usize) {
         let raw = self.raw;
-        let listed = unsafe { svcd_store_nsegs(raw) };
-        let seq = |i: usize| unsafe { (*svcd_store_seg(raw, i)).seq };
-        // (sorted by number, each once: the last is listed - 1 exactly
-        // when they are 0 .. listed - 1)
-        let dense = if listed == 0 || seq(listed - 1) == listed as u64 - 1 {
-            listed
-        } else {
-            (0..listed).take_while(|&i| seq(i) == i as u64).count()
-        };
-        (listed, dense)
+        let dense = unsafe { svcd_store_nsegs(raw) };
+        let after = unsafe { svcd_store_gap(raw, std::ptr::null_mut()) };
+        (dense + after, dense)
     }
 
     /// Lists the segments again; true if some have been saved since the
@@ -869,9 +864,17 @@ impl Store {
     /// segment that holds `t` and that segment's log up to `t`, no
     /// earlier segment.  An event that began before that segment comes
     /// with the time it began, so [`RealEvent::value_at`] gives the bits
-    /// a replay from the start gives.  `t` beyond the store's end: the
-    /// last events; before its first step: none.  Saved segments only;
-    /// stores with records r2 only.
+    /// a replay from the start gives.  `t` before the first step: none.
+    /// Stores with records r2 only.
+    ///
+    /// A store that is being written (the writer's unsaved segments can
+    /// be read): the bytes committed in the open segment count as a saved
+    /// segment's do -- also while the segment before it is still being
+    /// saved, when [`Store::tail`] gives that one and not the open one
+    /// -- and a `t` after the time the run has reached is an error
+    /// (`reals_at: T is after the time the run has reached (R): not known
+    /// yet`): nothing is carried on past what the run has done.  A
+    /// finished store: `t` beyond its end gives the last events.
     pub fn reals_at(&self, t: Time, want: Option<&[bool]>) -> Result<Vec<RealEvent>> {
         self.need_nvc()?;
         let raw = RawTime::of(t).ok_or_else(|| {

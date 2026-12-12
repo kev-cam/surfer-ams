@@ -220,8 +220,18 @@ int svcd_store_unit(const svcd_store *s, uint32_t *mul, int32_t *exp);
 const char *svcd_store_dialect(const svcd_store *s);
 const void *svcd_store_schema(const svcd_store *s, size_t *len);
 
+/* The store's segments: 0, 1, ... as far as their files are all there,
+ * so index i is segment i (svcd_store_seg(s, i)->seq == i) in every call
+ * that takes an index.  The savers of a running writer can finish out of
+ * order: a segment file after a number that is still missing is not a
+ * segment until that one is saved (svcd_store_rescan). */
 size_t svcd_store_nsegs(const svcd_store *s);
 const svcd_seg_info *svcd_store_seg(const svcd_store *s, size_t i);
+/* How many segment files are there after the first missing number (0:
+ * none), and that number in *missing (may be NULL; == svcd_store_nsegs).
+ * In a store being written: saved ahead, the missing one is on its way.
+ * In a finished store: a segment is lost (svcd_store_check fails). */
+size_t svcd_store_gap(const svcd_store *s, uint64_t *missing);
 
 /* Load segment i.  *log and *kf are malloc'ed (free() them); either out
  * pointer may be NULL to skip that block.  Returns 0 or -1 (err). */
@@ -247,7 +257,8 @@ int svcd_view_base(const svcd_view *v, svcd_time *base);
 void svcd_store_map_stats(const svcd_store *s, uint64_t out[3]);
 
 /* Pick up segments saved since the store was opened (or last rescanned).
- * Returns how many are new, or -1. */
+ * Returns how many are new (segments: a file saved after a gap counts
+ * when the gap is filled), or -1. */
 int svcd_store_rescan(svcd_store *s);
 
 /* The segment a writer on this host is still filling, after the last one
@@ -265,8 +276,8 @@ int svcd_store_map_open(svcd_store *s, uint64_t *seq, const void **log, size_t *
  * there is none. */
 int svcd_store_tail(svcd_store *s, uint64_t *seq, uint64_t *committed);
 
-/* 0 if every segment is present, contiguous from 0, of the schema's format,
- * and its blocks decompress and match their hashes. */
+/* 0 if every segment is present (no file after a missing number), of the
+ * schema's format, and its blocks decompress and match their hashes. */
 int svcd_store_check(svcd_store *s, char *err, size_t errlen);
 
 /* The open segment's extent as svcd_store_tail(), plus the time of the
@@ -275,6 +286,44 @@ int svcd_store_check(svcd_store *s, char *err, size_t errlen);
  * bytes of every step up to t_last are within committed; committed can
  * already hold the next step's.  -1 if there is none. */
 int svcd_store_tail_at(svcd_store *s, uint64_t *seq, uint64_t *committed, uint64_t *t_last);
+
+/* One look at what a writer on this host has not saved yet: the segments
+ * after the saved ones, by number from svcd_store_nsegs(s) on with none
+ * left out -- first the ones that are sealed and on their way to a file
+ * (SVCD_SEG_SAVING; SVCD_SEG_SAVED where the file is there already, after
+ * the number of one that is not: savers finish out of order), each with
+ * its whole log, and last the one the writer is filling (SVCD_SEG_OPEN),
+ * as far as it is committed.  While a segment is being saved it is the
+ * one svcd_store_map_open() and svcd_store_tail() give, and the open one
+ * is behind it: this look has both.
+ *
+ * The segments are listed again (svcd_store_rescan) when the writer has
+ * saved some since the last listing, so segs[0].seq is the number of
+ * saved segments when this returns.  Without an open one at the end the
+ * writer is between two segments, has ended, or a segment before its
+ * open one cannot be read from here (its saver failed, or its cache file
+ * is gone).  *n = 0: nothing unsaved can be read (a finished store;
+ * another host or user; no cache).
+ *
+ * 0 (*segs: malloc'ed, n entries; svcd_store_unsaved_free() it), -1 if
+ * the store cannot be listed, 1 if the writer seals faster than the
+ * store can be looked at. */
+enum { SVCD_SEG_OPEN = 1, SVCD_SEG_SAVING = 2, SVCD_SEG_SAVED = 3 };
+typedef struct svcd_unsaved {
+    uint64_t seq;       /* the segment's number */
+    uint64_t committed; /* bytes of its log: whole steps (sealed: all of it) */
+    uint64_t t_last;    /* store units: the time of the last step committed
+                           (it moves on steps that add no bytes; with nothing
+                           committed, the end of the segment before); of a
+                           sealed one, the time of its seal */
+    uint32_t state;     /* SVCD_SEG_* */
+    uint32_t zero;
+    const void *log;    /* `committed` bytes, valid until the look is freed */
+    svcd_view *v;       /* svcd_view_base(v, ..): its time base, once bytes
+                           are committed (format 2) */
+} svcd_unsaved;
+int svcd_store_unsaved(svcd_store *s, svcd_unsaved **segs, size_t *n);
+void svcd_store_unsaved_free(svcd_unsaved *segs, size_t n);
 
 /*----------------------------------------------------------------------
  * Control channel: pause, step, run until, seal and stop a running

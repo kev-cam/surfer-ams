@@ -12,6 +12,16 @@
  *                      new cache, read into memory); prints which
  *   store2 live DIR    a writer and a reader in one process: the base of
  *                      the open segment, read from the writer's header
+ *   store2 gap DIR     a segment saved before an earlier one (savers
+ *                      finish out of order): the store's segments stop at
+ *                      the first number that is missing, so index i is
+ *                      segment i, until the missing one is saved
+ *   store2 unsaved DIR one look at what a writer has not saved yet
+ *                      (svcd_store_unsaved): the open segment; a segment
+ *                      that is sealed and whose saver is held, with the
+ *                      open one behind it; one saved ahead of it; and
+ *                      that a saved segment whose file is gone is not
+ *                      read from the cache
  *   store2 open DIR    (no checks) the open segment of a store some other
  *                      process is writing: "open SEQ committed N base
  *                      COUNT_HI:COUNT_LO EXP", or "... base none"; exit 3
@@ -23,6 +33,7 @@
 
 #include <fcntl.h>
 #include <inttypes.h>
+#include <pthread.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -387,6 +398,322 @@ static int do_live(const char *dir)
     return 0;
 }
 
+/* The log of segment i through each of the reader's ways to it */
+static int seg_is(svcd_store *s, size_t i, const char *want)
+{
+    char err[512] = "";
+    void *log = NULL;
+    const void *mlog = NULL;
+    size_t len = 0, mlen = 0;
+    svcd_view *v = NULL;
+    const size_t n = strlen(want);
+    int ok = svcd_store_load(s, i, &log, &len, NULL, NULL, err, sizeof err) == 0 && len == n
+             && !memcmp(log, want, n);
+    free(log);
+    ok = ok && svcd_store_map(s, i, &mlog, &mlen, NULL, NULL, &v, err, sizeof err) == 0 && mlen == n
+         && !memcmp(mlog, want, n);
+    svcd_view_release(v);
+    return ok;
+}
+
+static int do_gap(const char *dir)
+{
+    char err[512] = "";
+    svcd_writer_opts o;
+    svcd_writer_opts_default(&o);
+    o.no_fork = 1; /* (a seal is saved when it returns) */
+    svcd_writer *w = svcd_writer_open(dir, &o, err, sizeof err);
+    if (!w) {
+        fprintf(stderr, "%s\n", err);
+        return 2;
+    }
+    if (svcd_writer_set_unit(w, 1, -9) || svcd_writer_put_schema(w, "test", "schema", 6)) return 2;
+    char *p = svcd_writer_log_begin(w);
+    memcpy(p, "log-0", 5);
+    check(svcd_writer_seal(w, p + 5, 0, 10, "k0", 2) == 0, "seal 0");
+    p = svcd_writer_log_begin(w);
+    memcpy(p, "log-1", 5);
+    check(svcd_writer_seal(w, p + 5, 10, 20, "k1", 2) == 0, "seal 1");
+
+    /* A reader from before: two segments */
+    svcd_store *early = svcd_store_open(dir, err, sizeof err);
+    if (!early) {
+        fprintf(stderr, "%s\n", err);
+        return 2;
+    }
+    check(svcd_store_nsegs(early) == 2 && svcd_store_gap(early, NULL) == 0, "two segments, no gap");
+
+    /* Segment 3 is saved while 2 is still being filled */
+    check(svcd_writer_save_segment(w, 3, "log-3", 5, "k3", 2, 30, 40) == 0, "segment 3 saved before segment 2");
+    svcd_store *s = svcd_store_open(dir, err, sizeof err);
+    if (!s) {
+        fprintf(stderr, "%s\n", err);
+        return 2;
+    }
+    for (int pass = 0; pass < 2; ++pass) {
+        /* a store opened with the gap, and one that lists the files again */
+        svcd_store *r = pass ? early : s;
+        const char *who = pass ? "rescanned" : "opened";
+        uint64_t missing = 99;
+        if (pass) check(svcd_store_rescan(r) == 0, "%s: no new segment", who);
+        check(svcd_store_nsegs(r) == 2, "%s: %zu segments with 000003.seg there and 000002.seg not", who,
+              svcd_store_nsegs(r));
+        check(svcd_store_seg(r, 0) && svcd_store_seg(r, 0)->seq == 0 && svcd_store_seg(r, 1)
+                  && svcd_store_seg(r, 1)->seq == 1,
+              "%s: segments 0 and 1 are 0 and 1", who);
+        check(svcd_store_seg(r, 2) == NULL, "%s: index 2 is no segment (not segment %d)", who,
+              svcd_store_seg(r, 2) ? (int)svcd_store_seg(r, 2)->seq : -1);
+        check(svcd_store_gap(r, &missing) == 1 && missing == 2, "%s: one file after the gap at 2 (%zu, %d)", who,
+              svcd_store_gap(r, &missing), (int)missing);
+        check(seg_is(r, 0, "log-0") && seg_is(r, 1, "log-1"), "%s: the logs of 0 and 1", who);
+        void *log = NULL;
+        const void *mlog = NULL;
+        size_t len = 0;
+        svcd_view *v = NULL;
+        err[0] = 0;
+        check(svcd_store_load(r, 2, &log, &len, NULL, NULL, err, sizeof err) == -1 && !log
+                  && !strcmp(err, "svcd: no segment 2"),
+              "%s: load of index 2 fails (%s)", who, err);
+        free(log);
+        check(svcd_store_map(r, 2, &mlog, &len, NULL, NULL, &v, err, sizeof err) == -1,
+              "%s: map of index 2 fails", who);
+        svcd_view_release(v);
+        err[0] = 0;
+        check(svcd_store_check(r, err, sizeof err) == -1 && strstr(err, ": segment 2 missing"),
+              "%s: check says segment 2 is missing (%s)", who, err);
+        /* The open segment is the one after the segments, the one in the
+         * gap: not one after the highest file */
+        uint64_t seq = 99, c = 99;
+        if (svcd_store_tail(r, &seq, &c) == 0)
+            check(seq == 2 && c == 0, "%s: the open segment is %d", who, (int)seq);
+        else
+            printf("no cache: the open segment cannot be followed\n");
+    }
+
+    /* The writer fills and saves segment 2: both files count now */
+    p = svcd_writer_log_begin(w);
+    memcpy(p, "log-2", 5);
+    svcd_writer_commit(w, 5, 25);
+    {
+        uint64_t seq = 99, c = 99;
+        if (svcd_store_tail(s, &seq, &c) == 0) check(seq == 2 && c == 5, "segment 2 is being filled");
+    }
+    check(svcd_writer_seal(w, p + 5, 20, 30, "k2", 2) == 0, "seal 2");
+    check(svcd_store_rescan(s) == 2, "the rescan finds two segments");
+    check(svcd_store_rescan(early) == 2, "also in the store opened before");
+    check(svcd_store_rescan(s) == 0, "and none at the next");
+    for (int pass = 0; pass < 2; ++pass) {
+        svcd_store *r = pass ? early : s;
+        int dense = svcd_store_nsegs(r) == 4;
+        for (size_t i = 0; dense && i < 4; ++i) dense = svcd_store_seg(r, i)->seq == i;
+        check(dense && svcd_store_gap(r, NULL) == 0, "four segments 0..3, no gap");
+        check(seg_is(r, 2, "log-2") && seg_is(r, 3, "log-3"), "index 2 is segment 2, index 3 segment 3");
+        const svcd_seg_info *g2 = svcd_store_seg(r, 2), *g3 = svcd_store_seg(r, 3);
+        check(g2 && g3 && g2->t_first == 20 && g2->t_last == 30 && g3->t_first == 30 && g3->t_last == 40,
+              "their times");
+    }
+    svcd_writer_set_seq(w, 4);
+    check(svcd_writer_close(w, err, sizeof err) == 0, "close: %s", err);
+    err[0] = 0;
+    check(svcd_store_rescan(s) == 0 && svcd_store_check(s, err, sizeof err) == 0, "the store checks (%s)", err);
+
+    /* A gap at the very start, and two files after one: no segments */
+    {
+        char from[4200], to[4200];
+        snprintf(from, sizeof from, "%s/000000.seg", dir);
+        snprintf(to, sizeof to, "%s/000000.away", dir);
+        check(rename(from, to) == 0, "segment 0 taken away");
+        uint64_t missing = 99;
+        check(svcd_store_rescan(s) == 0 && svcd_store_nsegs(s) == 0 && svcd_store_gap(s, &missing) == 3
+                  && missing == 0 && svcd_store_seg(s, 0) == NULL,
+              "no segment 0: no segments, three files after the gap");
+        err[0] = 0;
+        check(svcd_store_check(s, err, sizeof err) == -1 && strstr(err, ": segment 0 missing"),
+              "check says segment 0 is missing (%s)", err);
+        check(rename(to, from) == 0 && svcd_store_rescan(s) == 4 && svcd_store_nsegs(s) == 4,
+              "and with it back there are four again");
+    }
+    svcd_store_close(early);
+    svcd_store_close(s);
+    return 0;
+}
+
+/* unsaved: the writer forks a saver per seal; the one of the fork
+ * us_hold waits for a byte on the pipe before it writes anything */
+static int us_forks, us_hold = -1, us_pipe[2] = {-1, -1};
+static void us_prepare(void) { ++us_forks; }
+static void us_child(void)
+{
+    char c;
+    /* (without the other end: if the test dies the read ends, and the
+     * saver with it) */
+    close(us_pipe[1]);
+    if (us_forks == us_hold && read(us_pipe[0], &c, 1) != 1) _exit(9);
+}
+
+/* One look; n = (size_t)-1 if it fails */
+static svcd_unsaved *us_look(svcd_store *s, size_t *n)
+{
+    svcd_unsaved *u = NULL;
+    if (svcd_store_unsaved(s, &u, n) != 0) *n = (size_t)-1;
+    return u;
+}
+
+/* Is entry u segment seq in that state, with that log and time; base:
+ * its time base in ns, -1: none */
+static int us_is(const svcd_unsaved *u, uint64_t seq, uint32_t state, const char *log, uint64_t t_last,
+                 int64_t base)
+{
+    svcd_time b;
+    const int have = svcd_view_base(u->v, &b) == 0;
+    return u->seq == seq && u->state == state && u->committed == strlen(log)
+           && !memcmp(u->log, log, strlen(log)) && u->t_last == t_last
+           && (base < 0 ? !have : have && b.lo == (uint64_t)base && !b.hi && b.exp == -9);
+}
+
+static int do_unsaved(const char *dir)
+{
+    char err[512] = "", from[4200], to[4200];
+    svcd_writer_opts o;
+    svcd_writer_opts_default(&o);
+    o.no_fork = 0; /* (savers are what this is about) */
+    if (pthread_atfork(us_prepare, NULL, us_child) || pipe(us_pipe)) return 2;
+    svcd_writer *w = svcd_writer_open(dir, &o, err, sizeof err);
+    if (!w) {
+        fprintf(stderr, "%s\n", err);
+        return 2;
+    }
+    if (svcd_writer_set_unit(w, 1, -9) || svcd_writer_put_schema(w, "test", "schema", 6)) return 2;
+    svcd_store *s = svcd_store_open(dir, err, sizeof err);
+    if (!s) {
+        fprintf(stderr, "%s\n", err);
+        return 2;
+    }
+    svcd_time b;
+    size_t n = 99;
+    uint64_t seq = 99, c = 99, missing = 99;
+    svcd_unsaved *u = us_look(s, &n);
+    if (n == 0) {
+        /* SVCD_CACHE=0: what is not saved cannot be read; the look is
+         * the saved segments, listed again */
+        printf("no cache: nothing unsaved can be read\n");
+        check(u == NULL, "no cache: no entries");
+        check(svcd_writer_seal(w, put(w, "live0"), 1500, 1600, "k0", 2) == 0, "seal 0");
+        check(svcd_writer_close(w, err, sizeof err) == 0, "close: %s", err);
+        u = us_look(s, &n);
+        check(n == 0 && svcd_store_nsegs(s) == 1, "no cache: the look lists the saved segment (%zu, %zu)", n,
+              svcd_store_nsegs(s));
+        svcd_store_close(s);
+        return 0;
+    }
+    check(n == 1 && us_is(&u[0], 0, SVCD_SEG_OPEN, "", 0, -1), "at the start: the open segment, empty (%zu)", n);
+    svcd_store_unsaved_free(u, n);
+
+    /* Bytes committed in the open segment */
+    svcd_time_set(&b, 1500, 0, -9);
+    check(svcd_writer_seg_time(w, &b) == 0, "seg_time 0");
+    char *p = put(w, "live0"); /* (the end of the bytes) */
+    svcd_writer_commit(w, 5, 1500);
+    u = us_look(s, &n);
+    check(n == 1 && us_is(&u[0], 0, SVCD_SEG_OPEN, "live0", 1500, 1500), "the open segment with a step (%zu)", n);
+    svcd_store_unsaved_free(u, n);
+
+    /* Sealed, its saver held: it is not saved, and the open one is
+     * behind it.  (The one after the saved ones is the one being saved:
+     * what svcd_store_tail gives.) */
+    us_hold = us_forks + 1;
+    check(svcd_writer_seal(w, p, 1500, 1600, "k0", 2) == 0, "seal 0");
+    u = us_look(s, &n);
+    check(n == 2 && us_is(&u[0], 0, SVCD_SEG_SAVING, "live0", 1600, 1500)
+              && us_is(&u[1], 1, SVCD_SEG_OPEN, "", 1600, -1),
+          "segment 0 being saved, the open segment 1 behind it (%zu)", n);
+    check(svcd_store_nsegs(s) == 0 && svcd_store_tail(s, &seq, &c) == 0 && seq == 0 && c == 5,
+          "no segment is saved; the tail is the one being saved");
+    svcd_store_unsaved_free(u, n);
+    svcd_time_set(&b, 1700, 0, -9);
+    check(svcd_writer_seg_time(w, &b) == 0, "seg_time 1");
+    p = put(w, "live1x");
+    svcd_writer_commit(w, 6, 1700);
+    u = us_look(s, &n);
+    check(n == 2 && us_is(&u[0], 0, SVCD_SEG_SAVING, "live0", 1600, 1500)
+              && us_is(&u[1], 1, SVCD_SEG_OPEN, "live1x", 1700, 1700),
+          "a step committed in the open segment behind it (%zu)", n);
+    svcd_store_unsaved_free(u, n);
+
+    /* The next one is saved while segment 0 is still held: saved ahead,
+     * its file after a number that has none */
+    check(svcd_writer_seal(w, p, 1700, 1800, "k1", 2) == 0, "seal 1");
+    int ahead = 0;
+    for (int k = 0; k < 2000 && !ahead; ++k) {
+        u = us_look(s, &n);
+        ahead = n == 3 && u[1].state == SVCD_SEG_SAVED;
+        if (!ahead) {
+            svcd_store_unsaved_free(u, n == (size_t)-1 ? 0 : n);
+            usleep(5000);
+        }
+    }
+    check(ahead, "segment 1 is saved ahead of segment 0");
+    if (ahead) {
+        check(us_is(&u[0], 0, SVCD_SEG_SAVING, "live0", 1600, 1500)
+                  && us_is(&u[1], 1, SVCD_SEG_SAVED, "live1x", 1800, 1700)
+                  && us_is(&u[2], 2, SVCD_SEG_OPEN, "", 1800, -1),
+              "being saved, saved ahead, open");
+        check(svcd_store_nsegs(s) == 0 && svcd_store_gap(s, &missing) == 1 && missing == 0,
+              "no segment yet: one file after the missing number 0");
+        svcd_store_unsaved_free(u, n);
+    }
+
+    /* The held saver goes on: both are segments, the open one is the look */
+    check(write(us_pipe[1], "g", 1) == 1, "the saver of segment 0 let go");
+    int saved = 0;
+    for (int k = 0; k < 2000 && !saved; ++k) {
+        u = us_look(s, &n);
+        saved = n == 1 && u[0].seq == 2;
+        if (!saved) {
+            svcd_store_unsaved_free(u, n == (size_t)-1 ? 0 : n);
+            usleep(5000);
+        }
+    }
+    check(saved && us_is(&u[0], 2, SVCD_SEG_OPEN, "", 1800, -1), "segment 0 saved: the look is the open segment 2");
+    check(svcd_store_nsegs(s) == 2 && svcd_store_gap(s, NULL) == 0, "the look has listed both segments (%zu)",
+          svcd_store_nsegs(s));
+    if (saved) svcd_store_unsaved_free(u, n);
+
+    /* A saved segment whose file is gone is not read from its cache
+     * file, and nothing behind it either */
+    snprintf(from, sizeof from, "%s/000001.seg", dir);
+    snprintf(to, sizeof to, "%s/000001.away", dir);
+    check(rename(from, to) == 0, "segment 1 taken away");
+    {
+        svcd_store *r = svcd_store_open(dir, err, sizeof err);
+        check(r != NULL, "open: %s", err);
+        if (r) {
+            u = us_look(r, &n);
+            check(n == 0 && u == NULL && svcd_store_nsegs(r) == 1,
+                  "without the file of segment 1 there is no look (%zu entries, %zu segments)", n,
+                  svcd_store_nsegs(r));
+            if (n != (size_t)-1) svcd_store_unsaved_free(u, n);
+            check(rename(to, from) == 0, "and back");
+            u = us_look(r, &n);
+            check(n == 1 && us_is(&u[0], 2, SVCD_SEG_OPEN, "", 1800, -1) && svcd_store_nsegs(r) == 2,
+                  "with it back: the open segment 2 after two segments (%zu)", n);
+            if (n != (size_t)-1) svcd_store_unsaved_free(u, n);
+            svcd_store_close(r);
+        }
+    }
+
+    /* The end: nothing unsaved, three segments */
+    check(svcd_writer_seal(w, put(w, "live2"), 1800, 1900, "k2", 2) == 0, "seal 2");
+    check(svcd_writer_close(w, err, sizeof err) == 0, "close: %s", err);
+    u = us_look(s, &n);
+    check(n == 0 && u == NULL && svcd_store_nsegs(s) == 3, "after the close: no look, three segments (%zu, %zu)",
+          n, svcd_store_nsegs(s));
+    err[0] = 0;
+    check(svcd_store_check(s, err, sizeof err) == 0, "the store checks (%s)", err);
+    svcd_store_close(s);
+    return 0;
+}
+
 static int do_open(const char *dir)
 {
     char err[512] = "";
@@ -424,7 +751,9 @@ int main(int argc, char **argv)
     if (argc == 3 && !strcmp(argv[1], "write")) rc = do_write(argv[2]);
     else if (argc == 3 && !strcmp(argv[1], "read")) rc = do_read(argv[2]);
     else if (argc == 3 && !strcmp(argv[1], "live")) rc = do_live(argv[2]);
-    else fprintf(stderr, "usage: store2 write|read|live|open DIR\n");
+    else if (argc == 3 && !strcmp(argv[1], "gap")) rc = do_gap(argv[2]);
+    else if (argc == 3 && !strcmp(argv[1], "unsaved")) rc = do_unsaved(argv[2]);
+    else fprintf(stderr, "usage: store2 write|read|live|gap|unsaved|open DIR\n");
     if (rc) return rc;
     printf("store2 %s: %d passed, %d failed\n", argv[1], npass, nfail);
     return nfail ? 1 : 0;

@@ -293,6 +293,14 @@ size_t svcd_zstd_compress(void *dst, size_t cap, const void *src, size_t n, int 
 /* Returns 0 if exactly n bytes were produced. */
 int svcd_zstd_decompress(void *dst, size_t n, const void *src, size_t stored);
 
+/* Every segment file of a store by number, also the ones after a missing
+ * number, which are not segments yet (svcd_store_gap): for what lists the
+ * files as they are (the index) */
+struct svcd_store;
+struct svcd_seg_info;
+size_t svcd_store_nfiles(const struct svcd_store *s);
+const struct svcd_seg_info *svcd_store_file(const struct svcd_store *s, size_t i);
+
 int svcd_write_all(int fd, const void *p, size_t n);
 int svcd_read_all(int fd, void *p, size_t n, uint64_t off);
 void svcd_seterr(char *err, size_t errlen, const char *fmt, ...)

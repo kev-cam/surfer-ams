@@ -114,6 +114,27 @@ check "store: the open segment's base, from the writer's header: $(tail -1 "$W/s
 check "store: svcd info: format 2 (no records line for another dialect), unit 10 ns" \
     $(grep -qx 'format    2' "$W/store.info" && grep -qx 'unit      10 ns' "$W/store.info"; echo $?)
 check "store: svcd check" $("$svcd" check "$S" > /dev/null 2>&1; echo $?)
+# Savers finish out of order: a segment saved before an earlier one is no
+# segment until that one is there (index i is segment i)
+"$B/store2" gap "$W/store-gap.svcd" > "$W/store.gap.out" 2>&1; rc=$?
+grep '^FAIL' "$W/store.gap.out"
+check "store: segment 3 saved before segment 2: $(tail -1 "$W/store.gap.out")" \
+    $([ $rc = 0 ] && grep -qx 'store2 gap: 40 passed, 0 failed' "$W/store.gap.out"; echo $?)
+SVCD_CACHE=0 "$B/store2" gap "$W/store-gap-nc.svcd" > "$W/store.gapnc.out" 2>&1; rc=$?
+grep '^FAIL' "$W/store.gapnc.out"
+check "store: ... and without a cache: $(tail -1 "$W/store.gapnc.out")" \
+    $([ $rc = 0 ] && grep -qx 'store2 gap: 37 passed, 0 failed' "$W/store.gapnc.out"; echo $?)
+# One look at what a writer has not saved yet: behind a segment that is
+# being saved (its saver held) the open one, a segment saved ahead of it,
+# and nothing from the cache for a segment whose file is gone
+"$B/store2" unsaved "$W/store-unsaved.svcd" > "$W/store.unsaved.out" 2>&1; rc=$?
+grep '^FAIL' "$W/store.unsaved.out"
+check "store: the segments not saved yet, in one look: $(tail -1 "$W/store.unsaved.out")" \
+    $([ $rc = 0 ] && grep -qx 'store2 unsaved: 24 passed, 0 failed' "$W/store.unsaved.out"; echo $?)
+SVCD_CACHE=0 "$B/store2" unsaved "$W/store-unsaved-nc.svcd" > "$W/store.unsavednc.out" 2>&1; rc=$?
+grep '^FAIL' "$W/store.unsavednc.out"
+check "store: ... and without a cache there is none: $(tail -1 "$W/store.unsavednc.out")" \
+    $([ $rc = 0 ] && grep -qx 'store2 unsaved: 4 passed, 0 failed' "$W/store.unsavednc.out"; echo $?)
 
 # 2. Every case: the store checks, and what it holds is the golden,
 # replayed whole and segment by segment
@@ -222,12 +243,71 @@ r=$("$svcd" eval "$W/widths.svcd" 7500ps 'top.l*' f32 | tr '\n' ' ')
 check "5: eval with globs: $r" \
     $([ "$r" = "top.f32 400c000000000000 3.5 L top.lp 3fe6666660000000 0.69999998807907104 L top.lps 4020000000006df3 8.0000000000499991 S 7 -9 " ] \
       && [ "$("$svcd" eval "$W/widths.svcd" 7500ps 'top.l*' f32 --from-start | tr '\n' ' ')" = "$r" ] \
-      && [ -z "$("$svcd" eval "$W/widths.svcd" 7500ps nosuch)" ] \
-      && [ "$("$svcd" eval "$W/select.svcd" 100ns a b c d | tr '\n' ' ')" = "top.a 7ff8000000000002 nan U top.b 7ff8000000000002 nan U top.c 7ff8000000000002 nan U " ]; echo $?)
-"$svcd" eval "$W/ramp.svcd" 15 > /dev/null 2> "$W/eval-bad.err"; rc=$?
+      && [ -z "$("$svcd" eval "$W/widths.svcd" 7500ps nosuch 2> /dev/null)" ] \
+      && [ "$("$svcd" eval "$W/select.svcd" 100ns a b c d 2> /dev/null | tr '\n' ' ')" = "top.a 7ff8000000000002 nan U top.b 7ff8000000000002 nan U top.c 7ff8000000000002 nan U " ]; echo $?)
+# A GLOB that gives no line is said, and the exit is 1: one that matches
+# no variable, one that matches only variables that are not real (d is 8
+# bits); the lines of the others are printed all the same
+for fs in "" --from-start; do
+    "$svcd" eval "$W/widths.svcd" 7500ps nosuch $fs > "$W/eval-glob.out" 2> "$W/eval-glob.err"; rc=$?
+    check "5: eval $fs with a GLOB that matches nothing: exit $rc, $(cat "$W/eval-glob.err")" \
+        $([ $rc = 1 ] && [ ! -s "$W/eval-glob.out" ] && [ "$(cat "$W/eval-glob.err")" = "svcd: eval: no variable matches 'nosuch'" ]; echo $?)
+    "$svcd" eval "$W/select.svcd" 100ns a 'no*' d $fs > "$W/eval-glob.out" 2> "$W/eval-glob.err"; rc=$?
+    check "5: eval $fs with GLOBs of which one matches a real variable: its line, exit $rc, $(tr '\n' ';' < "$W/eval-glob.err")" \
+        $([ $rc = 1 ] && [ "$(cat "$W/eval-glob.out")" = "top.a 7ff8000000000002 nan U" ] \
+          && [ "$(sed -n 1p "$W/eval-glob.err")" = "svcd: eval: no variable matches 'no*'" ] \
+          && [ "$(sed -n 2p "$W/eval-glob.err")" = "svcd: eval: 'd' matches no real variable (1 that is not real)" ] \
+          && [ "$(grep -c . "$W/eval-glob.err")" = 2 ]; echo $?)
+done
+"$svcd" eval "$W/widths.svcd" 7500ps 'top.l*' f32 > /dev/null 2> "$W/eval-glob.err"; rc=$?
+check "5: ... and GLOBs that all match: exit $rc, nothing on stderr" $([ $rc = 0 ] && [ ! -s "$W/eval-glob.err" ]; echo $?)
+"$svcd" eval "$W/ramp.svcd" 15 > "$W/eval-bad.out" 2> "$W/eval-bad.err"; rc=$?
 check "5: eval with a time without a unit is refused (exit $rc)" $([ $rc = 1 ] && grep -q 'is not a time' "$W/eval-bad.err"; echo $?)
-"$svcd" eval "$here/rust/tests/data/types.svcd" 15ns > /dev/null 2> "$W/eval-r1.err"; rc=$?
-check "5: eval of a store with r1 records ($(cat "$W/eval-r1.err"))" $([ $rc = 1 ] && grep -qx 'eval: this store has r1 records' "$W/eval-r1.err"; echo $?)
+check "5: ... and says that a unit is needed, with the time as it could be ($(cat "$W/eval-bad.err"))" \
+    $([ ! -s "$W/eval-bad.out" ] \
+      && [ "$(cat "$W/eval-bad.err")" = "svcd: eval: '15' is not a time: it needs a unit (s ms us ns ps fs as zs), e.g. 15ns" ]; echo $?)
+"$svcd" eval "$W/ramp.svcd" 1e-7 > "$W/eval-bad.out" 2> "$W/eval-bad.err"; rc=$?
+check "5: eval with a time like 1e-7 (exit $rc): $(cat "$W/eval-bad.err")" \
+    $([ $rc = 1 ] && [ ! -s "$W/eval-bad.out" ] \
+      && [ "$(cat "$W/eval-bad.err")" = "svcd: eval: '1e-7' is not a time: a time is a decimal number with a unit (s ms us ns ps fs as zs) and no exponent, e.g. 100ns, 1.5us, 250as" ]; echo $?)
+"$svcd" eval "$W/ramp.svcd" 15xs > /dev/null 2> "$W/eval-bad.err"; rc=$?
+check "5: eval with a unit that is none (exit $rc): $(cat "$W/eval-bad.err")" \
+    $([ $rc = 1 ] && grep -q "^svcd: eval: '15xs' is not a time: a decimal number with a unit (s ms us ns ps fs as zs), e.g. 102ns" "$W/eval-bad.err"; echo $?)
+# The message says what is wrong with the text: a unit is missing only
+# where adding one makes a time; an exponent is one with a unit behind it
+# too; and what strtod would take ("inf", "0x10") is no exponent
+bad_time() { "$svcd" eval "$W/ramp.svcd" "$1" 2>&1 > /dev/null | sed "s/^svcd: eval: '$1' is not a time: //"; }
+m_unit='it needs a unit (s ms us ns ps fs as zs), e.g.'
+m_exp='a time is a decimal number with a unit (s ms us ns ps fs as zs) and no exponent, e.g. 100ns, 1.5us, 250as'
+m_any='a decimal number with a unit (s ms us ns ps fs as zs), e.g. 102ns, 1.5us, 250as; 0 needs none'
+bad=0
+for t in 1. .5 007; do
+    [ "$(bad_time $t)" = "$m_unit ${t}ns" ] && "$svcd" eval "$W/ramp.svcd" ${t}ns > /dev/null 2>&1 || { bad=$((bad+1)); echo "'$t': $(bad_time $t)"; }
+done
+check "5: a number without a unit: the time it could be is one ($bad of 3 wrong): $(bad_time 1.)" $(eq $bad 0)
+bad=0
+for t in . .. 1.2.3; do
+    [ "$(bad_time $t)" = "$m_any" ] && ! "$svcd" eval "$W/ramp.svcd" ${t}ns > /dev/null 2>&1 || { bad=$((bad+1)); echo "'$t': $(bad_time $t)"; }
+done
+check "5: points that are no number: no unit is suggested ($bad of 3 wrong): $(bad_time .)" $(eq $bad 0)
+bad=0
+for t in 1e-7 5e3 1e-7s 100e-9s 1E3ns 1.5E+3us 2e3xyz; do
+    [ "$(bad_time $t)" = "$m_exp" ] || { bad=$((bad+1)); echo "'$t': $(bad_time $t)"; }
+done
+check "5: an exponent, with a unit or without: said ($bad of 7 wrong): $(bad_time 100e-9s)" $(eq $bad 0)
+bad=0
+for t in inf nan 0x10 1e .e5 e5 1es -5ns; do
+    [ "$(bad_time $t)" = "$m_any" ] || { bad=$((bad+1)); echo "'$t': $(bad_time $t)"; }
+done
+check "5: inf, nan, 0x10 and others that have no exponent: not said ($bad of 8 wrong): $(bad_time inf)" $(eq $bad 0)
+check "5: ... while 0 needs no unit, and 455ns is one" \
+    $([ "$("$svcd" eval "$W/ramp.svcd" 0)" = "top.ramp 0000000000000000 0 S 0 0" ] && "$svcd" eval "$W/ramp.svcd" 455ns | grep -q '^top.ramp .* S 45 -8$'; echo $?)
+"$svcd" eval "$here/rust/tests/data/types.svcd" 15ns > "$W/eval-r1.out" 2> "$W/eval-r1.err"; rc=$?
+check "5: eval of a store with r1 records says what to use instead ($(cat "$W/eval-r1.err"))" \
+    $([ $rc = 1 ] && [ ! -s "$W/eval-r1.out" ] \
+      && grep -qx "svcd: eval: this store has r1 records: its reals are values at the time steps, with nothing to work out between them; svcd export-events $here/rust/tests/data/types.svcd --reals lists them" "$W/eval-r1.err"; echo $?)
+check "5: ... and that command does list them ($("$svcd" export-events "$here/rust/tests/data/types.svcd" --reals 2> /dev/null | grep -c '^L ') L lines)" \
+    $("$svcd" export-events "$here/rust/tests/data/types.svcd" --reals 2> /dev/null | grep -q '^L '; echo $?)
 
 # ... and a model of the cases and of the rule that shares no code with
 # the library gives the goldens, events and evaluations
@@ -270,7 +350,7 @@ check "6: the var lines: flags of the low-precision ones" \
 "$gen" "$W/bad-lowprec.svcd" bad-lowprec > /dev/null 2>&1
 "$svcd" check "$W/bad-lowprec.svcd" > /dev/null 2> "$W/bad-lowprec.err"; rc=$?
 check "6: bad-lowprec: svcd check fails ($(cat "$W/bad-lowprec.err"))" \
-    $([ $rc = 1 ] && grep -qx 'segment 0: a low-precision variable is stored wide (variable 3)' "$W/bad-lowprec.err"; echo $?)
+    $([ $rc = 1 ] && grep -qx 'svcd: segment 0: a low-precision variable is stored wide (variable 3)' "$W/bad-lowprec.err"; echo $?)
 check "6: ... while its events read (the wide record is what it says)" \
     $("$svcd" export-events "$W/bad-lowprec.svcd" 2>/dev/null | grep -qx 'L 4 3fc999999999999a # 0.20000000000000001'; echo $?)
 
@@ -330,12 +410,12 @@ check "9: ... also for its first segment alone (exit $rc), while tri's second gi
 "$svcd" export-vcd "$W/burst.svcd" -o "$W/burst.vcd" 2> "$W/burst.vcd.err"; rc=$?
 check "9: export-vcd refuses it and writes no file: exit $rc, $(cat "$W/burst.vcd.err")" \
     $([ $rc = 1 ] && [ ! -e "$W/burst.vcd" ] \
-      && grep -qx 'export-vcd: this store has steps finer than its unit (use svcd export-events)' "$W/burst.vcd.err"; echo $?)
+      && grep -qx 'svcd: export-vcd: this store has steps finer than its unit (use svcd export-events)' "$W/burst.vcd.err"; echo $?)
 "$gen" "$W/ramp-as.svcd" ramp --unit-exp -18 > /dev/null 2>&1
 "$svcd" export-vcd "$W/ramp-as.svcd" -o "$W/ramp-as.vcd" 2> "$W/ramp-as.vcd.err"; rc=$?
 check "9: export-vcd of ramp with a store unit of 1 as: exit $rc, $(cat "$W/ramp-as.vcd.err")" \
     $([ $rc = 1 ] && [ ! -e "$W/ramp-as.vcd" ] \
-      && grep -qx 'export-vcd: the store unit is below 1 fs, the finest VCD has (use svcd export-events)' "$W/ramp-as.vcd.err"; echo $?)
+      && grep -qx 'svcd: export-vcd: the store unit is below 1 fs, the finest VCD has (use svcd export-events)' "$W/ramp-as.vcd.err"; echo $?)
 "$svcd" export-events "$W/ramp-as.svcd" | sed 's/^unit 1e-18$/unit 1e-15/' > "$W/ramp-as.ev"
 check "9: ... its events are the golden but for the unit line" \
     $("$svcd" export-events "$W/ramp-as.svcd" | grep -qx 'unit 1e-18' && cmp -s "$W/ramp-as.ev" "$G/ams-ramp.events"; echo $?)
@@ -482,8 +562,10 @@ check "13: held: after it goes on (exit $rc) the export equals the ramp golden" 
 # A step that records nothing still moves the time reached, also when the
 # open segment is empty: tri sealed at every step, stopped inside the
 # step after the one without values (14.5 us)
+# (the writer saves its segments itself, at the seal: forked savers can
+# still be writing when it says it is held, and segment 14 has to be there)
 H=$W/held2.svcd
-"$gen" "$H" tri --seal-steps 1 --hold-at 16 > "$H.out" 2> "$H.err" &
+SVCD_NOFORK=1 "$gen" "$H" tri --seal-steps 1 --hold-at 16 > "$H.out" 2> "$H.err" &
 wp=$!; pids="$pids $wp"
 k=0; while ! grep -q '^held$' "$H.out" 2>/dev/null && [ $k -lt 250 ]; do k=$((k+1)); sleep 0.02; done
 "$svcd" cache "$H" > "$W/held2.cache" 2>&1
@@ -728,7 +810,7 @@ check "17: beyond: the token API refuses it, whole and by segment (exits $rc $rc
 "$svcd" export-vcd "$S" -o "$W/beyond.vcd" 2> "$W/beyond.vcd.err"; rc=$?
 check "17: beyond: export-vcd refuses it and writes no file (exit $rc): $(cat "$W/beyond.vcd.err")" \
     $([ $rc = 1 ] && [ ! -e "$W/beyond.vcd" ] \
-      && grep -qx 'export-vcd: this store has times beyond 64 bits of its unit (use svcd export-events)' "$W/beyond.vcd.err"; echo $?)
+      && grep -qx 'svcd: export-vcd: this store has times beyond 64 bits of its unit (use svcd export-events)' "$W/beyond.vcd.err"; echo $?)
 # ... and in the open segment of a running writer, where only the replay
 # itself can find it: a step beyond, or the end alone
 for c in beyond-open beyond-end-open; do
@@ -793,7 +875,7 @@ wp=$!; pids="$pids $wp"
 k=0; while ! grep -q '^held$' "$O.out" 2>/dev/null && [ $k -lt 250 ]; do k=$((k+1)); sleep 0.02; done
 "$svcd" export-events "$O" --parts > "$W/bad-open-base.ev" 2> "$W/bad-open-base.ev.err"; rc=$?
 check "17: bad-open-base: bytes committed without a time base (exit $rc, $(cat "$W/bad-open-base.ev.err"); $("$B/store2" open "$O"))" \
-    $([ $rc = 1 ] && grep -qx 'replay: the open segment has no time base' "$W/bad-open-base.ev.err" \
+    $([ $rc = 1 ] && grep -qx 'svcd: replay: the open segment has no time base' "$W/bad-open-base.ev.err" \
       && ! grep -q '^T ' "$W/bad-open-base.ev" && "$B/store2" open "$O" | grep -q '^open 0 committed [1-9][0-9]* base none$'; echo $?)
 # ... also when the caller gives no error buffer, or one of 8 bytes (the
 # export looks at how the tail replay failed, not at its text)
@@ -889,8 +971,12 @@ copy "$S" "$R"; poke "$R/000002.seg" 8 '\001'
 "$svcd" check "$R" > "$W/refs.out" 2> "$W/refs.err"; rc=$?
 check "16: a segment head with version 1: svcd check names it ($(cat "$W/refs.err"))" \
     $([ $rc = 1 ] && grep -qx "svcd: $R: 000002.seg has format 1, the schema says 2" "$W/refs.err"; echo $?)
-check "16: ... info opens the store without it (5 segments)" \
-    $("$svcd" info "$R" 2>/dev/null | grep -qx 'segments  5'; echo $?)
+# (the segments are 0, 1, ... as far as they are there: index i is segment
+# i, so the three after the one left out are not read as segments 2 to 4)
+"$svcd" info "$R" > "$W/refs.info" 2> /dev/null; rc=$?
+check "16: ... info opens the store without it (exit $rc): the segments before it, and it says what is after ($(grep '^gap' "$W/refs.info"))" \
+    $([ $rc = 0 ] && grep -qx 'segments  2' "$W/refs.info" \
+      && grep -qx 'gap       no segment 2: 3 segment files after it are not read (svcd check)' "$W/refs.info"; echo $?)
 copy "$S" "$R"; poke "$R/000005.seg" 8 '\003'; poke "$R/000000.seg" 8 '\007'
 "$svcd" check "$R" > /dev/null 2> "$W/refs2.err"; rc=$?
 check "16: two such segments: the first is named ($(cat "$W/refs2.err"))" \
@@ -924,7 +1010,7 @@ check "16: tri with a segment head of version 1: svcd check names it ($(cat "$W/
 "$gen" "$W/bad-records.svcd" bad-records > /dev/null 2>&1
 "$svcd" info "$W/bad-records.svcd" > "$W/badrec.out" 2> "$W/badrec.err"; rc=$?
 check "16: bad-records: svcd info says so ($(cat "$W/badrec.err"))" \
-    $(grep -qx 'schema: nvc records r3; this svcd reads r1 and r2 (update svcd)' "$W/badrec.err" && grep -qx 'format    2' "$W/badrec.out"; echo $?)
+    $(grep -qx 'svcd: schema: nvc records r3; this svcd reads r1 and r2 (update svcd)' "$W/badrec.err" && grep -qx 'format    2' "$W/badrec.out"; echo $?)
 for cmd in check export-events eval; do
     # (eval takes a time)
     "$svcd" $cmd "$W/bad-records.svcd" $([ $cmd = eval ] && echo 1ns) > "$W/badrec2.out" 2> "$W/badrec2.err"; rc=$?
@@ -936,21 +1022,22 @@ done
 copy "$W/ramp.svcd" "$R"; poke "$R/schema" 36 '\012'
 "$svcd" check "$R" > /dev/null 2> "$W/refmul.err"; rc=$?
 check "16: r2 records with a store unit of 10 fs ($(cat "$W/refmul.err"))" \
-    $([ $rc = 1 ] && grep -qx 'schema: r2 records need a store unit of 1 x 10^n s' "$W/refmul.err"; echo $?)
+    $([ $rc = 1 ] && grep -qx 'svcd: schema: r2 records need a store unit of 1 x 10^n s' "$W/refmul.err"; echo $?)
 copy "$W/ramp.svcd" "$R"; poke "$R/schema" 36 '\000'
 "$svcd" check "$R" > /dev/null 2> "$W/refnou.err"; rc=$?
 check "16: r2 records without a store unit ($(cat "$W/refnou.err"))" \
-    $([ $rc = 1 ] && grep -qx 'schema: r2 records need a store unit of 1 x 10^n s' "$W/refnou.err"; echo $?)
+    $([ $rc = 1 ] && grep -qx 'svcd: schema: r2 records need a store unit of 1 x 10^n s' "$W/refnou.err"; echo $?)
 # What svcd check finds in an r2 store, each in a store written by hand
 # (tests/ams_gen.c); the ones the replay itself refuses are refused by
-# every reader
+# every reader.  (MESSAGE is the library's; the tool puts its "svcd: "
+# before it, as before every message it prints)
 bad() { # CASE MESSAGE [replay]
     "$gen" "$W/$1.svcd" $1 > /dev/null 2>&1; rcg=$?
     "$svcd" check "$W/$1.svcd" > /dev/null 2> "$W/$1.err"; rc=$?
-    check "16: $1: svcd check fails (exits $rcg $rc): $(cat "$W/$1.err")" $([ "$rcg $rc" = "0 1" ] && grep -qx "$2" "$W/$1.err"; echo $?)
+    check "16: $1: svcd check fails (exits $rcg $rc): $(cat "$W/$1.err")" $([ "$rcg $rc" = "0 1" ] && grep -qx "svcd: $2" "$W/$1.err"; echo $?)
     "$svcd" export-events "$W/$1.svcd" > /dev/null 2> "$W/$1.ev.err"; rc=$?
     if [ "${3:-}" = replay ]; then
-        check "16: $1: ... and export-events (exit $rc)" $([ $rc = 1 ] && grep -qx "$2" "$W/$1.ev.err"; echo $?)
+        check "16: $1: ... and export-events (exit $rc)" $([ $rc = 1 ] && grep -qx "svcd: $2" "$W/$1.ev.err"; echo $?)
     else
         check "16: $1: ... while export-events reads it (exit $rc)" $(eq $rc 0)
     fi
@@ -974,6 +1061,312 @@ SVCD_ZSTD=0 "$gen" "$W/ramp-raw.svcd" ramp > /dev/null 2>&1
 copy "$W/ramp-raw.svcd" "$R"; poke "$R/000000.seg" 300 '\377'
 "$svcd" check "$R" > /dev/null 2> "$W/refdmg.err"; rc=$?
 check "16: a byte changed in a segment's log: svcd check fails ($(cat "$W/refdmg.err"))" $(eq $rc 1)
+
+# 18. (not in the spec's list) A store that is being written: `svcd eval`
+# and `svcd info` take in what is committed in the open segment, and eval
+# refuses a time the run has not reached instead of carrying the last
+# saved event on.  tri held inside the step at 18 us: two segments saved
+# (to 7 us, to 14.5 us), the steps at 15, 16 and 17 us in the open one.
+# The writer saves its segments itself, at the seal: forked savers can
+# still be writing when it says it is held (a segment that is being saved
+# is not one of the store's yet: section 20 has that, with held_f)
+held() { h_nofork=1; held_start "$@"; }
+held_f() { h_nofork=0; held_start "$@"; }
+held_start() { # STORE CASE ARGS...: start the writer, wait until it holds
+    h_s=$1; shift
+    SVCD_NOFORK=$h_nofork "$gen" "$h_s" "$@" > "$h_s.out" 2> "$h_s.err" &
+    wp=$!; pids="$pids $wp"
+    k=0; while ! grep -q '^held$' "$h_s.out" 2>/dev/null && [ $k -lt 250 ]; do k=$((k+1)); sleep 0.02; done
+}
+# eval both ways: "LINES|exit|stderr" of each must be the same
+both() { # STORE TIME
+    b1=$("$svcd" eval "$1" "$2" 2> "$W/both.err"); b1="$b1|$?|$(cat "$W/both.err")"
+    b2=$("$svcd" eval "$1" "$2" --from-start 2> "$W/both.err"); b2="$b2|$?|$(cat "$W/both.err")"
+    [ "$b1" = "$b2" ] && echo "$b1" || echo "DIFFER: $b1 / $b2"
+}
+H=$W/run-tri.svcd
+held "$H" tri --hold-at 19
+r=$(both "$H" 16500ns | tr '\n' ' ')
+check "18: running: eval at 16.5 us reads the open segment: $r" \
+    $(eq "$r" "top.tri 3fe8000000000000 0.75 S 16 -6 top.saw 3fe0000000000000 0.5 S 16 -6|0| ")
+bad=0
+for t in 0 3us 7500ns 14us 14500ns 14700ns 15us 16500ns 16999999ps 17us; do
+    [ "$(both "$H" $t)" = "$("$svcd" eval "$W/tri.svcd" $t)|0|" ] || { bad=$((bad+1)); echo "at $t: $(both "$H" $t)"; }
+done
+check "18: running: at ten times up to the time reached (17 us), in each segment and the open one: what the finished store gives ($bad differ)" $(eq $bad 0)
+r=$(both "$H" 17001ns)
+check "18: running: a time after the time reached is refused: $r" \
+    $(eq "$r" "|1|svcd: eval: 17.001us is after the time the run has reached (17us): not known yet")
+r=$(both "$H" 18us)
+check "18: running: ... also the time of the step being written (not committed)" \
+    $(eq "$r" "|1|svcd: eval: 18us is after the time the run has reached (17us): not known yet")
+"$svcd" info "$H" > "$W/run-tri.info" 2>&1
+check "18: running: info: the open segment, the time reached, the counts with it ($(grep '^open' "$W/run-tri.info"); $(grep '^time' "$W/run-tri.info"))" \
+    $(grep -qx 'segments  2' "$W/run-tri.info" \
+      && grep -qx 'open      segment 2, [1-9][0-9]* bytes committed through t 17000000 (open)' "$W/run-tri.info" \
+      && grep -qx 'time      0 .. 17000000  (0s .. 17us)' "$W/run-tri.info" \
+      && grep -qx 'units     1 us x 3 segments (the last is the open one)' "$W/run-tri.info" \
+      && grep -qx 'changes   54 of 3 variables in 18 time steps, 18 delta cycles (with the open segment)' "$W/run-tri.info" \
+      && grep -qx 'reals     2 variables (0 low-precision): 36 events, 36 with a slope; narrow: 36 levels, 36 slopes' "$W/run-tri.info" \
+      && grep -q '^run .*(running, ' "$W/run-tri.info"; echo $?)
+# The same run read where its open segment cannot be (no cache: as from
+# another host): the saved segments end at 14.5 us, and the run is not
+# finished
+r=$(SVCD_CACHE=0 "$svcd" eval "$H" 16500ns 2>&1); rc=$?
+check "18: running, the open segment out of reach: refused after the last seal (exit $rc): $r" \
+    $([ $rc = 1 ] && [ "$r" = "svcd: eval: 16.5us is after the end of the last saved segment (14.5us); the run is not finished and its open segment cannot be read from here" ]; echo $?)
+check "18: ... while 14.5 us and before are read" \
+    $([ "$(SVCD_CACHE=0 "$svcd" eval "$H" 14500ns 2>&1)" = "$("$svcd" eval "$W/tri.svcd" 14500ns)" ] \
+      && [ "$(SVCD_CACHE=0 "$svcd" eval "$H" 3us --from-start 2>&1)" = "$("$svcd" eval "$W/tri.svcd" 3us)" ]; echo $?)
+: > "$H.go"
+wait_w $wp; rc=$?
+infos "$H" > "$W/run-tri.info2"
+check "18: finished (exit $rc): info is the golden's, eval after the end gives the last events as before" \
+    $([ $rc = 0 ] && cmp -s "$W/run-tri.info2" "$G/ams-tri.info" && ! "$svcd" info "$H" | grep -q '^open\|open segment\|^gap' \
+      && [ "$(both "$H" 17001ns)" = "$("$svcd" eval "$W/tri.svcd" 17001ns)|0|" ] \
+      && [ "$(both "$H" 7s)" = "$("$svcd" eval "$W/tri.svcd" 7s)|0|" ] && [ -n "$("$svcd" eval "$W/tri.svcd" 7s)" ]; echo $?)
+
+# No segment saved yet: ramp held inside step 50 (500 ns), 50 steps
+# committed
+H=$W/run-ramp.svcd
+held "$H" ramp --hold-at 50
+r=$(both "$H" 15ns)
+check "18: running, nothing saved: eval at 15 ns: $r" $(eq "$r" "top.ramp 3fd8000000000000 0.375 S 1 -8|0|")
+check "18: running, nothing saved: at the time reached (490 ns) what the finished store gives" \
+    $(eq "$(both "$H" 490ns)" "$("$svcd" eval "$W/ramp.svcd" 490ns)|0|")
+r=$(both "$H" 495ns)
+check "18: running, nothing saved: after it: $r" \
+    $(eq "$r" "|1|svcd: eval: 495ns is after the time the run has reached (490ns): not known yet")
+"$svcd" info "$H" > "$W/run-ramp.info" 2>&1
+check "18: running, nothing saved: info ($(grep '^changes' "$W/run-ramp.info"))" \
+    $(grep -qx 'segments  0' "$W/run-ramp.info" \
+      && grep -qx 'open      segment 0, [1-9][0-9]* bytes committed through t 490000000 (open)' "$W/run-ramp.info" \
+      && grep -qx 'time      0 .. 490000000  (0s .. 490ns)' "$W/run-ramp.info" \
+      && grep -qx 'units     1 ns x 1 segment (the last is the open one)' "$W/run-ramp.info" \
+      && grep -qx 'changes   50 of 1 variables in 50 time steps, 50 delta cycles (with the open segment)' "$W/run-ramp.info" \
+      && grep -qx 'reals     1 variable (0 low-precision): 50 events, 50 with a slope; narrow: 50 levels, 50 slopes' "$W/run-ramp.info"; echo $?)
+: > "$H.go"
+wait_w $wp; rc=$?
+check "18: ... finished (exit $rc): the golden's info" $([ $rc = 0 ] && infos "$H" | cmp -s - "$G/ams-ramp.info"; echo $?)
+
+# A step that recorded nothing moves the time reached: tri sealed at every
+# step, held inside the step after the one without values (14.5 us).  The
+# open segment is empty; its time says how far the run is
+H=$W/run-tri1.svcd
+held "$H" tri --seal-steps 1 --hold-at 16
+check "18: running, an empty open segment: 14.5 us is reached ($(both "$H" 14500ns | tr '\n' ' '))" \
+    $(eq "$(both "$H" 14500ns)" "$("$svcd" eval "$W/tri.svcd" 14500ns)|0|")
+r=$(both "$H" 14501ns)
+check "18: running, an empty open segment: 14.501 us is not: $r" \
+    $(eq "$r" "|1|svcd: eval: 14.501us is after the time the run has reached (14.5us): not known yet")
+"$svcd" info "$H" > "$W/run-tri1.info" 2>&1
+check "18: running, an empty open segment: info ($(grep '^time' "$W/run-tri1.info"))" \
+    $(grep -qx 'segments  15' "$W/run-tri1.info" \
+      && grep -qx 'open      segment 15, 0 bytes committed through t 14500000 (open)' "$W/run-tri1.info" \
+      && grep -qx 'time      0 .. 14500000  (0s .. 14.5us)' "$W/run-tri1.info" \
+      && grep -qx 'units     1 us x 15 segments' "$W/run-tri1.info" \
+      && grep -qx 'changes   45 of 3 variables in 15 time steps, 15 delta cycles (with the open segment)' "$W/run-tri1.info"; echo $?)
+: > "$H.go"
+wait_w $wp
+
+# Nothing committed at all: held inside the first step
+H=$W/run-start.svcd
+held "$H" ramp --hold-at 0
+r=$(both "$H" 0)
+check "18: running, at its start: eval says so: $r" \
+    $(eq "$r" "|1|svcd: eval: nothing is recorded yet (the run is at its start)")
+"$svcd" info "$H" > "$W/run-start.info" 2>&1
+check "18: running, at its start: info has the open segment and no time ($(grep '^open' "$W/run-start.info"))" \
+    $(grep -qx 'segments  0' "$W/run-start.info" \
+      && grep -qx 'open      segment 0, 0 bytes committed through t 0 (open)' "$W/run-start.info" \
+      && ! grep -q '^time' "$W/run-start.info" \
+      && grep -qx 'changes   0 of 1 variables in 0 time steps, 0 delta cycles (with the open segment)' "$W/run-start.info"; echo $?)
+: > "$H.go"
+wait_w $wp
+
+# 19. (not in the spec's list) A segment file after a number that has
+# none: the segments are 0, 1, ... as far as they are there.  The savers
+# of a running writer finish out of order, so readers see this for a
+# moment; here it stays.  tri without its third segment: what is read is
+# what the store cut after its second segment holds, not segment 3 taken
+# for segment 2
+P=$W/gap.svcd; Q=$W/gap-cut.svcd
+copy "$W/tri.svcd" "$P"; rm -f "$P/000002.seg"
+copy "$W/tri.svcd" "$Q"; rm -f "$Q"/00000[2-5].seg
+"$svcd" export-events "$Q" > "$W/gap-cut.ev" 2> /dev/null
+"$svcd" export-events "$P" > "$W/gap.ev" 2> "$W/gap.ev.err"; rc=$?
+"$svcd" export-events "$P" --parts > "$W/gap.evp" 2> /dev/null; rcp=$?
+check "19: a gap: export-events ends before it, whole and by parts ($(grep -c '^T ' "$W/gap.ev") steps), and says so (exits $rc $rcp): $(cat "$W/gap.ev.err")" \
+    $([ "$rc $rcp" = "1 1" ] && [ "$(grep -c '^T ' "$W/gap.ev")" = 15 ] && cmp -s "$W/gap.ev" "$W/gap-cut.ev" && cmp -s "$W/gap.evp" "$W/gap-cut.ev" \
+      && [ "$(cat "$W/gap.ev.err")" = "svcd: export-events: segment 2 is missing: the export ends before it (3 later segment files are not read)" ]; echo $?)
+"$B/nvc_parts" "$P" -v > "$W/gap.parts" 2>&1; rc=$?
+"$B/nvc_parts" "$Q" -v > "$W/gap-cut.parts" 2>&1
+check "19: a gap: the token replays, whole and by segment, agree and are the cut store's (exit $rc, $(grep -c '^T' "$W/gap.parts") steps: 15 each, 2 segments)" \
+    $([ $rc = 0 ] && [ "$(grep -c '^T' "$W/gap.parts")" = 30 ] && grep -qx '== segment-wise (2)' "$W/gap.parts" \
+      && cmp -s "$W/gap.parts" "$W/gap-cut.parts"; echo $?)
+"$svcd" check "$P" > /dev/null 2> "$W/gap.check.err"; rc=$?
+check "19: a gap: svcd check (exit $rc): $(cat "$W/gap.check.err")" \
+    $([ $rc = 1 ] && [ "$(cat "$W/gap.check.err")" = "svcd: $P: segment 2 missing" ]; echo $?)
+"$svcd" info "$P" > "$W/gap.info" 2>&1
+check "19: a gap: info: $(grep '^gap' "$W/gap.info")" \
+    $(grep -qx 'segments  2' "$W/gap.info" && grep -qx 'time      0 .. 14500000  (0s .. 14.5us)' "$W/gap.info" \
+      && grep -qx 'gap       no segment 2: 3 segment files after it are not read (svcd check)' "$W/gap.info" \
+      && grep -qx 'changes   45 of 3 variables in 15 time steps, 15 delta cycles' "$W/gap.info"; echo $?)
+r=$(both "$P" 20us)
+check "19: a gap: eval after the segments that are there is refused: $r" \
+    $(eq "$r" "|1|svcd: eval: 20us is after the end of segment 1 (14.5us), and segment 2 is missing (3 later segment files are there)")
+check "19: a gap: eval within them is the store's" $(eq "$(both "$P" 14500ns)" "$("$svcd" eval "$W/tri.svcd" 14500ns)|0|")
+"$svcd" export-vcd "$P" -o "$W/gap.vcd" 2> "$W/gap.vcd.err"; rc=$?
+"$svcd" export-vcd "$Q" -o "$W/gap-cut.vcd" 2> /dev/null
+check "19: a gap: export-vcd (exit $rc) writes the cut store's file and says so" \
+    $([ $rc = 1 ] && cmp -s "$W/gap.vcd" "$W/gap-cut.vcd" \
+      && grep -qx 'svcd: export-vcd: segment 2 is missing: the export ends before it (3 later segment files are not read)' "$W/gap.vcd.err"; echo $?)
+# A segment that goes on with the step the one before the gap ended in is
+# not taken for the next one: revisit's segments 1 and 2 both continue the
+# step at 20 ns that segment 0 ends with; without segment 1 the replay of
+# segment 0 must not fold segment 2 into it
+P=$W/gap-rev.svcd; Q=$W/gap-rev-cut.svcd
+copy "$W/revisit.svcd" "$P"; rm -f "$P/000001.seg"
+copy "$W/revisit.svcd" "$Q"; rm -f "$Q"/00000[1-9].seg
+"$svcd" export-events "$Q" > "$W/gap-rev-cut.ev" 2> /dev/null
+"$svcd" export-events "$P" > "$W/gap-rev.ev" 2> /dev/null; rc=$?
+check "19: a gap before a continuation segment: the step is not continued from it (exit $rc, $(at "$W/gap-rev.ev" "2 -8" | sed -n 2p))" \
+    $([ $rc = 1 ] && cmp -s "$W/gap-rev.ev" "$W/gap-rev-cut.ev" && at "$W/gap-rev.ev" "2 -8" | grep -qx 'L 1 4000000000000000 # 2' \
+      && "$svcd" export-events "$W/revisit.svcd" | grep -qx 'L 1 400c000000000000 # 3.5'; echo $?)
+# ... and with the segment back the store is whole
+cp "$W/tri.svcd/000002.seg" "$W/gap.svcd/"
+check "19: the gap filled: the golden, and svcd check" \
+    $("$svcd" export-events "$W/gap.svcd" 2> /dev/null | cmp -s - "$G/ams-tri.events" && "$svcd" check "$W/gap.svcd" > /dev/null 2>&1 \
+      && ! "$svcd" info "$W/gap.svcd" | grep -q '^gap'; echo $?)
+
+# 20. (not in the spec's list) A segment that is sealed and still being
+# saved: its file is not there yet, and the open segment is the one
+# behind it.  One look has both, so `svcd eval` and `svcd info` go as far
+# as the run has got, not as far as its last seal.  tri held inside the
+# step at 18 us, the saver of segment 1 held before it writes: segment 0
+# saved (to 7 us), segment 1 sealed (to 14.5 us), the steps at 15, 16 and
+# 17 us committed in segment 2
+saved() { # STORE N: wait until N segment files are there
+    k=0; while [ "$(ls "$1" 2>/dev/null | grep -c '\.seg$')" != "$2" ] && [ $k -lt 500 ]; do k=$((k+1)); sleep 0.02; done
+}
+H=$W/save-tri.svcd
+held_f "$H" tri --hold-at 19 --hold-save 1
+saved "$H" 1
+bad=0
+for t in 0 3us 7500ns 8us 14us 14500ns 14700ns 15us 16500ns 16999999ps 17us; do
+    [ "$(both "$H" $t)" = "$("$svcd" eval "$W/tri.svcd" $t)|0|" ] || { bad=$((bad+1)); echo "at $t: $(both "$H" $t)"; }
+done
+check "20: a segment being saved: at eleven times up to the time reached (17 us), in the saved segment, the one being saved and the open one: what the finished store gives ($bad differ)" $(eq $bad 0)
+r=$(both "$H" 17001ns)
+check "20: being saved: the time reached is the open segment's, not the seal's: $r" \
+    $(eq "$r" "|1|svcd: eval: 17.001us is after the time the run has reached (17us): not known yet")
+"$svcd" info "$H" > "$W/save-tri.info" 2>&1
+check "20: being saved: info: the sealed segment, the open one behind it, the time reached and the counts with both ($(grep '^sealed' "$W/save-tri.info"); $(grep '^time' "$W/save-tri.info"))" \
+    $(grep -qx 'segments  1' "$W/save-tri.info" \
+      && grep -qx 'sealed    segment 1, [1-9][0-9]* bytes through t 14500000 (being saved)' "$W/save-tri.info" \
+      && grep -qx 'open      segment 2, [1-9][0-9]* bytes committed through t 17000000 (open)' "$W/save-tri.info" \
+      && grep -qx 'time      0 .. 17000000  (0s .. 17us)' "$W/save-tri.info" \
+      && grep -qx 'units     1 us x 3 segments (the last is the open one)' "$W/save-tri.info" \
+      && grep -qx 'changes   54 of 3 variables in 18 time steps, 18 delta cycles (with the open segment)' "$W/save-tri.info" \
+      && grep -qx 'reals     2 variables (0 low-precision): 36 events, 36 with a slope; narrow: 36 levels, 36 slopes' "$W/save-tri.info" \
+      && ! grep -q '^gap' "$W/save-tri.info" && [ "$(grep -c '^sealed\|^open' "$W/save-tri.info")" = 2 ]; echo $?)
+r=$(SVCD_CACHE=0 "$svcd" eval "$H" 16500ns 2>&1); rc=$?
+check "20: being saved, read without the cache: the saved segment only (exit $rc): $r" \
+    $([ $rc = 1 ] && [ "$r" = "svcd: eval: 16.5us is after the end of the last saved segment (7us); the run is not finished and its open segment cannot be read from here" ]; echo $?)
+"$svcd" export-events "$H" > "$W/save-tri.ev" 2> /dev/null; rc=$?
+# (the exports read the segment being saved and stop there: at least its
+# 15 steps)
+check "20: being saved: export-events is the start of the golden (exit $rc, $(grep -c '^T ' "$W/save-tri.ev") steps)" \
+    $([ $rc = 0 ] && [ "$(grep -c '^T ' "$W/save-tri.ev")" -ge 15 ] \
+      && head -c "$(wc -c < "$W/save-tri.ev")" "$G/ams-tri.events" | cmp -s - "$W/save-tri.ev"; echo $?)
+# The saver goes on: segment 1 is a segment, nothing else has changed
+: > "$H.save"
+saved "$H" 2
+"$svcd" info "$H" > "$W/save-tri.info2" 2>&1
+check "20: saved: info has two segments and the same open one ($(grep '^open' "$W/save-tri.info2"))" \
+    $(grep -qx 'segments  2' "$W/save-tri.info2" && ! grep -q '^sealed\|^gap' "$W/save-tri.info2" \
+      && [ "$(grep -E '^(open|time|units|changes|reals) ' "$W/save-tri.info2")" = "$(grep -E '^(open|time|units|changes|reals) ' "$W/save-tri.info")" ] \
+      && [ "$(both "$H" 16500ns)" = "$("$svcd" eval "$W/tri.svcd" 16500ns)|0|" ] \
+      && [ "$(both "$H" 17001ns)" = "|1|svcd: eval: 17.001us is after the time the run has reached (17us): not known yet" ]; echo $?)
+: > "$H.go"
+wait_w $wp; rc=$?
+check "20: finished (exit $rc): the golden's info and events" \
+    $([ $rc = 0 ] && infos "$H" | cmp -s - "$G/ams-tri.info" && "$svcd" export-events "$H" 2> /dev/null | cmp -s - "$G/ams-tri.events"; echo $?)
+
+# A segment saved ahead of the one being saved: held inside the step at
+# 25 us, segment 2 (to 22 us) is saved while the saver of segment 1 is
+# held, segment 3 is open with the steps at 23 and 24 us
+H=$W/save-tri2.svcd
+held_f "$H" tri --hold-at 26 --hold-save 1
+saved "$H" 2
+k=0; while ! "$svcd" info "$H" 2> /dev/null | grep -q '^sealed    segment 2, .* (saved)$' && [ $k -lt 250 ]; do k=$((k+1)); sleep 0.02; done
+"$svcd" info "$H" > "$W/save-tri2.info" 2>&1
+check "20: saved ahead: info: $(grep '^sealed\|^open' "$W/save-tri2.info" | tr '\n' ';')" \
+    $(grep -qx 'segments  1' "$W/save-tri2.info" && [ -f "$H/000002.seg" ] && [ ! -f "$H/000001.seg" ] \
+      && grep -qx 'sealed    segment 1, [1-9][0-9]* bytes through t 14500000 (being saved)' "$W/save-tri2.info" \
+      && grep -qx 'sealed    segment 2, [1-9][0-9]* bytes through t 22000000 (saved)' "$W/save-tri2.info" \
+      && grep -qx 'open      segment 3, [1-9][0-9]* bytes committed through t 24000000 (open)' "$W/save-tri2.info" \
+      && grep -qx 'time      0 .. 24000000  (0s .. 24us)' "$W/save-tri2.info" \
+      && grep -qx 'units     1 us x 4 segments (the last is the open one)' "$W/save-tri2.info" \
+      && grep -qx 'changes   75 of 3 variables in 25 time steps, 25 delta cycles (with the open segment)' "$W/save-tri2.info" \
+      && ! grep -q '^gap' "$W/save-tri2.info"; echo $?)
+bad=0
+for t in 7us 14700ns 15us 22us 22500ns 23us 24us; do
+    [ "$(both "$H" $t)" = "$("$svcd" eval "$W/tri.svcd" $t)|0|" ] || { bad=$((bad+1)); echo "at $t: $(both "$H" $t)"; }
+done
+check "20: saved ahead: at seven times in the four segments: what the finished store gives ($bad differ)" $(eq $bad 0)
+r=$(both "$H" 24001ns)
+check "20: saved ahead: after the time reached: $r" \
+    $(eq "$r" "|1|svcd: eval: 24.001us is after the time the run has reached (24us): not known yet")
+: > "$H.save"; : > "$H.go"
+wait_w $wp; rc=$?
+check "20: ... finished (exit $rc): the golden's events" $([ $rc = 0 ] && "$svcd" export-events "$H" 2> /dev/null | cmp -s - "$G/ams-tri.events"; echo $?)
+
+# An empty open segment behind the one being saved: tri sealed at every
+# step, the saver of segment 14 (the step at 14 us) held, the writer held
+# inside the step after the one without values (14.5 us)
+H=$W/save-tri1.svcd
+held_f "$H" tri --seal-steps 1 --hold-at 16 --hold-save 14
+saved "$H" 14
+"$svcd" info "$H" > "$W/save-tri1.info" 2>&1
+check "20: an empty open segment behind one being saved: info ($(grep '^time' "$W/save-tri1.info"))" \
+    $(grep -qx 'segments  14' "$W/save-tri1.info" \
+      && grep -qx 'sealed    segment 14, [1-9][0-9]* bytes through t 14000000 (being saved)' "$W/save-tri1.info" \
+      && grep -qx 'open      segment 15, 0 bytes committed through t 14500000 (open)' "$W/save-tri1.info" \
+      && grep -qx 'time      0 .. 14500000  (0s .. 14.5us)' "$W/save-tri1.info" \
+      && grep -qx 'changes   45 of 3 variables in 15 time steps, 15 delta cycles (with the open segment)' "$W/save-tri1.info"; echo $?)
+check "20: ... 14 us (in the segment being saved) and 14.5 us are read, 14.501 us is not yet: $(both "$H" 14501ns)" \
+    $([ "$(both "$H" 14us)" = "$("$svcd" eval "$W/tri.svcd" 14us)|0|" ] \
+      && [ "$(both "$H" 14500ns)" = "$("$svcd" eval "$W/tri.svcd" 14500ns)|0|" ] \
+      && [ "$(both "$H" 14501ns)" = "|1|svcd: eval: 14.501us is after the time the run has reached (14.5us): not known yet" ]; echo $?)
+: > "$H.save"; : > "$H.go"
+wait_w $wp; rc=$?
+check "20: ... finished (exit $rc): the golden's events" $([ $rc = 0 ] && "$svcd" export-events "$H" 2> /dev/null | cmp -s - "$G/ams-tri.events"; echo $?)
+
+# 21. (not in the spec's list) `svcd info` of a run that is going on is
+# of one look: on its `time` line the end in store units is the exact
+# end's (two looks, a step apart, gave "0 .. 14000000  (0s .. 14.5us)"),
+# and the end never goes back from one info to the next -- also not
+# while a segment is being saved.  integ, a step (1 ps = 1000 fs) every
+# ms, sealed every 1000 steps, polled until it ends
+H=$W/poll-integ.svcd
+"$gen" "$H" integ --live 1 > "$H.out" 2> "$H.err" &
+wp=$!; pids="$pids $wp"
+: > "$W/poll.times"
+while kill -0 $wp 2>/dev/null; do "$svcd" info "$H" 2> /dev/null | grep '^time ' >> "$W/poll.times"; done
+wait $wp; rc=$?
+# "time      0 .. 1234000  (0s .. 1.234ns)": $4 the end in fs, $7 the exact end
+awk '{ x = $7; sub(/\)$/, "", x); u = x; sub(/^[0-9.]+/, "", u); v = x + 0
+       f = u == "s" ? 1e15 : u == "ms" ? 1e12 : u == "us" ? 1e9 : u == "ns" ? 1e6 : u == "ps" ? 1e3 : u == "fs" ? 1 : -1
+       if (f < 0 || sprintf("%.0f", v * f) != $4) { two++; if (two < 4) print "two ends: " $0 }
+       if ($4 + 0 < last) { back++; if (back < 4) print "back: " $0 " after " last }
+       last = $4 + 0; if ($4 != prev) moved++; prev = $4 }
+     END { printf "%d %d %d %d\n", NR, two, back, moved }' "$W/poll.times" > "$W/poll.out"
+grep -v '^[0-9 ]*$' "$W/poll.out"
+set -- $(tail -1 "$W/poll.out")
+check "21: a run going on: $1 infos, $4 different ends: $2 with two ends on the time line, $3 going back (writer exit $rc, $(cat "$H.out"))" \
+    $([ "$2 $3 $rc" = "0 0 0" ] && [ "$1" -ge 200 ] && [ "$4" -ge 100 ] \
+      && "$svcd" info "$H" | grep -qx 'time      0 .. 4999000  (0s .. 4.999ns)'; echo $?)
 
 echo "run-ams: $pass passed, $fail failed"
 [ $fail = 0 ]

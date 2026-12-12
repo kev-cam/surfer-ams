@@ -23,8 +23,14 @@ struct svcd_store {
     char *dialect;
     void *schema;
     size_t schema_len;
+    /* Every segment file, by number: segs[0 .. nfiles).  The store's
+     * segments are the first nsegs of them: 0, 1, ... up to the first
+     * number that is missing, so that index i is segment i (savers can
+     * finish out of order: a file after a gap is no segment until the gap
+     * is filled) */
     svcd_seg_info *segs;
     size_t nsegs;
+    size_t nfiles;
     svcd_cache cache; /* dirfd -1: none */
     int cache_tried;
     uint64_t map_stats[3]; /* from the cache, decompressed into it, into memory (atomic) */
@@ -213,7 +219,8 @@ int svcd_store_rescan(svcd_store *s)
     /* The duplicate shares the directory's offset with every earlier scan,
      * which left it at the end */
     rewinddir(d);
-    size_t before = s->nsegs, n = 0, cap = 0, nbad = 0;
+    const size_t before = s->nsegs, known = s->nfiles;
+    size_t n = 0, cap = 0, nbad = 0, dense = 0;
     svcd_seg_info *segs = NULL;
     struct dirent *e;
     while ((e = readdir(d))) {
@@ -225,14 +232,14 @@ int svcd_store_rescan(svcd_store *s)
         uint64_t seq = strtoull(e->d_name, NULL, 10);
         /* Known segments are not read again */
         const svcd_seg_info *k = NULL;
-        if (before) {
-            size_t lo = 0, hi = before;
+        if (known) {
+            size_t lo = 0, hi = known;
             while (lo < hi) {
                 size_t mid = (lo + hi) / 2;
                 if (s->segs[mid].seq < seq) lo = mid + 1;
                 else hi = mid;
             }
-            if (lo < before && s->segs[lo].seq == seq) k = &s->segs[lo];
+            if (lo < known && s->segs[lo].seq == seq) k = &s->segs[lo];
         }
         if (k) si = *k;
         else if ((why = svcd_scan_seg(s->dirfd, e->d_name, s->format, &si, &version)) != 0) {
@@ -256,11 +263,14 @@ int svcd_store_rescan(svcd_store *s)
     }
     closedir(d);
     if (n) qsort(segs, n, sizeof *segs, svcd_seg_cmp);
+    /* The segments: as far as the numbers are 0, 1, ... with none missing */
+    while (dense < n && segs[dense].seq == dense) ++dense;
     free(s->segs);
     s->segs = segs;
-    s->nsegs = n;
+    s->nsegs = dense;
+    s->nfiles = n;
     s->nbad = nbad;
-    return n > before ? (int)(n - before) : 0;
+    return dense > before ? (int)(dense - before) : 0;
 }
 
 void svcd_store_close(svcd_store *s)
@@ -293,6 +303,16 @@ size_t svcd_store_nsegs(const svcd_store *s) { return s->nsegs; }
 const svcd_seg_info *svcd_store_seg(const svcd_store *s, size_t i)
 {
     return i < s->nsegs ? &s->segs[i] : NULL;
+}
+size_t svcd_store_gap(const svcd_store *s, uint64_t *missing)
+{
+    if (missing) *missing = s->nsegs;
+    return s->nfiles - s->nsegs;
+}
+size_t svcd_store_nfiles(const svcd_store *s) { return s->nfiles; }
+const svcd_seg_info *svcd_store_file(const svcd_store *s, size_t i)
+{
+    return i < s->nfiles ? &s->segs[i] : NULL;
 }
 
 static int svcd_load_block_into(int fd, const svcd_block_head *bh, uint64_t off, void *dst,
@@ -392,11 +412,12 @@ int svcd_store_check(svcd_store *s, char *err, size_t errlen)
                         s->dir, s->bad_name);
         return -1;
     }
+    /* (the segments stop at the first number that has no file) */
+    if (s->nfiles > s->nsegs) {
+        svcd_seterr(err, errlen, "svcd: %s: segment %zu missing", s->dir, s->nsegs);
+        return -1;
+    }
     for (size_t i = 0; i < s->nsegs; ++i) {
-        if (s->segs[i].seq != i) {
-            svcd_seterr(err, errlen, "svcd: %s: segment %zu missing", s->dir, i);
-            return -1;
-        }
         void *log, *kf;
         if (svcd_store_load(s, i, &log, NULL, &kf, NULL, err, errlen)) return -1;
         free(log);
@@ -586,12 +607,21 @@ int svcd_store_map_open(svcd_store *s, uint64_t *seq, const void **log, size_t *
     *vp = NULL;
     svcd_cache *c = svcd_store_cache(s);
     if (!c) return -1;
-    uint64_t next = s->nsegs ? s->segs[s->nsegs - 1].seq + 1 : 0;
-    /* The writer may have sealed a few more since the last rescan */
-    for (int k = 0; k < 8; ++k, ++next) {
+    /* From the first number that is not a segment here.  The writer may
+     * have sealed a few more since the last rescan; and where segment
+     * files are listed after a gap (savers finish out of order, or save
+     * without a cache file) the search goes on past them, a number with
+     * no cache file skipped. */
+    uint64_t next = s->nsegs;
+    const uint64_t top = s->nfiles ? s->segs[s->nfiles - 1].seq + 1 : 0;
+    for (int k = 0; next < top || k < 8; ++next) {
         size_t len;
         void *p = svcd_cache_map(c, next, &len);
-        if (!p) return -1;
+        if (next >= top) ++k;
+        if (!p) {
+            if (next < top) continue;
+            return -1;
+        }
         const svcd_raw_head *h = (const svcd_raw_head *)p;
         if (h->state == SVCD_RAW_OPEN || h->state == SVCD_RAW_SAVING) {
             svcd_view *v = (svcd_view *)calloc(1, sizeof *v);
@@ -645,6 +675,125 @@ int svcd_store_tail_at(svcd_store *s, uint64_t *seq, uint64_t *committed, uint64
     *committed = __atomic_load_n((const uint64_t *)c, __ATOMIC_ACQUIRE);
     svcd_view_release(v);
     return 0;
+}
+
+void svcd_store_unsaved_free(svcd_unsaved *segs, size_t n)
+{
+    for (size_t i = 0; i < n; ++i) svcd_view_release(segs[i].v);
+    free(segs);
+}
+
+int svcd_store_unsaved(svcd_store *s, svcd_unsaved **segs, size_t *n)
+{
+    *segs = NULL;
+    *n = 0;
+    for (int tries = 0; tries < 16; ++tries) {
+        svcd_cache *c = svcd_store_cache(s);
+        svcd_unsaved *u = NULL;
+        size_t nu = 0, cap = 0;
+        /* open: the look ends with the open segment.  again: the writer
+         * grew a buffer under the look. */
+        int open = 0, again = 0, oom = 0;
+        for (uint64_t k = s->nsegs; c && !open; ++k) {
+            size_t len;
+            void *p = svcd_cache_map(c, k, &len);
+            if (!p) break;
+            const svcd_raw_head *h = (const svcd_raw_head *)p;
+            uint32_t st = __atomic_load_n((const uint32_t *)&h->state, __ATOMIC_ACQUIRE);
+            uint64_t t = 0, cm = 0;
+            if (st == SVCD_RAW_OPEN) {
+                /* The writer stores committed, then t_last (both
+                 * release): t_last first, so that the bytes of every
+                 * step up to it are in committed.  At a seal the state
+                 * is stored last: still open after the two, they are an
+                 * open segment's */
+                t = __atomic_load_n((const uint64_t *)&h->t_last, __ATOMIC_ACQUIRE);
+                cm = __atomic_load_n((const uint64_t *)&h->committed, __ATOMIC_ACQUIRE);
+                st = __atomic_load_n((const uint32_t *)&h->state, __ATOMIC_ACQUIRE);
+            }
+            if (st != SVCD_RAW_OPEN) {
+                /* (sealed: both are as the seal left them) */
+                cm = __atomic_load_n((const uint64_t *)&h->committed, __ATOMIC_ACQUIRE);
+                t = __atomic_load_n((const uint64_t *)&h->t_last, __ATOMIC_ACQUIRE);
+            }
+            int ok = !h->from_reader && h->log_off <= len;
+            if (ok && st == SVCD_RAW_DONE) {
+                /* Saved.  After a number that is not, its file is in the
+                 * listing behind the segments; if it is not there the
+                 * listing is old (or the file is gone: then what the
+                 * cache has of it is not the store's) */
+                const svcd_seg_info *si = NULL;
+                for (size_t i = s->nsegs; i < s->nfiles && !si; ++i)
+                    if (s->segs[i].seq == k) si = &s->segs[i];
+                ok = si && si->log_raw == cm;
+            } else if (ok)
+                ok = st == SVCD_RAW_OPEN || st == SVCD_RAW_SAVING;
+            if (ok && cm > len - h->log_off) {
+                /* (the writer grew the buffer: map it again) */
+                ok = 0;
+                again = 1;
+            }
+            svcd_view *v = ok ? (svcd_view *)calloc(1, sizeof *v) : NULL;
+            if (ok && nu == cap) {
+                const size_t ncap = cap ? cap * 2 : 4;
+                svcd_unsaved *nw = (svcd_unsaved *)realloc(u, ncap * sizeof *u);
+                if (nw) {
+                    u = nw;
+                    cap = ncap;
+                }
+            }
+            if (ok && (!v || nu == cap)) {
+                free(v);
+                ok = 0;
+                oom = 1;
+            }
+            if (!ok) {
+                munmap(p, len);
+                break;
+            }
+            v->map = p;
+            v->maplen = len;
+            v->open = 1; /* the base is the header's */
+            svcd_time_set(&v->base, 0, 0, SVCD_EXP_NONE);
+            memset(&u[nu], 0, sizeof u[nu]);
+            u[nu].seq = k;
+            u[nu].committed = cm;
+            u[nu].t_last = t;
+            u[nu].state = st;
+            u[nu].log = (const char *)p + h->log_off;
+            u[nu].v = v;
+            ++nu;
+            open = st == SVCD_RAW_OPEN;
+        }
+        if (oom) {
+            svcd_store_unsaved_free(u, nu);
+            return -1;
+        }
+        if (!again) {
+            if (open) {
+                *segs = u;
+                *n = nu;
+                return 0;
+            }
+            /* No open one after them: the writer is between two
+             * segments or has ended (and may have saved these), or the
+             * look stopped at a saved one that is not listed.  If the
+             * listing is what it was, this is the look */
+            const size_t files = s->nfiles;
+            const int more = svcd_store_rescan(s);
+            if (more < 0) {
+                svcd_store_unsaved_free(u, nu);
+                return -1;
+            }
+            if (more == 0 && s->nfiles == files) {
+                *segs = u;
+                *n = nu;
+                return 0;
+            }
+        }
+        svcd_store_unsaved_free(u, nu);
+    }
+    return 1;
 }
 
 void svcd_view_release(svcd_view *v)

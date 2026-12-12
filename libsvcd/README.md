@@ -9,6 +9,16 @@ files are the truth: `schema`, `NNNNNN.seg` (header, keyframe, log,
 footer, hashes) and an append-only `manifest`.  The plan this belongs to is
 `../WAVE-STORE-PLAN.md` (index, live viewing, images, nvc, Surfer).
 
+A store's segments are 0, 1, ... as far as their files are all there:
+every call that takes a segment index takes the segment's number
+(`svcd_store_seg(s, i)->seq == i`).  The savers of a running writer can
+finish out of order, so `000004.seg` can be on disk before `000003.seg`:
+it is not a segment until `000003.seg` is (`svcd_store_rescan`), and
+`svcd_store_gap()` says how many files wait behind which missing number.
+In a store nobody is writing that is a lost segment: `svcd check` fails
+with `segment N missing`, `svcd info` has a `gap` line, and the exports
+and `svcd eval` stop before it and say so (exit 1).
+
 Licence: GPL-3.0-or-later (`COPYING`).  The Verilator drop-in in
 `verilator/include` is modified from Verilator's own files (LGPL-3.0-only
 OR Artistic-2.0) and compiles libsvcd in, so a runtime built from it is GPL.
@@ -126,7 +136,33 @@ Reading (`include/svcd_nvc.h`):
   header's `$timescale`, `F_REAL` values as levels with the record's exact
   double (the tokens' `%.16g` does not round-trip one).
 - `svcd_nvc_reals_at` gives the event in force at a time for each real
-  variable, from the keyframe before the segment holding the time.
+  variable, from the keyframe before the segment holding the time.  In a
+  store that is being written what is not saved yet counts -- the
+  segments still being saved and the bytes committed in the open one
+  (below) -- and a time after the time reached is an error (`reals_at: T
+  is after the time the run has reached (R): not known yet`); in a
+  finished store a time after its end gives the last events.
+- `svcd_nvc_reached` gives the time reached, exact: the last saved
+  keyframe's time, or with unsaved segments the latest of that, the last
+  step in each of their logs and their 64-bit times (store units: where
+  a step that recorded nothing moved the time reached, the floor of it
+  in store units -- never later than the run is).  `svcd_nvc_count_live`
+  is `svcd_nvc_count` with the unsaved segments' bytes, and
+  `svcd_nvc_xreplay_live` is `svcd_nvc_xreplay` with them, and says how
+  far its look went.
+- `svcd_store_unsaved` is one look at what a writer on this host has not
+  saved yet: the segments after the saved ones, in order -- those that
+  are sealed and on their way to a file, each with its whole log, and
+  last the open one as far as it is committed.  A seal hands the segment
+  to a forked saver and the writer goes on in the next one at once, so
+  for as long as a save takes the segment after the saved ones is not
+  the open one (`svcd_store_map_open()` and `svcd_store_tail()` give the
+  one being saved; the open one is behind it).  The functions above take
+  such a look, so the time reached is the run's and not its last seal's;
+  `svcd_nvc_reached_at` and `svcd_nvc_count_at` take a look the caller
+  has, for several answers about one moment.  The keyframe of a segment
+  being saved is not to be had: a replay into the segments behind it
+  starts from the last saved keyframe.
 - The token functions (`svcd_nvc_replay*`) are unchanged for r1.  For r2
   their times are store units and a real is `r%.16g` of its level, so a
   change of slope alone is not seen there; they refuse a store with a
@@ -173,6 +209,36 @@ The tool:
   7ff8000000000002 nan U`.  It starts from the keyframe before the segment
   holding TIME; `--from-start` replays the whole store instead and prints
   the same lines.  Nothing is printed for a time before the first step.
+  TIME needs a unit (`455ns`, not `455` or `1e-7`; `0` alone is a time).
+  The message says which it is: a unit missing (`'15' is not a time: it
+  needs a unit (...), e.g. 15ns`, where the text with a unit is a time),
+  an exponent, with or without a unit behind it (`1e-7`, `100e-9s`), or
+  neither.
+  A GLOB that gives no line -- it matches no variable, or none that is
+  real -- is said on stderr and the exit is 1 (the lines of the other
+  GLOBs are printed).
+
+  How far a value is defined depends on the store:
+
+  | Store | TIME after ... | Result |
+  |---|---|---|
+  | finished (no open segment, run state `done` or no `ident`) | its end | the last events, a slope carried on: as if the run had gone on unchanged |
+  | being written, its unsaved segments readable (same host and user; a writer that died leaves its open segment, and this answer) | the time reached | exit 1: `svcd: eval: T is after the time the run has reached (R): not known yet` |
+  | being written, nothing committed yet | any | exit 1: `svcd: eval: nothing is recorded yet (the run is at its start)` |
+  | not finished (run state `running`), open segment out of reach (another host or user, no cache) | the end of the last saved segment | exit 1: `... is after the end of the last saved segment (R); the run is not finished and its open segment cannot be read from here` |
+  | a segment missing before one that is there | the end of the segment before it | exit 1: `... is after the end of segment N (R), and segment M is missing (...)` |
+
+  Up to the time reached the bytes committed in the open segment are read
+  as a saved segment's are -- and so is a segment that is sealed and
+  still being saved, with the open one behind it -- so a running store
+  gives the value the finished one will.  Both ways of `svcd eval` read
+  one look at the store (`--from-start`: the replay and the time reached
+  are of the same one).  The time reached is exact where the last step
+  recorded something; a step that recorded nothing moves it in store
+  units only (its floor), so a TIME within the last store-unit tick of
+  such a step can be refused although the run is there.
+  Stores with r1 records are refused (`svcd export-events STORE --reals`
+  lists their real values at each step).
 - `svcd info` adds, where they apply, the exact extent of the run next to
   the store units, the segments' units when they are not all the store's,
   and what is stored how:
@@ -180,6 +246,32 @@ The tool:
       time      0 .. 6000000  (0s .. 6ms)
       units     1 ns x 1 segment, 1 as x 4, 1 ns x 1
       reals     2 variables (0 low-precision): 2008 events, 2001 with a slope; narrow: 2008 levels, 1 slopes
+
+  Of a store that is being written it shows the open segment after the
+  saved ones (`segments` counts those), and what is committed in it is in
+  the time reached and in the counts of an nvc store, which say so:
+
+      segments  2
+      open      segment 2, 132 bytes committed through t 17000000 (open)
+      time      0 .. 17000000  (0s .. 17us)
+      units     1 us x 3 segments (the last is the open one)
+      changes   54 of 3 variables in 18 time steps, 18 delta cycles (with the open segment)
+
+  While a segment is being saved it is not one of the saved ones yet,
+  and the open one is behind it.  Both are shown and counted:
+
+      segments  1
+      sealed    segment 1, 308 bytes through t 14500000 (being saved)
+      open      segment 2, 132 bytes committed through t 17000000 (open)
+      time      0 .. 17000000  (0s .. 17us)
+
+  (`(saved)` on a sealed line: its file is there, before that of an
+  earlier segment.)  Every line is of one look at the store, and the two
+  ends of the `time` line are one time: the end in store units is the
+  exact end's.  The open and sealed lines are there for every dialect;
+  `raw` and `on disk` are the saved segments'.  With segment files after
+  a missing number that the look does not have: `gap       no segment 2:
+  3 segment files after it are not read (svcd check)`.
 
 - `svcd check` also checks, per segment: the base is the segment's start
   and not before the end of the segment before; the keyframe's time is
@@ -195,6 +287,10 @@ The tool:
   rescaled: a store with a segment finer than its unit, or with a unit
   below 1 fs, is refused (use `export-events`).  Stores without slopes
   export what they did.
+- Every message of the tool starts with `svcd: `, the library's own too
+  (`svcd: export-vcd: this store has steps finer than its unit (use svcd
+  export-events)`, `svcd: log: bad analog form`); the library's error
+  strings are as they were.
 
 ## Verilator
 
@@ -721,7 +817,15 @@ compression, the end alone in a segment); `svcd eval` from a keyframe,
 `svcd eval --from-start` and the golden `.eval` must agree at each of
 those; values worked out by hand are in the script.  Further: a reader
 following a writer (the open segment, a step whose bytes are not
-committed yet), logs cut at every length (`nvc_parts --truncate`),
+committed yet), `svcd eval` and `svcd info` of a store that is being
+written (the open segment read, a time after the time reached refused),
+the same while a segment is being saved (`ams_gen --hold-save` holds a
+saver: the open segment behind it is read, also behind one saved ahead;
+`store2 unsaved` for the look itself), `svcd info` polled through a run
+(every `time` line has one end, and it never goes back),
+a segment saved before an earlier one (`store2 gap`, and stores with a
+segment file taken away: index i stays segment i), logs cut at every
+length (`nvc_parts --truncate`),
 replays of several segments that start in the rest of a time step
 (`nvc_parts --range`), the VCD export of slopes, the refusals (a later format, records r3, stores
 written wrong by hand: `ams_gen bad-*`), and that the format 1 fixtures

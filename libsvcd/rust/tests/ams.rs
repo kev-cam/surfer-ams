@@ -2125,6 +2125,12 @@ fn ams_gen() -> Option<PathBuf> {
     p
 }
 
+/// For a writer whose saved segments a test counts as soon as it is held:
+/// the writer saves each segment itself, at the seal.  Savers are forked
+/// otherwise, and the last ones can still be writing when the writer says
+/// `held` (a segment that is being saved is not one of the store's yet).
+const SAVED_AT_SEAL: &[(&str, &str)] = &[("SVCD_NOFORK", "1")];
+
 struct Writer {
     child: Child,
     store: PathBuf,
@@ -2200,6 +2206,13 @@ impl Writer {
             let _ = e.read_to_string(&mut s);
         }
         s
+    }
+
+    /// Lets a held saver (--hold-save) go on
+    fn save(&self) {
+        let mut save = self.store.clone().into_os_string();
+        save.push(".save");
+        std::fs::write(&save, b"").unwrap();
     }
 
     /// Lets a held writer go on, and waits for its end
@@ -2320,6 +2333,197 @@ fn open_snapshot(dir: &Path) -> Snapshot {
 }
 
 #[test]
+fn reals_at_reads_the_open_segment_up_to_the_time_reached() {
+    let Some(gen_path) = ams_gen() else { return };
+    // tri, stopped inside its step at 18 us: two segments are saved (to
+    // 7 us, to 14.5 us), the steps at 15, 16 and 17 us are committed in
+    // the open one.  (Saved by the writer itself: a forked saver can
+    // still be writing when the writer says it is held.)
+    let mut w = Writer::start_env(&gen_path, &["tri", "--hold-at", "19"], None, SAVED_AT_SEAL);
+    w.wait_held();
+    let live = Store::open(&w.store).unwrap();
+    assert_eq!(live.segments(), 2);
+    assert!(live.tail().is_some_and(|(seg, len)| seg == 2 && len > 0));
+    let full = Store::open(fixture("tri")).unwrap();
+    let show = |evs: &[RealEvent]| format!("{evs:?}");
+    let us = |n: u128| Time::new(n, -6);
+    let ns = |n: u128| Time::new(n, -9);
+    // in each saved segment, in the open one, at the time reached: what
+    // the finished store has there
+    for t in [
+        us(0),
+        us(3),
+        ns(14_500),
+        ns(14_700),
+        us(15),
+        ns(16_500),
+        us(17),
+    ] {
+        let got = live.reals_at(t, None).unwrap();
+        assert_eq!(got.len(), 2, "{t:?}");
+        assert_eq!(show(&got), show(&full.reals_at(t, None).unwrap()), "{t:?}");
+    }
+    // 16.5 us is on the event of 16 us, which only the open segment has
+    // (the last saved one is slope(.., -1e6) from 14 us, 2.75 there)
+    let evs = live.reals_at(ns(16_500), None).unwrap();
+    let tri = evs.iter().find(|e| e.handle == 1).unwrap();
+    assert!(tri.t_event.cmp_exact(&us(16)).is_eq(), "{tri:?}");
+    assert_eq!(tri.value_at(ns(16_500)), 0.75);
+    // one handle only
+    let one = live.reals_at(ns(16_500), Some(&[false, true])).unwrap();
+    assert_eq!(show(&one), show(&evs[..1]));
+    // after the time reached there is no value yet: the step at 18 us
+    // is in the log and not committed
+    for t in [ns(17_001), us(18), Time::new(7, 0)] {
+        let e = live.reals_at(t, None).unwrap_err();
+        assert!(
+            e.0.starts_with("reals_at: ")
+                && e.0
+                    .ends_with(" is after the time the run has reached (17us): not known yet"),
+            "{t:?}: {e}"
+        );
+    }
+    let e = live.reals_at(ns(17_001), None).unwrap_err();
+    assert_eq!(
+        e.0,
+        "reals_at: 17.001us is after the time the run has reached (17us): not known yet"
+    );
+    // the run ends: every time has its value, in the store opened while
+    // it ran too; after the end the last events, as in every finished store
+    w.go();
+    for st in [&live, &Store::open(&w.store).unwrap()] {
+        for t in [ns(16_500), ns(17_001), us(18), us(45), Time::new(7, 0)] {
+            assert_eq!(
+                show(&st.reals_at(t, None).unwrap()),
+                show(&full.reals_at(t, None).unwrap()),
+                "{t:?}"
+            );
+        }
+    }
+
+    // nothing committed at all: no time is reached
+    let mut w = Writer::start(&gen_path, &["ramp", "--hold-at", "0"], None);
+    w.wait_held();
+    let live = Store::open(&w.store).unwrap();
+    assert_eq!(live.segments(), 0);
+    let e = live.reals_at(Time::ZERO, None).unwrap_err();
+    assert_eq!(
+        e.0,
+        "reals_at: nothing is recorded yet (the run is at its start)"
+    );
+    w.go();
+    assert_eq!(live.reals_at(Time::ZERO, None).unwrap().len(), 1);
+}
+
+/// The store once it has `n` saved segments: forked savers finish in
+/// their own time
+fn wait_saved(dir: &Path, n: usize) -> Store {
+    let t0 = Instant::now();
+    loop {
+        let s = Store::open(dir).unwrap();
+        if s.segments() == n {
+            return s;
+        }
+        assert!(
+            s.segments() < n && t0.elapsed() < Duration::from_secs(60),
+            "{} segments saved, waiting for {n}",
+            s.segments()
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+#[test]
+fn reals_at_reads_past_a_segment_that_is_being_saved() {
+    let Some(gen_path) = ams_gen() else { return };
+    // tri, stopped inside its step at 18 us, the saver of its second
+    // segment stopped before it writes anything: segment 0 is saved (to
+    // 7 us), segment 1 is sealed (to 14.5 us) and not saved, and the
+    // steps at 15, 16 and 17 us are committed in the open one behind it
+    let mut w = Writer::start(
+        &gen_path,
+        &["tri", "--hold-at", "19", "--hold-save", "1"],
+        None,
+    );
+    w.wait_held();
+    let live = wait_saved(&w.store, 1);
+    // (the segment after the saved ones is the one being saved)
+    assert!(live.tail().is_some_and(|(seg, len)| seg == 1 && len > 0));
+    let full = Store::open(fixture("tri")).unwrap();
+    let show = |evs: &[RealEvent]| format!("{evs:?}");
+    let us = |n: u128| Time::new(n, -6);
+    let ns = |n: u128| Time::new(n, -9);
+    let times = [
+        us(0),
+        us(3),
+        us(8),
+        ns(14_500),
+        ns(14_700),
+        us(15),
+        ns(16_500),
+        us(17),
+    ];
+    let same_as_full = |st: &Store, what: &str| {
+        for t in times {
+            let got = st
+                .reals_at(t, None)
+                .unwrap_or_else(|e| panic!("{what}: {t:?}: {e}"));
+            assert_eq!(got.len(), 2, "{what}: {t:?}");
+            assert_eq!(
+                show(&got),
+                show(&full.reals_at(t, None).unwrap()),
+                "{what}: {t:?}"
+            );
+        }
+    };
+    let not_yet = |st: &Store, what: &str| {
+        // the time reached is the open segment's, not the seal before it
+        let e = st.reals_at(ns(17_001), None).unwrap_err();
+        assert_eq!(
+            e.0, "reals_at: 17.001us is after the time the run has reached (17us): not known yet",
+            "{what}"
+        );
+    };
+    // in the saved segment, in the one being saved, in the open one, at
+    // the time reached: what the finished store has there
+    same_as_full(&live, "being saved");
+    assert_eq!(live.segments(), 1);
+    // 16.5 us is on the event of 16 us, which only the open segment has:
+    // from the keyframe of segment 0 through the log of segment 1
+    let evs = live.reals_at(ns(16_500), None).unwrap();
+    let tri = evs.iter().find(|e| e.handle == 1).unwrap();
+    assert!(tri.t_event.cmp_exact(&us(16)).is_eq(), "{tri:?}");
+    assert_eq!(tri.value_at(ns(16_500)), 0.75);
+    let one = live.reals_at(ns(16_500), Some(&[false, true])).unwrap();
+    assert_eq!(show(&one), show(&evs[..1]));
+    not_yet(&live, "being saved");
+    // the saver goes on: the same answers, from the store opened before
+    // and from one opened now
+    w.save();
+    let saved = wait_saved(&w.store, 2);
+    for (st, what) in [(&live, "saved, opened before"), (&saved, "saved")] {
+        same_as_full(st, what);
+        not_yet(st, what);
+        assert_eq!(st.segments(), 2, "{what}");
+        assert!(
+            st.tail().is_some_and(|(seg, len)| seg == 2 && len > 0),
+            "{what}"
+        );
+    }
+    // and the run ends
+    w.go();
+    for st in [&live, &Store::open(&w.store).unwrap()] {
+        for t in [ns(16_500), ns(17_001), us(18), us(45), Time::new(7, 0)] {
+            assert_eq!(
+                show(&st.reals_at(t, None).unwrap()),
+                show(&full.reals_at(t, None).unwrap()),
+                "{t:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn an_open_segment_is_read_as_far_as_it_is_committed() {
     let Some(gen_path) = ams_gen() else { return };
     // ramp, stopped inside its step at 500 ns: that step's values are in
@@ -2430,10 +2634,11 @@ fn the_time_reached_moves_without_a_step() {
     let Some(gen_path) = ams_gen() else { return };
     // tri sealed at every step, stopped inside the step after the one
     // without values (14.5 us): the open segment is empty
-    let mut w = Writer::start(
+    let mut w = Writer::start_env(
         &gen_path,
         &["tri", "--seal-steps", "1", "--hold-at", "16"],
         None,
+        SAVED_AT_SEAL,
     );
     w.wait_held();
     let snap = open_snapshot(&w.store);
@@ -2535,10 +2740,11 @@ fn a_segment_being_saved_takes_nothing_away() {
     let Some(gen_path) = ams_gen() else { return };
     // tri sealed every 4 steps, stopped inside step 18: segments 0 .. 3
     // are saved, segment 4 is open with two steps committed
-    let mut w = Writer::start(
+    let mut w = Writer::start_env(
         &gen_path,
         &["tri", "--seal-steps", "4", "--hold-at", "18"],
         None,
+        SAVED_AT_SEAL,
     );
     w.wait_held();
     let dir = w.store.clone();

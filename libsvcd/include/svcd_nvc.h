@@ -548,18 +548,60 @@ int svcd_nvc_xreplay_segments(svcd_store *s, size_t first, size_t count, const u
 int svcd_nvc_xreplay_tail(svcd_store *s, size_t seg, size_t len, const uint8_t *want, size_t nwant,
                           const svcd_nvc_sink *k, char *err, size_t errlen);
 
+/* As svcd_nvc_xreplay, and after the saved segments what is not saved yet
+ * of a store that is being written, as one look gives it
+ * (svcd_store_unsaved): the whole logs of the segments still being saved
+ * and the bytes committed in the open one.  *reached and *flags (either
+ * may be NULL): what svcd_nvc_reached says of that same look, so a
+ * caller can tell which times the replay has the values of.  0 or -1. */
+int svcd_nvc_xreplay_live(svcd_store *s, const uint8_t *want, size_t nwant, const svcd_nvc_sink *k,
+                          svcd_time *reached, unsigned *flags, char *err, size_t errlen);
+
 /* The event in force at t for each wanted real handle, from the keyframe
  * before the segment holding t and that segment's log up to t (no earlier
- * segment is read).  The segment holding t is the last saved one whose
- * base is <= t, by exact compare (store-unit t_first/t_last cannot tell
- * segments within one store-unit tick apart; this choice takes in
- * continuation segments).  Handles in ascending order.  t beyond the
- * store's end: the last events.  t before the first step: nothing is
- * passed, 0 is returned.  r2 only (r1: -1, "... this store has r1
- * records"). */
+ * segment is read).  The segment holding t is the last one whose base is
+ * <= t, by exact compare (store-unit t_first/t_last cannot tell segments
+ * within one store-unit tick apart; this choice takes in continuation
+ * segments).  Handles in ascending order.  t before the first step:
+ * nothing is passed, 0 is returned.  r2 only (r1: -1, "... this store has
+ * r1 records").
+ *
+ * A store that is being written (a writer's unsaved segments can be
+ * read: same host, same cache): the segments that are sealed and still
+ * being saved and the bytes committed in the open one count as saved
+ * segments do, and a value is defined up to the time reached
+ * (svcd_nvc_reached).  While the segment before the one holding t is
+ * being saved its keyframe is not to be had: the replay then starts from
+ * the last saved keyframe and runs the logs between.  For a later t
+ * nothing is passed and -1 is returned with "reals_at: T is after the
+ * time the run has reached (R): not known yet" ("reals_at: nothing is
+ * recorded yet (the run is at its start)" when there is no time at all).
+ *
+ * A finished store (no open segment): t beyond its end gives the last
+ * events -- a slope is carried on past the end of the run. */
 int svcd_nvc_reals_at(svcd_store *s, const svcd_time *t, const uint8_t *want, size_t nwant,
                       void (*event)(void *user, const svcd_nvc_event *ev), void *user,
                       char *err, size_t errlen);
+
+/* How far the store goes, exact: the latest of the time reached at the
+ * last seal that is saved (the last keyframe's time) and, of each
+ * segment that is not saved yet (svcd_store_unsaved: the ones being
+ * saved, and the open one after them), the last step in its log and its
+ * 64-bit time of its last commit -- which is in store units, so where a
+ * step that recorded nothing moved the time reached, t is its floor in
+ * store units: a lower bound that is never past the time reached.  r1
+ * records: with the header's exponent.
+ * *flags (may be NULL): SVCD_NVC_R_OPEN when unsaved segments of a
+ * writer were read (the run is not finished; without it t is the end of
+ * what is saved), SVCD_NVC_R_NONE when there is no time at all (nothing
+ * saved, nothing committed: *t is zero).  0 or -1. */
+enum { SVCD_NVC_R_OPEN = 1, SVCD_NVC_R_NONE = 2 };
+int svcd_nvc_reached(svcd_store *s, svcd_time *t, unsigned *flags, char *err, size_t errlen);
+/* The same of a look the caller has taken (segs, n of
+ * svcd_store_unsaved, the store not listed again since: else -1), for
+ * what shows several things of one look. */
+int svcd_nvc_reached_at(svcd_store *s, const svcd_unsaved *segs, size_t n, svcd_time *t,
+                        unsigned *flags, char *err, size_t errlen);
 
 /* The time reached when saved segment seg was sealed (its keyframe's
  * time), exact: for r1 records the keyframe's time with the header's
@@ -612,11 +654,28 @@ typedef struct svcd_nvc_counts {
     uint32_t records;    /* 1 or 2 */
     uint32_t zero;
 } svcd_nvc_counts;
+/* The saved segments */
 int svcd_nvc_count(svcd_store *s, svcd_nvc_counts *c, char *err, size_t errlen);
+/* The same with what is not saved yet of a store that is being written
+ * (svcd_store_unsaved): the segments being saved, whole, and the bytes
+ * committed in the open one.  1 when there is any (*open_seq the number
+ * of the last of them -- the open one, when there is one -- and
+ * *open_len the bytes counted of it; either may be NULL), 0 when not
+ * (then the counts are svcd_nvc_count's), -1. */
+int svcd_nvc_count_live(svcd_store *s, svcd_nvc_counts *c, uint64_t *open_seq, uint64_t *open_len,
+                        char *err, size_t errlen);
+/* The same of a look the caller has taken (as svcd_nvc_reached_at) */
+int svcd_nvc_count_at(svcd_store *s, const svcd_unsaved *segs, size_t n, svcd_nvc_counts *c,
+                      char *err, size_t errlen);
 
 /* The variable (the writer's unit for SELECT) of each FST handle: out[h]
  * for h < n, UINT32_MAX for handles that are not in the store.  0 or -1. */
 int svcd_nvc_var_of_handles(svcd_store *s, uint32_t *out, size_t n, char *err, size_t errlen);
+
+/* The FST handles that are real variables to the event functions (an
+ * F_ANALOG variable's, handle[0] of an F_REAL one): out[h] = 1 for those
+ * with h < n, 0 for every other.  0 or -1. */
+int svcd_nvc_real_handles(svcd_store *s, uint8_t *out, size_t n, char *err, size_t errlen);
 
 /* Every $var of the schema's VCD header, as a dotted path (scopes and
  * name as the header has them, e.g. "t1.u.cnt[7:0]"), its variable and

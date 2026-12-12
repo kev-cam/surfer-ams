@@ -439,11 +439,6 @@ int svcd_vlt_export_vcd(svcd_store *s, const char *out, char *err, size_t errlen
     e.pos = sc.pending_len;
 
     for (size_t i = 0; i < svcd_store_nsegs(s) && !e.failed; ++i) {
-        if (svcd_store_seg(s, i)->seq != i) {
-            svcd_seterr(err, errlen, "svcd export: segment %zu missing", i);
-            e.failed = 1;
-            break;
-        }
         void *log;
         size_t len;
         if (svcd_store_load(s, i, &log, &len, NULL, NULL, err, errlen)) {
@@ -452,6 +447,16 @@ int svcd_vlt_export_vcd(svcd_store *s, const char *out, char *err, size_t errlen
         }
         svcd_vemu_records(&e, (const unsigned char *)log, len);
         free(log);
+    }
+    {
+        /* The segments stop at the first number that has no file: with
+         * files after it the export is not the whole run */
+        uint64_t missing;
+        if (!e.failed && svcd_store_gap(s, &missing)) {
+            svcd_seterr(err, errlen, "svcd export: segment %llu missing",
+                        (unsigned long long)missing);
+            e.failed = 1;
+        }
     }
     rc = e.failed ? -1 : 0;
 out:

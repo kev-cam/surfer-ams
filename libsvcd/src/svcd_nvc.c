@@ -1152,13 +1152,65 @@ static void nvc_ta_value(void *user, uint32_t handle, const char *tok, size_t le
     a->value(a->user, handle, tok, len);
 }
 
+/*----------------------------------------------------------------------
+ * What is not saved yet of a store that is being written
+ */
+/* One look (svcd_store_unsaved): the segments sealed and still being
+ * saved, whole, and the open one after them as far as it is committed.
+ * u[0].seq == svcd_store_nsegs(s) at the look; n 0: there is none (a
+ * finished store, or a writer whose unsaved segments cannot be read from
+ * here).  mine: to be freed here. */
+typedef struct nvc_tail {
+    svcd_unsaved *u;
+    size_t n;
+    int mine;
+} nvc_tail;
+
+static void nvc_tail_free(nvc_tail *tl)
+{
+    if (tl->mine) svcd_store_unsaved_free(tl->u, tl->n);
+    tl->u = NULL;
+    tl->n = 0;
+}
+
+/* 0; -1 (err); 1 (err) when the writer seals faster than the store can
+ * be listed. */
+static int nvc_look_tail(svcd_store *s, nvc_tail *tl, char *err, size_t errlen)
+{
+    memset(tl, 0, sizeof *tl);
+    tl->mine = 1;
+    const int rc = svcd_store_unsaved(s, &tl->u, &tl->n);
+    if (rc < 0) return nvc_fail(err, errlen, "cannot list the store%s", NULL);
+    if (rc > 0) {
+        nvc_fail(err, errlen, "the open segment moves faster than the store can be listed%s", NULL);
+        return 1;
+    }
+    return 0;
+}
+
+/* A look the caller took: it has to be of the store as it is listed */
+static int nvc_given_tail(svcd_store *s, nvc_tail *tl, const svcd_unsaved *u, size_t n, char *err,
+                          size_t errlen)
+{
+    memset(tl, 0, sizeof *tl);
+    for (size_t i = 0; i < n; ++i)
+        if (u[i].seq != svcd_store_nsegs(s) + i || !u[i].v)
+            return nvc_fail(err, errlen,
+                            "the look is not of the store as it is listed now (look again)%s", NULL);
+    tl->u = (svcd_unsaved *)u; /* (not changed, not freed) */
+    tl->n = n;
+    return 0;
+}
+
 /* tok: the caller is the token API (its unit is filled in here), else NULL.
  * moved (may be NULL): set to 1 when the replay fails because the open
  * segment is not there as asked for (nvc_map_tail), before anything was
- * passed on. */
+ * passed on.  tl (NULL: none; with first 0, every saved segment and no
+ * tail_len): after the saved segments the unsaved ones of that look. */
 static int nvc_replay_range(svcd_store *s, size_t first, size_t count, size_t tail_len,
-                            const uint8_t *want, size_t nwant, const svcd_nvc_sink *k,
-                            nvc_tok_api *tok, int *moved, char *err, size_t errlen)
+                            const nvc_tail *tl, const uint8_t *want, size_t nwant,
+                            const svcd_nvc_sink *k, nvc_tok_api *tok, int *moved, char *err,
+                            size_t errlen)
 {
     nvc_schema sc;
     const int tokens = tok != NULL;
@@ -1169,7 +1221,8 @@ static int nvc_replay_range(svcd_store *s, size_t first, size_t count, size_t ta
         tok->exp = sc.records == 2 ? sc.unit_exp : sc.t1_exp;
     }
     const size_t nsegs = svcd_store_nsegs(s);
-    if (first > nsegs || count > nsegs - first) {
+    const size_t ntail = tl ? tl->n : 0;
+    if (first > nsegs || count > nsegs - first || (ntail && (first || count != nsegs || tail_len))) {
         free(sc.vars);
         return nvc_fail(err, errlen, "replay: no such segments%s", NULL);
     }
@@ -1266,29 +1319,39 @@ static int nvc_replay_range(svcd_store *s, size_t first, size_t count, size_t ta
      * segments (seals in a row): when the first segment of the range is
      * nothing but the rest of such a step, the next one may be more of
      * it, and so on (cont) -- none of that is passed on either. */
-    for (size_t i = first; i < first + count + (tail_len ? 1 : 0); ++i) {
+    for (size_t i = first; i < first + count + (tail_len ? 1 : 0) + ntail; ++i) {
         const void *log = NULL;
         size_t loglen = 0;
-        svcd_view *v;
+        svcd_view *v, *own; /* own: to be released here */
         int open = 0;
         if (i < first + count) {
             if (svcd_store_map(s, i, &log, &loglen, NULL, NULL, &v, err, errlen)) goto done;
+            own = v;
+        } else if (ntail) {
+            /* (an unsaved segment of the look: its view is the look's) */
+            const svcd_unsaved *u = &tl->u[i - first - count];
+            log = u->log;
+            loglen = (size_t)u->committed;
+            v = u->v;
+            own = NULL;
+            open = 1;
         } else {
             const int m = nvc_map_tail(s, i, tail_len, &log, &v, &open, err, errlen);
             if (m) {
                 if (m > 0 && moved) *moved = 1;
                 goto done;
             }
+            own = v;
             loglen = tail_len;
         }
         svcd_time base;
         const svcd_time *bp;
         if (nvc_log_base(&sc, v, loglen, open, &base, &bp, err, errlen)) {
-            svcd_view_release(v);
+            svcd_view_release(own);
             goto done;
         }
         if (tokens && bp && bp->exp < sc.unit_exp) {
-            svcd_view_release(v);
+            svcd_view_release(own);
             nvc_fail(err, errlen,
                      "replay: this store has steps finer than its unit (use svcd_nvc_xreplay)%s",
                      NULL);
@@ -1310,7 +1373,7 @@ static int nvc_replay_range(svcd_store *s, size_t first, size_t count, size_t ta
                             : ask     ? nvc_seg_has_time(s, &sc, first - 1, &r.now, err, errlen)
                                       : 0;
             if (has < 0) {
-                svcd_view_release(v);
+                svcd_view_release(own);
                 goto done;
             }
             if (has && lead) {
@@ -1320,7 +1383,7 @@ static int nvc_replay_range(svcd_store *s, size_t first, size_t count, size_t ta
                 quiet.on_off = NULL;
                 quiet.on_end = NULL;
                 if (nvc_run(&quiet, bp, (const uint8_t *)log, lead, err, errlen)) {
-                    svcd_view_release(v);
+                    svcd_view_release(own);
                     goto done;
                 }
                 r.now = quiet.now;
@@ -1331,10 +1394,10 @@ static int nvc_replay_range(svcd_store *s, size_t first, size_t count, size_t ta
             cont = has && lead && lead == loglen;
         }
         int bad = nvc_run(&r, bp, (const uint8_t *)log + skip, loglen - skip, err, errlen);
-        svcd_view_release(v);
+        svcd_view_release(own);
         if (bad) goto done;
     }
-    if (!tail_len && count > 0 && x.have_step) {
+    if (!tail_len && !ntail && count > 0 && x.have_step) {
         /* The continuations of the last step (several if each is only
          * that, as with seals in a row).  t_first in store units is a
          * cheap first test only: two steps can share a tick. */
@@ -1394,13 +1457,14 @@ done:
 int svcd_nvc_xreplay(svcd_store *s, const uint8_t *want, size_t nwant, const svcd_nvc_sink *k,
                      char *err, size_t errlen)
 {
-    return nvc_replay_range(s, 0, svcd_store_nsegs(s), 0, want, nwant, k, NULL, NULL, err, errlen);
+    return nvc_replay_range(s, 0, svcd_store_nsegs(s), 0, NULL, want, nwant, k, NULL, NULL, err,
+                            errlen);
 }
 
 int svcd_nvc_xreplay_segments(svcd_store *s, size_t first, size_t count, const uint8_t *want,
                               size_t nwant, const svcd_nvc_sink *k, char *err, size_t errlen)
 {
-    return nvc_replay_range(s, first, count, 0, want, nwant, k, NULL, NULL, err, errlen);
+    return nvc_replay_range(s, first, count, 0, NULL, want, nwant, k, NULL, NULL, err, errlen);
 }
 
 int svcd_nvc_xreplay_tail(svcd_store *s, size_t seg, size_t len, const uint8_t *want, size_t nwant,
@@ -1408,7 +1472,7 @@ int svcd_nvc_xreplay_tail(svcd_store *s, size_t seg, size_t len, const uint8_t *
 {
     if (seg > svcd_store_nsegs(s))
         return nvc_fail(err, errlen, "replay: no such segment%s", NULL);
-    return nvc_replay_range(s, seg, 0, len, want, nwant, k, NULL, NULL, err, errlen);
+    return nvc_replay_range(s, seg, 0, len, NULL, want, nwant, k, NULL, NULL, err, errlen);
 }
 
 static int nvc_tok_replay(svcd_store *s, size_t first, size_t count, size_t tail_len,
@@ -1426,7 +1490,8 @@ static int nvc_tok_replay(svcd_store *s, size_t first, size_t count, size_t tail
     k.value = value ? nvc_ta_value : NULL;
     k.event = NULL;
     k.user = &a;
-    return nvc_replay_range(s, first, count, tail_len, want, nwant, &k, &a, NULL, err, errlen);
+    return nvc_replay_range(s, first, count, tail_len, NULL, want, nwant, &k, &a, NULL, err,
+                            errlen);
 }
 
 int svcd_nvc_replay(svcd_store *s, const uint8_t *want, size_t nwant, svcd_nvc_time_fn time,
@@ -1795,7 +1860,146 @@ static int nvc_c_time(nvc_replay *r, const svcd_time *t, uint32_t delta)
     return 0;
 }
 
-int svcd_nvc_count(svcd_store *s, svcd_nvc_counts *out, char *err, size_t errlen)
+static int nvc_lt_end(nvc_replay *r, const svcd_time *t)
+{
+    nvc_last_time *l = (nvc_last_time *)r->user;
+    l->t = *t;
+    l->any = 1;
+    return 0;
+}
+
+/* The time reached, as far as the saved segments and the unsaved ones
+ * (tl, from nvc_look_tail: n 0 if there are none) say: the latest of the
+ * time reached at the last seal that is saved (the last keyframe's
+ * time), the last step in each unsaved log, and each unsaved segment's
+ * t_last -- store units, so the floor of the time reached where a step
+ * that recorded nothing moved it.  *none: no time at all (nothing saved,
+ * nothing committed).  0 or -1 (err). */
+static int nvc_reached(svcd_store *s, const nvc_schema *sc, const nvc_tail *tl, svcd_time *out,
+                       int *none, char *err, size_t errlen)
+{
+    const size_t n = svcd_store_nsegs(s);
+    svcd_time best;
+    int have = 0;
+    memset(&best, 0, sizeof best);
+    if (n) {
+        const void *kf = NULL;
+        size_t kflen = 0;
+        svcd_view *v;
+        if (svcd_store_map(s, n - 1, NULL, NULL, &kf, &kflen, &v, err, errlen)) return -1;
+        const int bad = nvc_kf_form(sc, kflen) < 0 || nvc_kf_time(sc, (const uint8_t *)kf, &best);
+        svcd_view_release(v);
+        if (bad) return nvc_fail(err, errlen, "a keyframe has the wrong size or no time%s", NULL);
+        have = 1;
+    }
+    for (size_t i = 0; i < tl->n; ++i) {
+        const svcd_unsaved *u = &tl->u[i];
+        if (u->committed) {
+            nvc_last_time l;
+            nvc_replay r;
+            svcd_time base;
+            const svcd_time *bp;
+            memset(&l, 0, sizeof l);
+            memset(&r, 0, sizeof r);
+            r.sc = sc;
+            r.user = &l;
+            r.on_time = nvc_lt_time;
+            r.on_end = nvc_lt_end;
+            r.state = (uint8_t *)calloc(sc->state_bytes + 1, 1);
+            if (!r.state) return nvc_fail(err, errlen, "out of memory%s", NULL);
+            const int bad = nvc_log_base(sc, u->v, (size_t)u->committed, 1, &base, &bp, err, errlen)
+                            || nvc_run(&r, bp, (const uint8_t *)u->log, (size_t)u->committed, err,
+                                       errlen);
+            free(r.state);
+            if (bad) return -1;
+            if (l.any && (!have || svcd_time_cmp(&l.t, &best) > 0)) best = l.t;
+            have = have || l.any;
+        }
+        /* (a first segment's t_last is 0 until its first commit: no news) */
+        if (u->t_last || have) {
+            svcd_time t;
+            if (sc->records == 2)
+                svcd_time_from_units(&t, u->t_last, 1, sc->unit_exp);
+            else
+                nvc_time1(sc, u->t_last, &t);
+            if (!have || svcd_time_cmp(&t, &best) > 0) best = t;
+            have = 1;
+        }
+    }
+    *none = !have;
+    *out = best;
+    return 0;
+}
+
+static unsigned nvc_reached_flags(const nvc_tail *tl, int none)
+{
+    return (tl->n ? (unsigned)SVCD_NVC_R_OPEN : 0u) | (none ? (unsigned)SVCD_NVC_R_NONE : 0u);
+}
+
+static int nvc_reached_of(svcd_store *s, nvc_tail *tl, int look, svcd_time *t, unsigned *flags,
+                          char *err, size_t errlen)
+{
+    nvc_schema sc;
+    int none = 0;
+    if (nvc_parse(s, &sc, err, errlen)) {
+        nvc_tail_free(tl);
+        return -1;
+    }
+    int rc = look && nvc_look_tail(s, tl, err, errlen) ? -1 : 0;
+    if (!rc) rc = nvc_reached(s, &sc, tl, t, &none, err, errlen);
+    if (!rc && flags) *flags = nvc_reached_flags(tl, none);
+    nvc_tail_free(tl);
+    free(sc.vars);
+    return rc;
+}
+
+int svcd_nvc_reached(svcd_store *s, svcd_time *t, unsigned *flags, char *err, size_t errlen)
+{
+    nvc_tail tl;
+    memset(&tl, 0, sizeof tl);
+    return nvc_reached_of(s, &tl, 1, t, flags, err, errlen);
+}
+
+int svcd_nvc_reached_at(svcd_store *s, const svcd_unsaved *u, size_t n, svcd_time *t,
+                        unsigned *flags, char *err, size_t errlen)
+{
+    nvc_tail tl;
+    if (nvc_given_tail(s, &tl, u, n, err, errlen)) return -1;
+    return nvc_reached_of(s, &tl, 0, t, flags, err, errlen);
+}
+
+int svcd_nvc_xreplay_live(svcd_store *s, const uint8_t *want, size_t nwant, const svcd_nvc_sink *k,
+                          svcd_time *reached, unsigned *flags, char *err, size_t errlen)
+{
+    nvc_tail tl;
+    int rc = nvc_look_tail(s, &tl, err, errlen) ? -1 : 0;
+    if (!rc && (reached || flags)) {
+        nvc_schema sc;
+        svcd_time t;
+        int none = 0;
+        rc = nvc_parse(s, &sc, err, errlen) ? -1 : 0;
+        if (!rc) {
+            rc = nvc_reached(s, &sc, &tl, &t, &none, err, errlen);
+            free(sc.vars);
+        }
+        if (!rc && reached) *reached = t;
+        if (!rc && flags) *flags = nvc_reached_flags(&tl, none);
+    }
+    /* (the look listed the store: its segments are the ones before the
+     * look's) */
+    if (!rc)
+        rc = nvc_replay_range(s, 0, svcd_store_nsegs(s), 0, &tl, want, nwant, k, NULL, NULL, err,
+                              errlen);
+    nvc_tail_free(&tl);
+    return rc;
+}
+
+/* tl (NULL: the saved segments only): also what is not saved yet -- the
+ * logs of the segments being saved and the bytes committed in the open
+ * one (*open_seq the number of the last of them, *open_len the bytes
+ * read of it); returns 1 if there is any */
+static int nvc_count(svcd_store *s, svcd_nvc_counts *out, const nvc_tail *tl, uint64_t *open_seq,
+                     uint64_t *open_len, char *err, size_t errlen)
 {
     nvc_schema sc;
     if (nvc_parse(s, &sc, err, errlen)) return -1;
@@ -1805,6 +2009,7 @@ int svcd_nvc_count(svcd_store *s, svcd_nvc_counts *out, char *err, size_t errlen
     memset(&c, 0, sizeof c);
     nvc_replay r;
     memset(&r, 0, sizeof r);
+    const size_t ntail = tl ? tl->n : 0;
     r.sc = &sc;
     r.user = &c;
     r.on_time = nvc_c_time;
@@ -1828,6 +2033,17 @@ int svcd_nvc_count(svcd_store *s, svcd_nvc_counts *out, char *err, size_t errlen
         free(log);
         if (bad) goto done;
     }
+    for (size_t i = 0; i < ntail; ++i) {
+        const svcd_unsaved *u = &tl->u[i];
+        svcd_time base;
+        const svcd_time *bp;
+        if (nvc_log_base(&sc, u->v, (size_t)u->committed, 1, &base, &bp, err, errlen)
+            || nvc_run(&r, bp, (const uint8_t *)u->log, (size_t)u->committed, err, errlen))
+            goto done;
+        out->bytes += u->committed;
+        if (open_seq) *open_seq = u->seq;
+        if (open_len) *open_len = u->committed;
+    }
     out->vars = sc.nvars;
     out->values = r.values;
     out->deltas = r.deltas;
@@ -1844,12 +2060,40 @@ int svcd_nvc_count(svcd_store *s, svcd_nvc_counts *out, char *err, size_t errlen
     out->level32 = r.level32;
     out->slope32 = r.slope32;
     out->past = r.past;
-    rc = 0;
+    rc = ntail ? 1 : 0;
 
 done:
     free(r.state);
     free(sc.vars);
     return rc;
+}
+
+int svcd_nvc_count(svcd_store *s, svcd_nvc_counts *out, char *err, size_t errlen)
+{
+    return nvc_count(s, out, NULL, NULL, NULL, err, errlen);
+}
+
+int svcd_nvc_count_live(svcd_store *s, svcd_nvc_counts *out, uint64_t *open_seq,
+                        uint64_t *open_len, char *err, size_t errlen)
+{
+    nvc_tail tl;
+    /* (before the saved ones are counted: the look lists them again if
+     * the writer has saved some since) */
+    if (nvc_look_tail(s, &tl, err, errlen)) {
+        nvc_tail_free(&tl);
+        return -1;
+    }
+    const int rc = nvc_count(s, out, &tl, open_seq, open_len, err, errlen);
+    nvc_tail_free(&tl);
+    return rc;
+}
+
+int svcd_nvc_count_at(svcd_store *s, const svcd_unsaved *u, size_t n, svcd_nvc_counts *out,
+                      char *err, size_t errlen)
+{
+    nvc_tail tl;
+    if (nvc_given_tail(s, &tl, u, n, err, errlen)) return -1;
+    return nvc_count(s, out, &tl, NULL, NULL, err, errlen);
 }
 
 /*----------------------------------------------------------------------
@@ -1920,19 +2164,55 @@ int svcd_nvc_reals_at(svcd_store *s, const svcd_time *t, const uint8_t *want, si
     nvc_replay r;
     nvc_at_var *order = NULL;
     size_t norder = 0;
+    nvc_tail tl;
     memset(&r, 0, sizeof r);
+    memset(&tl, 0, sizeof tl);
     c.t = t;
     c.stepped = 0;
     if (sc.records != 2) {
         nvc_fail(err, errlen, "reals_at: this store has r1 records%s", NULL);
         goto done;
     }
+    /* A run still going: what is not saved yet -- the segments being
+     * saved, and what is committed in the open one -- counts as the saved
+     * segments do, and a time the run has not reached has no value yet */
+    if (nvc_look_tail(s, &tl, err, errlen)) goto done;
+    if (tl.n) {
+        svcd_time reached;
+        int none = 0;
+        if (nvc_reached(s, &sc, &tl, &reached, &none, err, errlen)) goto done;
+        if (none) {
+            nvc_fail(err, errlen,
+                     "reals_at: nothing is recorded yet (the run is at its start)%s", NULL);
+            goto done;
+        }
+        if (svcd_time_cmp(t, &reached) > 0) {
+            char at[64], got[64];
+            svcd_time_format_exact(t, at, sizeof at);
+            svcd_time_format_exact(&reached, got, sizeof got);
+            if (err && errlen)
+                snprintf(err, errlen,
+                         "reals_at: %s is after the time the run has reached (%s): not known yet",
+                         at, got);
+            goto done;
+        }
+    }
 
-    /* The segment holding t: the last one whose base is not after it */
+    /* The segment holding t: the last one whose base is not after it --
+     * an unsaved one that has bytes (segment n + j), else a saved one */
     {
         const size_t n = svcd_store_nsegs(s);
-        size_t seg = n;
-        for (size_t i = n; i > 0; --i) {
+        size_t seg = SIZE_MAX; /* none */
+        for (size_t j = tl.n; seg == SIZE_MAX && j > 0; --j) {
+            svcd_time base;
+            if (!tl.u[j - 1].committed) continue;
+            if (svcd_view_base(tl.u[j - 1].v, &base)) {
+                nvc_fail(err, errlen, "replay: the open segment has no time base%s", NULL);
+                goto done;
+            }
+            if (svcd_time_cmp(&base, t) <= 0) seg = n + j - 1;
+        }
+        for (size_t i = n; seg == SIZE_MAX && i > 0; --i) {
             const svcd_seg_info *si = svcd_store_seg(s, i - 1);
             svcd_time base;
             if (si->time_exp == SVCD_EXP_NONE) {
@@ -1940,12 +2220,9 @@ int svcd_nvc_reals_at(svcd_store *s, const svcd_time *t, const uint8_t *want, si
                 goto done;
             }
             svcd_time_set(&base, si->base_lo, si->base_hi, si->time_exp);
-            if (svcd_time_cmp(&base, t) <= 0) {
-                seg = i - 1;
-                break;
-            }
+            if (svcd_time_cmp(&base, t) <= 0) seg = i - 1;
         }
-        if (seg == n) { /* before the first base (or no segment) */
+        if (seg == SIZE_MAX) { /* before the first base (or no segment) */
             rc = 0;
             goto done;
         }
@@ -1961,12 +2238,17 @@ int svcd_nvc_reals_at(svcd_store *s, const svcd_time *t, const uint8_t *want, si
             nvc_fail(err, errlen, "out of memory%s", NULL);
             goto done;
         }
-        const void *log = NULL, *kf = NULL;
-        size_t loglen = 0, kflen = 0;
-        svcd_view *v;
-        if (seg > 0) {
-            /* The events as they were recorded, from the keyframe before */
-            if (svcd_store_map(s, seg - 1, NULL, NULL, &kf, &kflen, &v, err, errlen)) goto done;
+        /* The events as they were recorded, from the keyframe before:
+         * the one of the segment before, or -- while that one is still
+         * being saved and its keyframe is not to be had -- of the last
+         * saved segment, and from there the whole logs of the segments
+         * being saved */
+        const size_t from = seg < n ? seg : n;
+        if (from > 0) {
+            const void *kf = NULL;
+            size_t kflen = 0;
+            svcd_view *v;
+            if (svcd_store_map(s, from - 1, NULL, NULL, &kf, &kflen, &v, err, errlen)) goto done;
             const int form = nvc_kf_form(&sc, kflen);
             if (form < 0) {
                 svcd_view_release(v);
@@ -1979,13 +2261,29 @@ int svcd_nvc_reals_at(svcd_store *s, const svcd_time *t, const uint8_t *want, si
             svcd_view_release(v);
             c.stepped = 1;
         }
-        if (svcd_store_map(s, seg, &log, &loglen, NULL, NULL, &v, err, errlen)) goto done;
-        svcd_time base;
-        const svcd_time *bp;
-        int bad = nvc_log_base(&sc, v, loglen, 0, &base, &bp, err, errlen);
-        if (!bad) bad = nvc_run(&r, bp, (const uint8_t *)log, loglen, err, errlen);
-        svcd_view_release(v);
-        if (bad) goto done;
+        if (seg < n) {
+            const void *log = NULL;
+            size_t loglen = 0;
+            svcd_view *v;
+            if (svcd_store_map(s, seg, &log, &loglen, NULL, NULL, &v, err, errlen)) goto done;
+            svcd_time base;
+            const svcd_time *bp;
+            int bad = nvc_log_base(&sc, v, loglen, 0, &base, &bp, err, errlen);
+            if (!bad) bad = nvc_run(&r, bp, (const uint8_t *)log, loglen, err, errlen);
+            svcd_view_release(v);
+            if (bad) goto done;
+        } else {
+            /* (the unsaved logs, to the bytes of the look; a step after
+             * t ends it) */
+            for (size_t j = 0; j <= seg - n && !r.stop; ++j) {
+                const svcd_unsaved *u = &tl.u[j];
+                svcd_time base;
+                const svcd_time *bp;
+                if (nvc_log_base(&sc, u->v, (size_t)u->committed, 1, &base, &bp, err, errlen)
+                    || nvc_run(&r, bp, (const uint8_t *)u->log, (size_t)u->committed, err, errlen))
+                    goto done;
+            }
+        }
     }
     if (c.stepped) {
         for (uint32_t i = 0; i < sc.nvars; ++i) {
@@ -2012,6 +2310,7 @@ int svcd_nvc_reals_at(svcd_store *s, const svcd_time *t, const uint8_t *want, si
     rc = 0;
 
 done:
+    nvc_tail_free(&tl);
     free(order);
     free(r.state);
     free(r.off);
@@ -2032,6 +2331,19 @@ int svcd_nvc_var_of_handles(svcd_store *s, uint32_t *out, size_t n, char *err, s
             const uint32_t hd = nvc_handle(&sc.vars[i], h);
             if (hd < n) out[hd] = i;
         }
+    free(sc.vars);
+    return 0;
+}
+
+int svcd_nvc_real_handles(svcd_store *s, uint8_t *out, size_t n, char *err, size_t errlen)
+{
+    nvc_schema sc;
+    if (nvc_parse(s, &sc, err, errlen)) return -1;
+    memset(out, 0, n);
+    for (uint32_t i = 0; i < sc.nvars; ++i) {
+        const uint32_t h = nvc_handle(&sc.vars[i], 0);
+        if (nvc_is_real(&sc.vars[i].v) && h < n) out[h] = 1;
+    }
     free(sc.vars);
     return 0;
 }
@@ -2365,8 +2677,8 @@ int svcd_nvc_export_events(svcd_store *s, FILE *f, unsigned flags, char *err, si
         uint64_t seq = 0, committed = 0;
         int moved = 0;
         if (!svcd_store_tail(s, &seq, &committed) && seq == n && committed > 0
-            && nvc_replay_range(s, n, 0, (size_t)committed, want, nwant, &k, NULL, &moved, err,
-                                errlen)) {
+            && nvc_replay_range(s, n, 0, (size_t)committed, NULL, want, nwant, &k, NULL, &moved,
+                                err, errlen)) {
             /* The writer can have moved on between the two looks (sealed
              * that segment, or ended): nothing was passed then.  If the
              * segment is saved by now it is read to the same length; if

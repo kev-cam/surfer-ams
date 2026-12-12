@@ -5,7 +5,7 @@
  * level and a slope), written with svcd_nvcw.h.
  *
  *   ams_gen DIR CASE [--seal-steps K] [--no-select] [--no-seal] [--flat]
- *                    [--unit-exp E] [--live MS] [--hold-at K]
+ *                    [--unit-exp E] [--live MS] [--hold-at K] [--hold-save N]
  *
  * Every number is made with + - * / on doubles and integers, or given by
  * its bits (no libm), so a case is the same store on every machine.  All
@@ -108,11 +108,16 @@
  *   --live MS        sleep MS ms after each step; at the end "steps=N seals=M"
  *   --hold-at K      after the values of step K (the K+1st) and before its
  *                    end: print "held", wait until the file DIR.go exists
+ *   --hold-save N    the saver of segment N (the forked child) waits until
+ *                    the file DIR.save exists before it writes anything:
+ *                    the segment stays sealed and not saved, the writer
+ *                    goes on in the next one (not with SVCD_NOFORK=1)
  */
 #include "svcd.h"
 #include "svcd_nvc.h"
 #include "svcd_nvcw.h"
 
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -121,8 +126,9 @@
 
 static const char *dir;
 static svcd_nvcw *w;
-static int no_select, no_seal, flat, live_ms = -1, hold_at = -1;
+static int no_select, no_seal, flat, live_ms = -1, hold_at = -1, hold_save = -1;
 static int nsteps;
+static int nforks; /* so far: the writer forks once per segment, to save it */
 static svcd_time t_last; /* of the last step begun */
 
 static void hold(void);
@@ -657,6 +663,25 @@ static void hold(void)
     while (access(go, F_OK) != 0) sleep_ms(10);
 }
 
+/* --hold-save: the forks are the savers, one per segment in order.  A
+ * held saver whose writer is gone (killed by a test) ends too. */
+static pid_t writer_pid;
+static void fork_prepare(void)
+{
+    ++nforks;
+    writer_pid = getpid();
+}
+static void fork_child(void)
+{
+    char go[4096];
+    if (nforks != hold_save + 1) return;
+    snprintf(go, sizeof go, "%s.save", dir);
+    while (access(go, F_OK) != 0) {
+        if (getppid() != writer_pid) _exit(1);
+        sleep_ms(10);
+    }
+}
+
 /* freal: r2 records with an F_ANALOG variable a and an F_REAL variable r
  * (raw doubles per record, as in r1: two of them, the first is the one
  * shown).  k = 0..3 at k @ -9: a level(0.5 k); r = 0.0, 0.0 again, 0.1 x 2,
@@ -878,7 +903,7 @@ int main(int argc, char **argv)
     int seal_steps = -1, unit_exp = 1;
     if (argc < 3) {
         fprintf(stderr, "usage: ams_gen DIR CASE [--seal-steps K] [--no-select] [--no-seal] [--flat] "
-                        "[--unit-exp E] [--live MS] [--hold-at K]\n"
+                        "[--unit-exp E] [--live MS] [--hold-at K] [--hold-save N]\n"
                         "cases: ramp tri widths integ burst far select, and bad-records bad-lowprec ...\n");
         return 2;
     }
@@ -889,11 +914,13 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--unit-exp") && i + 1 < argc) unit_exp = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--live") && i + 1 < argc) live_ms = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--hold-at") && i + 1 < argc) hold_at = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--hold-save") && i + 1 < argc) hold_save = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--no-select")) no_select = 1;
         else if (!strcmp(argv[i], "--no-seal")) no_seal = 1;
         else if (!strcmp(argv[i], "--flat")) flat = 1;
         else return 2;
     }
+    if (hold_save >= 0 && pthread_atfork(fork_prepare, NULL, fork_child)) die("pthread_atfork");
 
     if (!strcmp(name, "freal")) {
         hand_freal();
