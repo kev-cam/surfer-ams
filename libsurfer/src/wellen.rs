@@ -47,6 +47,18 @@ pub struct WellenContainer {
     /// loaded again have come in: the signals shown are older than the time
     /// table (see `signals_behind_time_table`)
     signals_behind: bool,
+    /// The view unit of the Super-VCD store shown: the unit of its time
+    /// table and of every signal loaded from it, which is not the unit its
+    /// header declares (a store has segments in finer units).  None: the
+    /// hierarchy's own timescale holds (a store of plain records, every
+    /// other format).  It can change when a growing store is followed.
+    svcd_view: Option<Timescale>,
+    /// The same as an exponent: one tick is `10^exp` s
+    svcd_view_exp: Option<i32>,
+    /// False when the view unit is coarser than the times of the store (its
+    /// run does not fit 63 bits of its finest unit): the times shown are
+    /// rounded down to view ticks.  See [`Self::view_exact`].
+    svcd_view_exact: bool,
     /// The live run writing the Super-VCD store shown, if any (shared with
     /// `SystemState`, which keeps it across reloads of the store)
     #[cfg(all(not(windows), not(target_arch = "wasm32")))]
@@ -236,6 +248,9 @@ impl WellenContainer {
             unique_id,
             body_loaded: false,
             signals_behind: false,
+            svcd_view: None,
+            svcd_view_exp: None,
+            svcd_view_exact: true,
             #[cfg(all(not(windows), not(target_arch = "wasm32")))]
             svcd_live: None,
             #[cfg(all(not(windows), not(target_arch = "wasm32")))]
@@ -264,6 +279,7 @@ impl WellenContainer {
             }
             #[cfg(all(not(windows), not(target_arch = "wasm32")))]
             BodyResult::Svcd(snap) => {
+                self.set_svcd_view(&snap);
                 self.time_table = Arc::new(snap.time_table());
                 self.svcd_map = Some(snap.clone());
                 self.source = Some(Source::Svcd(snap));
@@ -286,21 +302,52 @@ impl WellenContainer {
         Ok(self.load_signals(&[]))
     }
 
+    /// Takes the view unit of a snapshot: from here on the time table and
+    /// the signals are to be those of this snapshot
+    #[cfg(all(not(windows), not(target_arch = "wasm32")))]
+    fn set_svcd_view(&mut self, snap: &svcd::Snapshot) {
+        self.svcd_view = snap.view_timescale();
+        self.svcd_view_exp = snap.view_exp();
+        self.svcd_view_exact = snap.view_exact();
+    }
+
     /// Takes in a newer snapshot of the Super-VCD store this container
     /// shows: its time table, and the signals already loaded are loaded
     /// again from it.  Until they are, the old ones stay (an older time
     /// table is the start of a newer one).  Gives the snapshot back if
     /// this is not such a container, or a load is under way.
+    ///
+    /// A snapshot a run has grown into can have another view unit than the
+    /// one before (a segment in a finer unit has arrived).  Then the signals
+    /// loaded are dropped at once -- their times are ticks of the old unit,
+    /// which mean nothing against the new time table -- and the old and the
+    /// new exponent (`10^exp` s a tick) are returned with the load command:
+    /// every tick kept outside this container has to be rescaled
+    /// (`SystemState::rescale_time`).
     #[cfg(all(not(windows), not(target_arch = "wasm32")))]
+    #[allow(clippy::type_complexity)]
     pub fn svcd_refresh(
         &mut self,
         snap: svcd::Snapshot,
-    ) -> std::result::Result<Option<LoadSignalsCmd>, svcd::Snapshot> {
+    ) -> std::result::Result<(Option<LoadSignalsCmd>, Option<(i32, i32)>), svcd::Snapshot> {
         if !self.body_loaded || !matches!(self.source, Some(Source::Svcd(_))) {
             return Err(snap);
         }
+        let before = self.tick_exp();
+        let unit_changed = snap.view_exp() != self.svcd_view_exp;
+        self.set_svcd_view(&snap);
         self.svcd_map = Some(snap.clone());
-        Ok(self.follow(snap.time_table(), Source::Svcd(snap)))
+        let cmd = self.follow(snap.time_table(), Source::Svcd(snap));
+        if !unit_changed {
+            return Ok((cmd, None));
+        }
+        // (`follow` has queued them, and the load command has them)
+        self.signals.clear();
+        let change = match (before, self.tick_exp()) {
+            (Some(old), Some(new)) if old != new => Some((old, new)),
+            _ => None,
+        };
+        Ok((cmd, change))
     }
 
     /// Takes in a longer run of what is shown: its time table now, and the
@@ -329,18 +376,75 @@ impl WellenContainer {
         self.follow(body.time_table, Source::Wellen(body.source))
     }
 
-    /// The unit of the time table.  From here on this is the one place a
-    /// timescale is read for anything that depends on what a tick is worth
-    /// (the value of a level + slope event, the analog cache).
+    /// The unit of the time table: the view unit of a Super-VCD store that
+    /// has one, else the timescale the file declares.  This is the one place
+    /// a timescale is read for anything that depends on what a tick is worth
+    /// (the time axis and every time shown, the value of a level + slope
+    /// event, the analog cache, an export): `hierarchy.timescale()` is what
+    /// the header says, which for a store is not what its times count.
     #[must_use]
     pub fn timescale(&self) -> Option<Timescale> {
-        self.hierarchy.timescale()
+        self.svcd_view.or_else(|| self.hierarchy.timescale())
+    }
+
+    /// The exponent of the view unit of the Super-VCD store shown (one tick
+    /// is `10^exp` s).  None: the ticks are counts of the file's own
+    /// timescale (a store of plain records, every other format).
+    #[must_use]
+    pub fn view_exp(&self) -> Option<i32> {
+        self.svcd_view_exp
+    }
+
+    /// False when the times shown are not the exact times of the Super-VCD
+    /// store shown but those times rounded down to ticks of its view unit:
+    /// the run is too long to be counted in the finest unit its segments
+    /// have (more than 2^63 ticks).  Steps less than a tick apart then share
+    /// one time, the last event given there holds from it on, and a slope
+    /// runs from the tick its event began in -- so a value read at the cursor
+    /// can differ from what the store's own tools say for the exact time.
+    /// True for everything else.  It can change when a run is followed.
+    #[must_use]
+    pub fn view_exact(&self) -> bool {
+        self.svcd_view_exact
+    }
+
+    /// One tick of the file's own timescale as a power of ten of a second
+    /// (`10^exp` s), when that is known and its factor is 1, 10, 100, ...:
+    /// what ticks kept without a view exponent count
+    #[must_use]
+    pub fn file_tick_exp(&self) -> Option<i32> {
+        let ts = self.hierarchy.timescale()?;
+        let exp = i32::from(ts.unit.to_exponent()?);
+        let digits = ts.factor.checked_ilog10()?;
+        (10u32.checked_pow(digits) == Some(ts.factor)).then(|| exp + digits as i32)
+    }
+
+    /// One tick of the time table as a power of ten of a second, if it is
+    /// one: the view unit of a store, else [`Self::file_tick_exp`]
+    #[must_use]
+    pub fn tick_exp(&self) -> Option<i32> {
+        self.svcd_view_exp.or_else(|| self.file_tick_exp())
+    }
+
+    /// The physical unit of a real variable ("V", "A", ...), if the
+    /// Super-VCD store shown has one for it.  It is data of the store.
+    #[must_use]
+    pub fn physical_unit(&self, var: &VariableRef) -> Option<String> {
+        #[cfg(all(not(windows), not(target_arch = "wasm32")))]
+        {
+            let snap = self.svcd_map.as_ref()?;
+            snap.unit_of_signal(self.signal_ref(var).ok()?)
+        }
+        #[cfg(not(all(not(windows), not(target_arch = "wasm32"))))]
+        {
+            let _ = var;
+            None
+        }
     }
 
     #[must_use]
     pub fn metadata(&self) -> MetaData {
         let timescale = self
-            .hierarchy
             .timescale()
             .unwrap_or(Timescale::new(1, TimescaleUnit::Unknown));
         let date = None;
@@ -380,7 +484,7 @@ impl WellenContainer {
     /// The waveform's timescale as (factor, exponent of 10 s), if known
     #[cfg(all(not(windows), not(target_arch = "wasm32")))]
     fn timescale_exp(&self) -> Option<(u32, i32)> {
-        let ts = self.hierarchy.timescale()?;
+        let ts = self.timescale()?;
         Some((ts.factor.max(1), i32::from(ts.unit.to_exponent()?)))
     }
 
@@ -417,12 +521,13 @@ impl WellenContainer {
         }
     }
 
-    /// The time the store shown has reached (in ticks: the store's time
-    /// table is in its writer's units)
+    /// The time the store shown has reached, in ticks of the time table
+    /// (the snapshot's view unit: `Snapshot::reached` is in store units,
+    /// which are the ticks only for a store of plain records)
     #[cfg(all(not(windows), not(target_arch = "wasm32")))]
     fn svcd_reached(&self) -> Option<BigUint> {
         match &self.source {
-            Some(Source::Svcd(snap)) => snap.reached().map(BigUint::from),
+            Some(Source::Svcd(snap)) => snap.reached_view().map(BigUint::from),
             _ => None,
         }
     }
@@ -1324,6 +1429,43 @@ mod tests {
 
     fn real(value: f64) -> VariableValue {
         VariableValue::BigUint(BigUint::from(value.to_bits()))
+    }
+
+    /// What a tick is worth when nothing but the file says: its timescale
+    /// with the factor (1, 10 or 100 in a VCD) folded in.  A file has no view
+    /// unit; ticks kept without one count this.
+    #[test]
+    fn a_files_tick_is_its_timescale_as_a_power_of_ten() {
+        use crate::tests::analog_slope::real_waves;
+        let tick = |factor: u32, unit: TimescaleUnit| {
+            let waves = real_waves(
+                Timescale::new(factor, unit),
+                &[("x", &[(0, Ev::Level(1.0))])],
+                Some(10),
+            );
+            let crate::wave_container::WaveContainer::Wellen(container) = &waves else {
+                panic!("a wellen container")
+            };
+            assert_eq!(container.view_exp(), None, "a file has no view unit");
+            assert_eq!(waves.view_exp(), None);
+            assert_eq!(container.tick_exp(), container.file_tick_exp());
+            assert_eq!(waves.file_tick_exp(), container.file_tick_exp());
+            assert_eq!(
+                container.timescale(),
+                Some(Timescale::new(factor, unit)),
+                "and its timescale is the hierarchy's"
+            );
+            container.file_tick_exp()
+        };
+        assert_eq!(tick(1, TimescaleUnit::NanoSeconds), Some(-9));
+        assert_eq!(tick(10, TimescaleUnit::NanoSeconds), Some(-8));
+        assert_eq!(tick(100, TimescaleUnit::PicoSeconds), Some(-10));
+        assert_eq!(tick(1, TimescaleUnit::ZeptoSeconds), Some(-21));
+        assert_eq!(tick(100, TimescaleUnit::Seconds), Some(2));
+        // not a power of ten, or no unit: not known
+        assert_eq!(tick(5, TimescaleUnit::NanoSeconds), None);
+        assert_eq!(tick(0, TimescaleUnit::NanoSeconds), None);
+        assert_eq!(tick(1, TimescaleUnit::Unknown), None);
     }
 
     #[test]

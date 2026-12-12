@@ -4013,3 +4013,244 @@ snapshot_ui_with_file_and_msgs! {svcd_store_select, "examples/svcd/select.svcd",
         VariableRef::from_hierarchy_string("top.v5"),
     ]),
 ]}
+
+// ---------------------------------------------------------------------
+// Real signals made of levels and level + slope events, from Super-VCD
+// stores (libsvcd's `ams_gen` fixtures: examples/svcd/ams-*.svcd are
+// copies of libsvcd/rust/tests/data/ams-*.svcd).  The time axis of each is
+// in the store's view unit: the finest unit a segment of it has.
+
+/// Surfer showing the store `file` after `msgs`, with nothing but the
+/// waveform area on screen (what `snapshot_ui_with_file_and_msgs` sets up)
+#[cfg(all(not(windows), not(target_arch = "wasm32")))]
+fn store_state(file: &str, msgs: Vec<Message>) -> SystemState {
+    let mut state = SystemState::new_default_config()
+        .unwrap()
+        .with_params(StartupParams {
+            waves: Some(WaveSource::File(
+                get_project_root().unwrap().join(file).try_into().unwrap(),
+            )),
+            startup_commands: vec![],
+            ..Default::default()
+        });
+    wait_for_waves_fully_loaded(&mut state, 10);
+    state.add_batch_message(Message::SetMenuVisible(false));
+    state.add_batch_message(Message::SetSidePanelVisible(false));
+    state.add_batch_message(Message::SetToolbarVisible(false));
+    state.add_batch_message(Message::SetOverviewVisible(false));
+    state.add_batch_message(Message::CloseOpenSiblingStateFileDialog {
+        load_state: false,
+        do_not_show_again: true,
+    });
+    state.add_batch_messages(msgs);
+    // make sure all the signals added by the proceeding messages are properly loaded
+    wait_for_waves_fully_loaded(&mut state, 10);
+    state
+}
+
+/// `top.<name>` of each name as rows, the first one an analog trace eight
+/// rows high (scaled to what is in view), then a time line
+#[cfg(all(not(windows), not(target_arch = "wasm32")))]
+fn analog_rows(names: &[&str], style: crate::displayed_item::AnalogRenderStyle) -> Vec<Message> {
+    vec![
+        Message::AddVariables(
+            names
+                .iter()
+                .map(|name| VariableRef::from_hierarchy_string(&format!("top.{name}")))
+                .collect(),
+        ),
+        Message::SetAnalogSettings(
+            MessageTarget::Explicit(VisibleItemIndex(0)),
+            Some(crate::displayed_item::AnalogSettings {
+                render_style: style,
+                y_axis_scale: crate::displayed_item::AnalogYAxisScale::Viewport,
+            }),
+        ),
+        Message::ItemHeightScalingFactorChange(MessageTarget::Explicit(VisibleItemIndex(0)), 8.0),
+        Message::AddTimeLine(None),
+    ]
+}
+
+#[cfg(all(not(windows), not(target_arch = "wasm32")))]
+fn zoom(start: u64, end: u64) -> Message {
+    Message::ZoomToRange {
+        start: BigInt::from(start),
+        end: BigInt::from(end),
+        viewport_idx: 0,
+    }
+}
+
+#[cfg(all(not(windows), not(target_arch = "wasm32")))]
+fn triangle() -> SystemState {
+    store_state(
+        "examples/svcd/ams-tri.svcd",
+        analog_rows(
+            &["tri", "gate"],
+            crate::displayed_item::AnalogRenderStyle::Step,
+        ),
+    )
+}
+
+// The triangle: 1 V/us up and down in turn from 0 to 40 us, each ramp
+// exact between its two events, the five jumps of 0.125 V (at 5, 13, 21,
+// 29 and 37 us) as verticals, and the last ramp running on to the end of
+// the run at 50 us.  The style is Step: a slope is data, not a way to draw.
+#[cfg(all(not(windows), not(target_arch = "wasm32")))]
+snapshot_ui! {analog_slope_triangle, triangle}
+
+// The same in a narrow window with four times the run in view: less than a
+// pixel per ramp, so bars from the least to the greatest value in each
+// pixel, the tops before the jumps included.
+#[cfg(all(not(windows), not(target_arch = "wasm32")))]
+#[test]
+fn analog_slope_triangle_zoomed_out() {
+    render_and_compare_inner(
+        &Utf8PathBuf::from("analog_slope_triangle_zoomed_out"),
+        || {
+            let mut state = triangle();
+            state.update(zoom(0, 200_000_000));
+            state
+        },
+        Vec2::new(250.0, 400.0),
+        false,
+        0.99999,
+    );
+}
+
+// 5000 pieces of an integrator (a step every ps, each starting where the
+// one before has got to): a smooth curve, no staircase
+#[cfg(all(not(windows), not(target_arch = "wasm32")))]
+snapshot_ui! {analog_slope_integrator, || store_state(
+    "examples/svcd/ams-integ.svcd",
+    analog_rows(&["x"], crate::displayed_item::AnalogRenderStyle::Step),
+)}
+
+/// The first step of the burst in `ams-burst`, in as: 4 ms + 1 ns
+#[cfg(all(not(windows), not(target_arch = "wasm32")))]
+const BURST: u64 = 4_000_001_000_000_000;
+
+// The burst: 2000 events 250 as apart in a run of 6 ms.  The time axis is
+// in as (the store unit is ns); the first 60 fs: a sawtooth of sixteen
+// levels with a slope of +-1e12 V/s on each, and the clock that turns every
+// hundred events.
+#[cfg(all(not(windows), not(target_arch = "wasm32")))]
+snapshot_ui! {analog_slope_burst, || {
+    let mut state = store_state(
+        "examples/svcd/ams-burst.svcd",
+        analog_rows(&["v", "clk"], crate::displayed_item::AnalogRenderStyle::Step),
+    );
+    state.update(zoom(BURST - 2_000, BURST + 60_000));
+    state
+}}
+
+// The whole run of the same: the levels of the idle parts as steps, and the
+// burst (500 fs of 6 ms) inside one pixel.
+#[cfg(all(not(windows), not(target_arch = "wasm32")))]
+snapshot_ui! {analog_slope_burst_whole, || store_state(
+    "examples/svcd/ams-burst.svcd",
+    analog_rows(&["v", "clk"], crate::displayed_item::AnalogRenderStyle::Step),
+)}
+
+// A run that stopped recording `a` and `b` from 60 to 130 ns: undefined in
+// between, and `a` (a ramp begun at 120 ns) back on the line it was on.
+#[cfg(all(not(windows), not(target_arch = "wasm32")))]
+snapshot_ui! {analog_slope_select_gap, || {
+    let mut state = store_state(
+        "examples/svcd/ams-select.svcd",
+        analog_rows(&["a", "b"], crate::displayed_item::AnalogRenderStyle::Step),
+    );
+    state.update(Message::SetAnalogSettings(
+        MessageTarget::Explicit(VisibleItemIndex(1)),
+        Some(crate::displayed_item::AnalogSettings {
+            render_style: crate::displayed_item::AnalogRenderStyle::Step,
+            y_axis_scale: crate::displayed_item::AnalogYAxisScale::Viewport,
+        }),
+    ));
+    state.update(Message::ItemHeightScalingFactorChange(
+        MessageTarget::Explicit(VisibleItemIndex(1)),
+        4.0,
+    ));
+    state
+}}
+
+// Levels only (0.1 k at k ns): the step drawing is what it always was ...
+#[cfg(all(not(windows), not(target_arch = "wasm32")))]
+snapshot_ui! {analog_levels_step, || store_state(
+    "examples/svcd/ams-widths.svcd",
+    analog_rows(&["f64"], crate::displayed_item::AnalogRenderStyle::Step),
+)}
+
+// ... and joining the levels by lines is a choice of the view
+#[cfg(all(not(windows), not(target_arch = "wasm32")))]
+snapshot_ui! {analog_levels_interpolated, || store_state(
+    "examples/svcd/ams-widths.svcd",
+    analog_rows(&["f64"], crate::displayed_item::AnalogRenderStyle::Interpolated),
+)}
+
+/// Not a comparison with an accepted picture: in the picture of
+/// `analog_slope_triangle`, the trace in the column at the middle of the
+/// piece from 2 to 3 us is half way between the trace at its two ends.  A
+/// ramp drawn as a step (held at its level until the next event) is not.
+/// The same with the first 8 us in view, where the piece is most of the
+/// row's height.
+#[cfg(all(not(windows), not(target_arch = "wasm32")))]
+#[test]
+fn ramp_is_drawn_as_a_line() {
+    use crate::tests::analog_slope::program::{mean, picture, runtime, trace_rows};
+    let _rt = runtime();
+    for whole_run in [true, false] {
+        let mut state = triangle();
+        // (as the snapshot harness has it)
+        state.user.show_statusbar = Some(false);
+        state.user.show_default_timeline = Some(!state.show_default_timeline());
+        if !whole_run {
+            state.update(zoom(0, 8_000_000));
+        }
+        let picture = picture(&mut state);
+        let canvas = state.last_canvas_rect.borrow().expect("a canvas was drawn");
+        let waves = state.user.waves.as_ref().unwrap();
+        let colour = state.user.config.theme.variable_default;
+        // (the rows of `tri`, the first item: `gate` below has its colour)
+        let row = waves
+            .drawing_infos
+            .iter()
+            .find(|info| info.vidx() == VisibleItemIndex(0))
+            .expect("the row of tri");
+        let (top, bottom) = (row.top().floor() as u32, row.bottom().ceil() as u32);
+        let height = f64::from(bottom - top);
+        assert!(height > 100.0, "the trace has room: {top}..{bottom}");
+        let trace = |ps: u64| {
+            let px = waves.viewports[0].pixel_from_time(
+                &BigInt::from(ps),
+                canvas.width(),
+                waves.time_range(),
+            );
+            let x = (canvas.left() + px).round() as u32;
+            let rows: Vec<u32> = trace_rows(&picture, x, colour)
+                .into_iter()
+                .filter(|y| *y >= top && *y <= bottom)
+                .collect();
+            mean(&rows)
+        };
+        let (start, middle, end) = (trace(2_100_000), trace(2_500_000), trace(2_900_000));
+        // The piece goes up (rows count downwards) by 0.8 V between the two
+        // columns.  With the whole run in view the row is scaled for the
+        // last ramp, which runs on to 10.625 V at 50 us; with 8 us in view
+        // for the 1.125 V there are.
+        let rise = if whole_run {
+            0.8 / 10.625 * height
+        } else {
+            0.8 / 1.125 * height
+        };
+        assert!(
+            start - end > 0.8 * rise && start - end < 1.2 * rise,
+            "{start} {end}: {rise} rows expected of {height}"
+        );
+        // half way in the middle: a line.  A step would still be at `start`.
+        assert!(rise / 2.0 > 4.0, "the check tells a line from a step");
+        assert!(
+            (middle - (start + end) / 2.0).abs() <= 2.0,
+            "{start} {middle} {end}"
+        );
+    }
+}

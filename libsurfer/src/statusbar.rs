@@ -57,6 +57,13 @@ impl SystemState {
                 ui.separator();
                 ui.label(format!("Generated: {datetime}"));
             }
+            // (a store whose run does not fit its finest unit: the times
+            // shown are not its exact ones)
+            if let Some(note) = waves.times_rounded_note() {
+                ui.separator();
+                ui.label(note)
+                    .on_hover_text(crate::tooltips::TIMES_ROUNDED_HELP);
+            }
         }
 
         if let Some(state_file) = &self.user.state_file {

@@ -612,6 +612,45 @@ impl WaveContainer {
         }
     }
 
+    /// See [`WellenContainer::view_exp`]: the exponent of the view unit of
+    /// the Super-VCD store shown.  None for everything else: ticks are
+    /// counts of the file's own timescale.
+    #[must_use]
+    pub fn view_exp(&self) -> Option<i32> {
+        match self {
+            WaveContainer::Wellen(f) => f.view_exp(),
+            WaveContainer::Empty | WaveContainer::Cxxrtl(_) => None,
+        }
+    }
+
+    /// See [`WellenContainer::view_exact`]: false when the times shown are
+    /// the times of a Super-VCD store rounded down to its view unit
+    #[must_use]
+    pub fn view_exact(&self) -> bool {
+        match self {
+            WaveContainer::Wellen(f) => f.view_exact(),
+            WaveContainer::Empty | WaveContainer::Cxxrtl(_) => true,
+        }
+    }
+
+    /// See [`WellenContainer::file_tick_exp`]
+    #[must_use]
+    pub fn file_tick_exp(&self) -> Option<i32> {
+        match self {
+            WaveContainer::Wellen(f) => f.file_tick_exp(),
+            WaveContainer::Empty | WaveContainer::Cxxrtl(_) => None,
+        }
+    }
+
+    /// See [`WellenContainer::physical_unit`]
+    #[must_use]
+    pub fn physical_unit(&self, var: &VariableRef) -> Option<String> {
+        match self {
+            WaveContainer::Wellen(f) => f.physical_unit(var),
+            WaveContainer::Empty | WaveContainer::Cxxrtl(_) => None,
+        }
+    }
+
     /// See [`WellenContainer::signals_behind_time_table`]: true between the
     /// new time table of a follow and the arrival of the signals it loads
     /// again.  Never for the other containers (nothing is followed in place).
@@ -1157,10 +1196,11 @@ impl WaveContainer {
     /// Called for `wellen` container, when the body of the waveform file has been parsed.
     /// See [`WellenContainer::svcd_refresh`]
     #[cfg(all(not(windows), not(target_arch = "wasm32")))]
+    #[allow(clippy::type_complexity)]
     pub fn svcd_refresh(
         &mut self,
         snap: svcd::Snapshot,
-    ) -> std::result::Result<Option<LoadSignalsCmd>, svcd::Snapshot> {
+    ) -> std::result::Result<(Option<LoadSignalsCmd>, Option<(i32, i32)>), svcd::Snapshot> {
         match self {
             WaveContainer::Wellen(inner) => inner.svcd_refresh(snap),
             _ => Err(snap),

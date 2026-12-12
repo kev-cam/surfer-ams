@@ -446,6 +446,24 @@ pub trait Annotatable {
     }
 }
 
+impl Annotation {
+    /// The times it is anchored at, in ticks of another unit (see
+    /// `WaveData::rescale_time`)
+    pub(crate) fn rescale_time(&mut self, old_exp: i32, new_exp: i32) {
+        use crate::wave_data::rescale_tick;
+        match self {
+            Annotation::Arrow(a) => {
+                rescale_tick(&mut a.from.time, old_exp, new_exp);
+                rescale_tick(&mut a.to.time, old_exp, new_exp);
+            }
+            Annotation::Rect(r) => {
+                rescale_tick(&mut r.from.time, old_exp, new_exp);
+                rescale_tick(&mut r.to.time, old_exp, new_exp);
+            }
+        }
+    }
+}
+
 impl WaveData {
     pub fn delete_annotation(&mut self, id: egui::Id) {
         self.annotations

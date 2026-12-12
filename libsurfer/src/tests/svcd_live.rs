@@ -1378,3 +1378,1542 @@ fn the_scope_menu_offers_what_applies() {
     let f = fixture(&paused(0, 0, Cause::Start));
     assert_eq!(load(&f.store).scope_recording_menu(&scope("t1")), None);
 }
+
+// ---------------------------------------------------------------------
+// Stores with real signals made of levels and level + slope events
+// (libsvcd's `ams_gen` fixtures, examples/svcd/ams-*.svcd), and their view
+// unit: the unit of a store's time table, which is not the unit its header
+// declares and can get finer while the run is followed.
+
+use crate::displayed_item::{AnalogRenderStyle, DisplayedFieldRef};
+use crate::tests::analog_slope::program::{
+    Drawn, add_analog, entry_of, frame, frame_and_bounds, last_sample, settle, text_of,
+};
+use crate::time::{TimeScale, TimeUnit};
+
+/// A run that has got as far as the first `segments` segments of an example
+/// store: a copy of those, with a manifest that names no more
+struct Growing {
+    _dir: tempfile::TempDir,
+    store: PathBuf,
+    example: PathBuf,
+}
+
+impl Growing {
+    fn new(example: &str, segments: usize) -> Self {
+        let example = get_project_root().unwrap().join(example);
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("live.svcd");
+        std::fs::create_dir(&store).unwrap();
+        std::fs::copy(example.join("schema"), store.join("schema")).unwrap();
+        for seg in 0..segments {
+            let name = format!("{seg:06}.seg");
+            std::fs::copy(example.join(&name), store.join(&name)).unwrap();
+        }
+        let manifest = std::fs::read_to_string(example.join("manifest")).unwrap();
+        let so_far: Vec<&str> = manifest.lines().take(segments).collect();
+        assert_eq!(so_far.len(), segments);
+        std::fs::write(store.join("manifest"), so_far.join("\n") + "\n").unwrap();
+        Self {
+            _dir: dir,
+            store,
+            example,
+        }
+    }
+
+    /// The rest of the run arrives
+    fn rest(&self) {
+        let mut names: Vec<_> = std::fs::read_dir(&self.example)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .filter(|name| name != "schema" && name != "manifest")
+            .collect();
+        names.sort();
+        for name in names {
+            if !self.store.join(&name).exists() {
+                std::fs::copy(self.example.join(&name), self.store.join(&name)).unwrap();
+            }
+        }
+        std::fs::copy(self.example.join("manifest"), self.store.join("manifest")).unwrap();
+    }
+}
+
+/// Nothing but the waveform area on screen
+fn waves_only(state: &mut SystemState) {
+    for msg in [
+        Message::SetMenuVisible(false),
+        Message::SetSidePanelVisible(false),
+        Message::SetToolbarVisible(false),
+        Message::SetOverviewVisible(false),
+        Message::CloseOpenSiblingStateFileDialog {
+            load_state: false,
+            do_not_show_again: true,
+        },
+    ] {
+        state.update(msg);
+    }
+    state.user.show_statusbar = Some(false);
+}
+
+fn example(path: &str) -> PathBuf {
+    get_project_root().unwrap().join(path)
+}
+
+/// The unit of the time axis
+fn timescale(state: &SystemState) -> TimeScale {
+    state
+        .user
+        .waves
+        .as_ref()
+        .unwrap()
+        .inner
+        .metadata()
+        .timescale
+}
+
+fn unit_is(state: &SystemState, unit: TimeUnit) -> bool {
+    let ts = timescale(state);
+    ts.unit == unit && ts.multiplier.unwrap_or(1) == 1
+}
+
+fn cursor(state: &SystemState) -> Option<BigInt> {
+    state.user.waves.as_ref().unwrap().cursor.clone()
+}
+
+fn marker(state: &SystemState, id: u8) -> Option<BigInt> {
+    state.user.waves.as_ref().unwrap().markers.get(&id).cloned()
+}
+
+fn max_time(state: &SystemState) -> Option<BigInt> {
+    state.user.waves.as_ref().unwrap().max_timestamp()
+}
+
+/// What the value column says of `top.<name>` (a displayed variable) with
+/// the cursor where it is
+fn value_text(state: &SystemState, name: &str) -> Option<String> {
+    let waves = state.user.waves.as_ref().unwrap();
+    let want = var(&format!("top.{name}"));
+    let item = waves
+        .displayed_items
+        .iter()
+        .find_map(|(id, item)| match item {
+            crate::displayed_item::DisplayedItem::Variable(v) if v.variable_ref == want => {
+                Some(*id)
+            }
+            _ => None,
+        })?;
+    let field: DisplayedFieldRef = item.into();
+    let at = waves.cursor.as_ref()?.to_biguint()?;
+    state.get_variable_value(waves, &field, Some(&at))
+}
+
+/// Follows the store on screen until the whole run (as far as `end`, in
+/// ticks of the time table) and its signals are in
+fn follow_to(state: &mut SystemState, end: u64) {
+    let start = Instant::now();
+    loop {
+        // (a follow under way reads again when it is asked once more)
+        assert!(state.svcd_follow(), "the store on screen is followed");
+        state.handle_async_messages();
+        state.handle_batch_commands();
+        if state.waves_fully_loaded() && max_time(state) == Some(BigInt::from(end)) {
+            break;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(20),
+            "follow timed out at {:?}",
+            max_time(state)
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    wait_loaded(state);
+}
+
+const PS_US: u64 = 1_000_000; // ps in a microsecond
+const NS_MS: u64 = 1_000_000; // ns in a millisecond
+const AS_MS: u64 = 1_000_000_000_000_000; // as in a millisecond
+
+/// 8.5 on a store with slopes: an analog row of a run that is followed in
+/// place has the samples that arrive, is drawn in every frame on the way,
+/// and nothing else is thrown away for it.
+#[test]
+fn analog_row_follows_a_growing_store() {
+    let _rt = runtime();
+    // the triangle (unit 1 ps) as far as its third segment: steps to 22 us
+    let run = Growing::new("examples/svcd/ams-tri.svcd", 3);
+    let mut state = load(&run.store);
+    waves_only(&mut state);
+    assert!(unit_is(&state, TimeUnit::PicoSeconds));
+    assert_eq!(max_time(&state), Some(BigInt::from(22 * PS_US)));
+    let item = add_analog(&mut state, "tri", AnalogRenderStyle::Step);
+    settle(&mut state);
+    let first = entry_of(&state, item).unwrap();
+    assert_eq!(last_sample(&first), 22 * PS_US);
+    let before = frame_and_bounds(&mut state).1.unwrap();
+    let (cache_generation, view_exp) = {
+        let waves = state.user.waves.as_ref().unwrap();
+        (waves.cache_generation, waves.view_exp)
+    };
+    assert_eq!(view_exp, Some(-12));
+
+    // the rest of the run arrives (to step 40, ended at 50 us)
+    run.rest();
+    assert!(state.svcd_follow(), "the store on screen is followed");
+    let start = Instant::now();
+    let mut frames = 0;
+    let mut drawn_for = Vec::new();
+    loop {
+        let (seen, bounds) = frame_and_bounds(&mut state);
+        frames += 1;
+        // no frame on the way says "Building"
+        assert_eq!(seen, Some(Drawn::Ready), "frame {frames}");
+        drawn_for.push(bounds.unwrap());
+        let waves = state.user.waves.as_ref().unwrap();
+        if waves.signal_generation > 0 && state.waves_fully_loaded() && state.analog_caches_ready()
+        {
+            break;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(20),
+            "follow timed out"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+
+    // the row has the samples of the whole run
+    let second = entry_of(&state, item).unwrap();
+    assert!(!std::sync::Arc::ptr_eq(&first, &second));
+    assert_eq!(last_sample(&second), 40 * PS_US);
+    let waves = state.user.waves.as_ref().unwrap();
+    assert_eq!(second.signal_generation, waves.signal_generation);
+    assert!(waves.inflight_caches.is_empty());
+    // the run ended at 50 us: its last step, which no value changed in
+    assert_eq!(waves.max_timestamp(), Some(BigInt::from(50 * PS_US)));
+    // followed in place, in the unit it had: nothing was rescaled, and the
+    // list of all variables (keyed by this) was not rebuilt
+    assert_eq!(waves.cache_generation, cache_generation);
+    assert_eq!(waves.view_exp, Some(-12));
+    // no frame on the way was scaled for more than the signal ever is: the
+    // old cache's last ramp is not run on over what arrived
+    let whole = second.get().unwrap();
+    let at_end = whole.value_at(50 * PS_US).unwrap();
+    let (low, high) = (whole.global_min.min(at_end), whole.global_max.max(at_end));
+    assert!(before.within(low, high), "{before:?} in {low} .. {high}");
+    for (frame, bounds) in drawn_for.iter().enumerate() {
+        assert!(bounds.within(low, high), "frame {frame}: {bounds:?}");
+    }
+    // and a frame later nothing more is asked for
+    assert_eq!(frame(&mut state), Some(Drawn::Ready));
+    assert!(std::sync::Arc::ptr_eq(
+        &second,
+        &entry_of(&state, item).unwrap()
+    ));
+    assert!(state.analog_caches_ready());
+}
+
+/// 8.6: a run that gets a segment in a finer unit.  The burst fixture is
+/// written in ns, then has four segments in as, then ns again; a store has
+/// one unit for its whole time table, the finest, so a run followed past
+/// 4 ms goes from ns ticks to as ticks.  Every tick Surfer keeps follows.
+#[test]
+fn view_unit_change_rescales_the_cursor() {
+    let _rt = runtime();
+    // phase A only: levels at 0, 1, 2, 3, 4 ms, in ns
+    let run = Growing::new("examples/svcd/ams-burst.svcd", 1);
+    let running = |t: u64| FakeStatus {
+        unit: (1, -9),
+        t,
+        ..Default::default()
+    };
+    let page = FakePage::open(&fake_control(&run.store, &running(4 * NS_MS)));
+    let mut state = load(&run.store);
+    waves_only(&mut state);
+    assert!(unit_is(&state, TimeUnit::NanoSeconds));
+    assert_eq!(max_time(&state), Some(BigInt::from(4 * NS_MS)));
+    assert_eq!(
+        info(&state).unwrap().at,
+        Some(BigUint::from(4 * NS_MS)),
+        "the toolbar's time"
+    );
+
+    let item = add_analog(&mut state, "v", AnalogRenderStyle::Step);
+    settle(&mut state);
+    state.update(Message::CursorSet(BigInt::from(2 * NS_MS)));
+    state.update(Message::SetMarker {
+        id: 1,
+        time: BigInt::from(2 * NS_MS),
+    });
+    state.update(Message::SetMarker {
+        id: 2,
+        time: BigInt::from(3 * NS_MS + 1),
+    });
+    // (the undo steps so far: the last has marker 1 where it is and no
+    // marker 2 ...
+    let steps = state.undo_stack.len();
+    assert!(steps >= 2, "{steps}");
+    // ... and a redo step: marker 1 moved and moved back)
+    state.update(Message::SetMarker {
+        id: 1,
+        time: BigInt::from(NS_MS),
+    });
+    state.update(Message::Undo(1));
+    assert_eq!((state.undo_stack.len(), state.redo_stack.len()), (steps, 1));
+    assert_eq!(cursor(&state), Some(BigInt::from(2 * NS_MS)));
+    assert_eq!(marker(&state, 1), Some(BigInt::from(2 * NS_MS)));
+    assert_eq!(value_text(&state, "v").as_deref(), Some("1"));
+    // (a view of a part of the run: one that shows most of a run is put on
+    // the whole of it when the run grows, whatever the unit)
+    state.update(Message::ZoomToRange {
+        start: BigInt::from(NS_MS + NS_MS / 2),
+        end: BigInt::from(2 * NS_MS + NS_MS / 2),
+        viewport_idx: 0,
+    });
+    let view_before = settled_edges(&mut state);
+    assert_eq!(view_before, (1.5e6, 2.5e6));
+    let cache_generation = state.user.waves.as_ref().unwrap().cache_generation;
+
+    // the burst and the rest arrive: 2000 steps 250 as apart, then ns again
+    run.rest();
+    page.publish(&running(6 * NS_MS), true);
+    follow_to(&mut state, 6 * AS_MS);
+
+    // the time axis is in as, and the run ends at 6 ms of them
+    assert!(unit_is(&state, TimeUnit::AttoSeconds));
+    assert_eq!(state.user.waves.as_ref().unwrap().view_exp, Some(-18));
+    assert_eq!(max_time(&state), Some(BigInt::from(6 * AS_MS)));
+    assert_eq!(
+        info(&state).unwrap().at,
+        Some(BigUint::from(6 * AS_MS)),
+        "the toolbar's time"
+    );
+    // the cursor and the markers are where they were, to the tick
+    assert_eq!(cursor(&state), Some(BigInt::from(2 * AS_MS)));
+    assert_eq!(marker(&state, 1), Some(BigInt::from(2 * AS_MS)));
+    assert_eq!(
+        marker(&state, 2),
+        Some(BigInt::from(3 * AS_MS) + BigInt::from(1_000_000_000))
+    );
+    // and so is the value there, read from the signals loaded again
+    assert_eq!(value_text(&state, "v").as_deref(), Some("1"));
+    // the view shows the same stretch of time as before
+    let view_after = settled_edges(&mut state);
+    let as_per_ns = 1e9;
+    assert!(
+        (view_after.0 - view_before.0 * as_per_ns).abs() <= 1e-6 * view_after.1.abs()
+            && (view_after.1 - view_before.1 * as_per_ns).abs() <= 1e-6 * view_after.1.abs(),
+        "{view_before:?} ns, {view_after:?} as"
+    );
+
+    // the analog row: built again from the signals in the new ticks, never
+    // drawn from the cache of the old ones
+    let waves = state.user.waves.as_ref().unwrap();
+    assert!(waves.cache_generation > cache_generation);
+    settle(&mut state);
+    let entry = entry_of(&state, item).unwrap();
+    assert_eq!(last_sample(&entry), 6 * AS_MS);
+    assert_eq!(
+        entry.get().unwrap().query_at_time(2 * AS_MS).current,
+        Some((2 * AS_MS, 1.0))
+    );
+
+    // a redo and two undos walk through steps saved in ns ticks
+    state.update(Message::Redo(1));
+    assert_eq!(marker(&state, 1), Some(BigInt::from(AS_MS)));
+    state.update(Message::Undo(1));
+    assert_eq!(marker(&state, 1), Some(BigInt::from(2 * AS_MS)));
+    state.update(Message::Undo(1));
+    assert_eq!(marker(&state, 1), Some(BigInt::from(2 * AS_MS)));
+    assert_eq!(marker(&state, 2), None);
+    assert_eq!(cursor(&state), Some(BigInt::from(2 * AS_MS)));
+
+    // the run's own times (ns) come in as as ticks, and a time given to
+    // it goes out in its units
+    page.publish(
+        &FakeStatus {
+            unit: (1, -9),
+            ..paused(6 * NS_MS, 7 * NS_MS, Cause::Until)
+        },
+        true,
+    );
+    state.update(Message::SimulationChanged);
+    assert_eq!(
+        info(&state).unwrap().at,
+        Some(BigUint::from(7 * AS_MS)),
+        "paused at"
+    );
+    assert_eq!(max_time(&state), Some(BigInt::from(7 * AS_MS)));
+    state.update(Message::CursorSet(BigInt::from(8 * AS_MS + 999_999_999)));
+    state.update(Message::RunSimulationToCursor);
+    let c = page.command();
+    assert_eq!((c.cmd, c.arg), (SVCD_CTL_UNTIL, 8 * NS_MS));
+}
+
+/// The same change of unit by a reload instead of a follow (autoreload, or
+/// the store opened again): the cursor and markers of the waves shown
+/// before are carried over in the ticks they were set in.
+#[test]
+fn a_reload_into_a_finer_unit_rescales_the_cursor() {
+    let _rt = runtime();
+    let run = Growing::new("examples/svcd/ams-burst.svcd", 1);
+    let mut state = load(&run.store);
+    waves_only(&mut state);
+    state.update(Message::AddVariables(vec![var("top.v")]));
+    wait_loaded(&mut state);
+    state.update(Message::CursorSet(BigInt::from(2 * NS_MS)));
+    state.update(Message::SetMarker {
+        id: 1,
+        time: BigInt::from(3 * NS_MS),
+    });
+    state.update(Message::ZoomToRange {
+        start: BigInt::from(NS_MS),
+        end: BigInt::from(3 * NS_MS),
+        viewport_idx: 0,
+    });
+    let view_before = settled_edges(&mut state);
+    assert_eq!(view_before, ((NS_MS) as f64, (3 * NS_MS) as f64));
+
+    run.rest();
+    state.update(Message::ReloadWaveform(true));
+    let start = Instant::now();
+    while !(state.waves_fully_loaded() && max_time(&state) == Some(BigInt::from(6 * AS_MS))) {
+        state.handle_async_messages();
+        state.handle_batch_commands();
+        assert!(
+            start.elapsed() < Duration::from_secs(20),
+            "reload timed out"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(unit_is(&state, TimeUnit::AttoSeconds));
+    assert_eq!(cursor(&state), Some(BigInt::from(2 * AS_MS)));
+    assert_eq!(marker(&state, 1), Some(BigInt::from(3 * AS_MS)));
+    assert_eq!(value_text(&state, "v").as_deref(), Some("1"));
+    // the view is on the same two milliseconds
+    let on_the_same = |state: &mut SystemState| {
+        let view = settled_edges(state);
+        assert!(
+            (view.0 - AS_MS as f64).abs() < 1e-6 * AS_MS as f64
+                && (view.1 - 3.0 * AS_MS as f64).abs() < 1e-6 * AS_MS as f64,
+            "{view:?}"
+        );
+    };
+    on_the_same(&mut state);
+
+    // a reload of the store as it is changes nothing: what is carried over
+    // is in as, though the header of the store says ns
+    state.update(Message::ReloadWaveform(true));
+    let start = Instant::now();
+    while state.waves_fully_loaded() {
+        state.handle_async_messages();
+        state.handle_batch_commands();
+        assert!(start.elapsed() < Duration::from_secs(20), "no reload");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    wait_loaded(&mut state);
+    assert!(unit_is(&state, TimeUnit::AttoSeconds));
+    assert_eq!(state.user.waves.as_ref().unwrap().view_exp, Some(-18));
+    assert_eq!(max_time(&state), Some(BigInt::from(6 * AS_MS)));
+    assert_eq!(cursor(&state), Some(BigInt::from(2 * AS_MS)));
+    assert_eq!(marker(&state, 1), Some(BigInt::from(3 * AS_MS)));
+    on_the_same(&mut state);
+}
+
+/// A state file from before stores had view units, given at startup: its
+/// ticks count the timescale of the store's header (ns here), and are
+/// brought to the store's view unit when its body has come.
+#[test]
+fn a_state_without_a_unit_given_at_startup_counts_the_headers_timescale() {
+    let _rt = runtime();
+    // such a state: made on the run while it ticked in ns
+    let run = Growing::new("examples/svcd/ams-burst.svcd", 1);
+    let mut state = load(&run.store);
+    state.update(Message::AddVariables(vec![var("top.v")]));
+    wait_loaded(&mut state);
+    state.update(Message::CursorSet(BigInt::from(3 * NS_MS)));
+    state.update(Message::SetMarker {
+        id: 1,
+        time: BigInt::from(NS_MS),
+    });
+    let saved = state.encode_state().unwrap();
+    let old = saved.replace("view_exp: Some(-9)", "view_exp: None");
+    assert_ne!(old, saved);
+
+    // Surfer started with that state on the complete store (as `main` does:
+    // the state's waves are there before the file is loaded)
+    for (text, what) in [(&old, "no unit"), (&saved, "ns")] {
+        let restored: crate::state::UserState = ron::from_str(text).unwrap();
+        let mut state = SystemState::new_default_config().unwrap();
+        state.user.waves = restored.waves;
+        let mut state = state.with_params(StartupParams {
+            waves: Some(WaveSource::File(
+                Utf8PathBuf::from_path_buf(example("examples/svcd/ams-burst.svcd")).unwrap(),
+            )),
+            ..Default::default()
+        });
+        wait_loaded(&mut state);
+        assert!(unit_is(&state, TimeUnit::AttoSeconds), "{what}");
+        assert_eq!(state.user.waves.as_ref().unwrap().view_exp, Some(-18));
+        assert_eq!(cursor(&state), Some(BigInt::from(3 * AS_MS)), "{what}");
+        assert_eq!(marker(&state, 1), Some(BigInt::from(AS_MS)), "{what}");
+        assert_eq!(value_text(&state, "v").as_deref(), Some("1.5"), "{what}");
+    }
+}
+
+/// A state saved while the run ticked in ns, applied to the store when it
+/// is complete and ticks in as: `WaveData::view_exp` says what the saved
+/// ticks are.
+#[test]
+fn a_state_saved_in_another_unit_is_rescaled_when_it_is_loaded() {
+    let _rt = runtime();
+    let run = Growing::new("examples/svcd/ams-burst.svcd", 1);
+    let mut state = load(&run.store);
+    waves_only(&mut state);
+    state.update(Message::AddVariables(vec![var("top.v")]));
+    wait_loaded(&mut state);
+    state.update(Message::CursorSet(BigInt::from(2 * NS_MS)));
+    state.update(Message::SetMarker {
+        id: 1,
+        time: BigInt::from(3 * NS_MS),
+    });
+    let saved = state.encode_state().unwrap();
+    assert!(saved.contains("view_exp: Some(-9)"), "{saved}");
+    let in_ns = saved.clone();
+
+    // the whole run, in another Surfer: the state is taken in as a state
+    // file is
+    let mut state = load(&example("examples/svcd/ams-burst.svcd"));
+    waves_only(&mut state);
+    assert!(unit_is(&state, TimeUnit::AttoSeconds));
+    let restored: crate::state::UserState = ron::from_str(&saved).unwrap();
+    state.update(Message::LoadState(Box::new(restored), None));
+    wait_loaded(&mut state);
+    assert_eq!(state.user.waves.as_ref().unwrap().view_exp, Some(-18));
+    assert_eq!(cursor(&state), Some(BigInt::from(2 * AS_MS)));
+    assert_eq!(marker(&state, 1), Some(BigInt::from(3 * AS_MS)));
+    assert_eq!(value_text(&state, "v").as_deref(), Some("1"));
+
+    // and the other way (as ticks onto the run when it was in ns): rounded
+    // down to the tick
+    state.update(Message::CursorSet(
+        BigInt::from(2 * AS_MS) + BigInt::from(1_999_999_999u64),
+    ));
+    let saved = state.encode_state().unwrap();
+    assert!(saved.contains("view_exp: Some(-18)"), "{saved}");
+    let mut state = load(&Growing::new("examples/svcd/ams-burst.svcd", 1).store);
+    let restored: crate::state::UserState = ron::from_str(&saved).unwrap();
+    state.update(Message::LoadState(Box::new(restored), None));
+    wait_loaded(&mut state);
+    assert!(unit_is(&state, TimeUnit::NanoSeconds));
+    assert_eq!(cursor(&state), Some(BigInt::from(2 * NS_MS + 1)));
+    assert_eq!(marker(&state, 1), Some(BigInt::from(3 * NS_MS)));
+
+    // a state taken in while the store is still being read (its header is
+    // in, its body is not: what unit it ticks in is not known yet) keeps its
+    // own ticks until the body says
+    let mut state = SystemState::new_default_config()
+        .unwrap()
+        .with_params(StartupParams {
+            waves: Some(WaveSource::File(
+                Utf8PathBuf::from_path_buf(example("examples/svcd/ams-burst.svcd")).unwrap(),
+            )),
+            ..Default::default()
+        });
+    let start = Instant::now();
+    while state.user.waves.is_none() {
+        state.handle_async_messages();
+        state.handle_batch_commands();
+        assert!(start.elapsed() < Duration::from_secs(10), "load timed out");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(!state.user.waves.as_ref().unwrap().inner.body_loaded());
+    let restored: crate::state::UserState = ron::from_str(&in_ns).unwrap();
+    state.update(Message::LoadState(Box::new(restored), None));
+    assert_eq!(state.user.waves.as_ref().unwrap().view_exp, Some(-9));
+    assert_eq!(cursor(&state), Some(BigInt::from(2 * NS_MS)));
+    wait_loaded(&mut state);
+    assert!(unit_is(&state, TimeUnit::AttoSeconds));
+    assert_eq!(state.user.waves.as_ref().unwrap().view_exp, Some(-18));
+    assert_eq!(cursor(&state), Some(BigInt::from(2 * AS_MS)));
+    assert_eq!(marker(&state, 1), Some(BigInt::from(3 * AS_MS)));
+    assert_eq!(value_text(&state, "v").as_deref(), Some("1"));
+
+    // a state from before there were view units (no `view_exp`) counts the
+    // file's own timescale, which this store's header has as 1 ns
+    let old = saved.replace("view_exp: Some(-18)", "view_exp: None");
+    assert_ne!(old, saved);
+    let mut state = load(&example("examples/svcd/ams-burst.svcd"));
+    let restored: crate::state::UserState = ron::from_str(&old).unwrap();
+    state.update(Message::LoadState(Box::new(restored), None));
+    wait_loaded(&mut state);
+    assert_eq!(
+        marker(&state, 1),
+        Some(BigInt::from(3 * AS_MS) * BigInt::from(1_000_000_000u64)),
+        "3e15 taken as ns"
+    );
+}
+
+/// What Surfer writes is in the unit of what it shows: the FST made of a
+/// store has the store's view unit, not the unit of its header.
+#[test]
+fn fst_export_uses_the_view_unit() {
+    let _rt = runtime();
+    let mut state = load(&example("examples/svcd/ams-burst.svcd"));
+    state.update(Message::AddVariables(vec![var("top.v"), var("top.clk")]));
+    wait_loaded(&mut state);
+    let waves = state.user.waves.as_ref().unwrap();
+    // (the header says ns; the time table is in as)
+    let container = waves.inner.as_waves().unwrap();
+    assert_eq!(container.file_tick_exp(), Some(-9));
+    assert_eq!(container.view_exp(), Some(-18));
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = Utf8PathBuf::from_path_buf(dir.path().join("burst.fst")).unwrap();
+    container
+        .prepare_fst_export(&[var("top.v"), var("top.clk")])
+        .unwrap()
+        .write_to_file(&path)
+        .unwrap();
+
+    let mut back =
+        wellen::simple::read_with_options(path.as_std_path(), &wellen::LoadOptions::default())
+            .unwrap();
+    let ts = back.hierarchy().timescale().unwrap();
+    let exp = i32::from(ts.unit.to_exponent().unwrap()) + ts.factor.ilog10() as i32;
+    assert_eq!(10u32.pow(ts.factor.ilog10()), ts.factor);
+    // The exporter folds the power of ten every time has into the unit: the
+    // burst's steps are 250 as apart, so one digit goes.  That is the view
+    // unit (as) times ten, and nothing like the header's ns.
+    assert_eq!(exp, -17, "{ts:?}");
+    let ticks = 10u64.pow((exp + 18) as u32);
+    let table = back.time_table().to_vec();
+    assert_eq!(*table.last().unwrap() * ticks, 6 * AS_MS);
+    // the burst's steps are all there, 250 as apart from 4 ms + 1 ns on
+    let burst: Vec<u64> = table
+        .iter()
+        .map(|t| t * ticks)
+        .filter(|t| *t > 4 * AS_MS && *t < 5 * AS_MS)
+        .collect();
+    assert_eq!(burst.len(), 2000);
+    assert_eq!(burst[0], 4 * AS_MS + 1_000_000_000);
+    assert!(burst.windows(2).all(|w| w[1] - w[0] == 250));
+    // and the levels (FST has no slopes): the second event of the burst,
+    // 250 as after its first, begins at 2.0625
+    let h = back.hierarchy();
+    let v = h.lookup_var(&["top"], "v").unwrap();
+    let v = h[v].signal_ref();
+    back.load_signals(&[v]);
+    let signal = back.get_signal(v).unwrap();
+    let second = signal
+        .iter_changes()
+        .find(|(idx, _)| table[*idx as usize] * ticks == 4 * AS_MS + 1_000_000_250);
+    match second {
+        Some((_, wellen::SignalValueRef::Real(level))) => assert_eq!(level, 2.0625),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// The reals `variables` of the store `path` as an FST made of it has them:
+/// per variable the (time in ticks of the FST, value) of every change, and
+/// the FST's unit as a power of ten
+fn exported(path: &str, variables: &[&str]) -> (i32, Vec<Vec<(u64, f64)>>) {
+    let mut state = load(&example(path));
+    let vars: Vec<_> = variables.iter().map(|v| var(v)).collect();
+    state.update(Message::AddVariables(vars.clone()));
+    wait_loaded(&mut state);
+    let container = state.user.waves.as_ref().unwrap().inner.as_waves().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let file = Utf8PathBuf::from_path_buf(dir.path().join("out.fst")).unwrap();
+    container
+        .prepare_fst_export(&vars)
+        .unwrap()
+        .write_to_file(&file)
+        .unwrap();
+
+    let mut back =
+        wellen::simple::read_with_options(file.as_std_path(), &wellen::LoadOptions::default())
+            .unwrap();
+    let ts = back.hierarchy().timescale().unwrap();
+    assert_eq!(10u32.pow(ts.factor.ilog10()), ts.factor);
+    let exp = i32::from(ts.unit.to_exponent().unwrap()) + ts.factor.ilog10() as i32;
+    let table = back.time_table().to_vec();
+    let refs: Vec<_> = variables
+        .iter()
+        .map(|v| {
+            let (scope, name) = v.rsplit_once('.').unwrap();
+            let h = back.hierarchy();
+            let scope: Vec<&str> = scope.split('.').collect();
+            h[h.lookup_var(&scope, name).unwrap()].signal_ref()
+        })
+        .collect();
+    back.load_signals(&refs);
+    let changes = refs
+        .iter()
+        .map(|r| {
+            back.get_signal(*r)
+                .unwrap()
+                .iter_changes()
+                .map(|(idx, value)| match value {
+                    wellen::SignalValueRef::Real(value) => (table[idx as usize], value),
+                    other => panic!("a real: {other:?}"),
+                })
+                .collect()
+        })
+        .collect();
+    (exp, changes)
+}
+
+/// FST has no slopes: of a level + slope event the export writes the value
+/// at the time it writes it at.  That is the event's level, except where a
+/// signal is taken up again in the middle of a ramp (recorded again after a
+/// gap, the start of a segment): the change is then later than the event
+/// began, and its value is what the ramp has come to by then -- what the
+/// value column and `svcd eval` say there, not the level it began at.
+#[test]
+fn fst_export_has_the_value_at_the_time_of_each_change() {
+    let _rt = runtime();
+    // (`top.b` is left out for a reason that has nothing to do with slopes:
+    // with it the time table of the FST is 14 bytes raw and 14 bytes
+    // compressed, which fst-writer 0.3.1 writes compressed and every reader
+    // takes for raw -- a file wellen cannot open)
+    let (exp, changes) = exported("examples/svcd/ams-select.svcd", &["top.a", "top.c"]);
+    // (every step is a multiple of 10 ns, and the exporter folds that in)
+    assert_eq!(exp, -8);
+    let (a, c) = (&changes[0], &changes[1]);
+    let at = |signal: &[(u64, f64)], t: u64| {
+        let found: Vec<f64> = signal
+            .iter()
+            .filter(|(time, _)| *time == t)
+            .map(|c| c.1)
+            .collect();
+        assert_eq!(found.len(), 1, "one change at {t}: {signal:?}");
+        found[0]
+    };
+    // a: 1e8 V/s from 0, an event every 20 ns at the value reached
+    assert_eq!(at(a, 0), 0.0);
+    assert_eq!(at(a, 2), 2.0);
+    assert_eq!(at(a, 6), 6.0);
+    // not recorded from 70 ns
+    assert_eq!(
+        at(a, 7).to_bits(),
+        surfer_translation_types::NAN_UNRECORDED.to_bits()
+    );
+    // recorded again at 130 ns, in the middle of the event that began at
+    // 120 ns with 12 V: 13 V by then, as Surfer shows it there
+    let expected = wellen::analog::eval(12.0, Some(1e8), 1, -8);
+    assert_eq!(expected, 13.0);
+    assert_eq!(at(a, 13), expected, "{a:?}");
+    assert_eq!(at(a, 14), 14.0);
+    // c has levels only: as they are
+    assert_eq!(at(c, 0), 2.5);
+    assert_eq!(at(c, 13), 2.5);
+
+    // and the same number in Surfer's own readout
+    let mut state = load(&example("examples/svcd/ams-select.svcd"));
+    state.update(Message::AddVariables(vec![var("top.a")]));
+    wait_loaded(&mut state);
+    state.update(Message::CursorSet(BigInt::from(130)));
+    assert_eq!(value_text(&state, "a").as_deref(), Some("13"));
+}
+
+/// 8.4 on a store: the value column has the value of the event in force at
+/// the cursor, by the exact rule, and the tooltip has the event and the
+/// unit the store gives the signal.
+#[test]
+fn value_column_shows_the_interpolated_value() {
+    let _rt = runtime();
+    let mut state = load(&example("examples/svcd/ams-tri.svcd"));
+    waves_only(&mut state);
+    add_analog(&mut state, "tri", AnalogRenderStyle::Step);
+    state.update(Message::AddVariables(vec![var("top.saw"), var("top.gate")]));
+    wait_loaded(&mut state);
+    let at = |state: &mut SystemState, ps: u64, name: &str| {
+        state.update(Message::CursorSet(BigInt::from(ps)));
+        value_text(state, name).unwrap()
+    };
+
+    // 500 ns into the first piece (0 V, 1 V/us)
+    let expected = wellen::analog::eval(0.0, Some(1e6), 500_000, -12);
+    assert_eq!(expected, 0.5);
+    assert_eq!(at(&mut state, 500_000, "tri"), text_of(expected));
+    assert_eq!(at(&mut state, 500_000, "tri"), "0.5");
+    // a time that is no round number of anything
+    let expected = wellen::analog::eval(0.0, Some(1e6), 123_457, -12);
+    assert_eq!(at(&mut state, 123_457, "tri"), text_of(expected));
+    assert_eq!(at(&mut state, 123_457, "tri"), "0.123457");
+    // on the way down from the first top
+    let expected = wellen::analog::eval(1.0, Some(-1e6), 250_000, -12);
+    assert_eq!(at(&mut state, PS_US + 250_000, "tri"), text_of(expected));
+    // at the first jump (step 5): the level it jumps to
+    assert_eq!(at(&mut state, 5 * PS_US, "tri"), "1.125");
+    // after the last event (0.625 V at 40 us, upwards) the piece goes on
+    let expected = wellen::analog::eval(0.625, Some(1e6), u128::from(7 * PS_US), -12);
+    assert_eq!(at(&mut state, 47 * PS_US, "tri"), text_of(expected));
+    // the saw starts again at 0 in every step; the gate is a bit
+    let expected = wellen::analog::eval(0.0, Some(1e6), 250_000, -12);
+    assert_eq!(
+        at(&mut state, 3 * PS_US + 250_000, "saw"),
+        text_of(expected)
+    );
+    assert_eq!(at(&mut state, 3 * PS_US + 250_000, "gate"), "1");
+
+    // the tooltip: the store says `tri` is in volts and says nothing of
+    // `saw`; with the cursor on a ramp, the event it comes from
+    state.update(Message::CursorSet(BigInt::from(PS_US + 250_000)));
+    let tip = |state: &SystemState, name: &str| {
+        let field = crate::wave_container::FieldRef {
+            root: var(&format!("top.{name}")),
+            field: vec![],
+        };
+        state.variable_label_tooltip(&field, None)
+    };
+    let tri = tip(&state, "tri");
+    assert!(tri.contains("\nType: real [V]\n"), "{tri}");
+    assert!(
+        tri.ends_with("\nAt cursor: 0.75  (level 1 at 1000000 ps, slope -1e6 /s)"),
+        "{tri}"
+    );
+    let saw = tip(&state, "saw");
+    assert!(saw.contains("\nType: real\n"), "{saw}");
+    let gate = tip(&state, "gate");
+    assert!(!gate.contains('['), "{gate}");
+}
+
+/// `rescale_time` on everything it has to reach, both ways
+#[test]
+fn rescale_time_reaches_every_tick_kept() {
+    use crate::graphics::{Anchor, Direction, GrPoint, Graphic, GraphicId, GraphicsY};
+    use crate::wave_data::rescale_tick;
+
+    // the arithmetic: finer multiplies, coarser rounds down (also below 0)
+    let scaled = |t: i64, old: i32, new: i32| {
+        let mut t = BigInt::from(t);
+        rescale_tick(&mut t, old, new);
+        t
+    };
+    assert_eq!(scaled(7, -9, -12), BigInt::from(7000));
+    assert_eq!(scaled(7999, -12, -9), BigInt::from(7));
+    assert_eq!(scaled(-1, -12, -9), BigInt::from(-1));
+    assert_eq!(scaled(-1000, -12, -9), BigInt::from(-1));
+    assert_eq!(scaled(-1001, -12, -9), BigInt::from(-2));
+    assert_eq!(scaled(5, -9, -9), BigInt::from(5));
+    assert_eq!(
+        scaled(3, 0, -21),
+        BigInt::from(3) * BigInt::from(10).pow(21u32)
+    );
+
+    let _rt = runtime();
+    let mut state = load(&example("examples/svcd/ams-select.svcd"));
+    waves_only(&mut state);
+    state.update(Message::AddVariables(vec![var("top.a")]));
+    wait_loaded(&mut state);
+    let item = state
+        .user
+        .waves
+        .as_ref()
+        .unwrap()
+        .items_tree
+        .iter_visible()
+        .next()
+        .unwrap()
+        .item_ref;
+    state.update(Message::CursorSet(BigInt::from(50)));
+    state.update(Message::SetMarker {
+        id: 1,
+        time: BigInt::from(20),
+    });
+    state.update(Message::SetMarker {
+        id: 1,
+        time: BigInt::from(30),
+    });
+    state.update(Message::Undo(1));
+    assert_eq!((state.undo_stack.len(), state.redo_stack.len()), (2, 1));
+    let point = |x: i64| GrPoint {
+        x: BigInt::from(x),
+        y: GraphicsY {
+            item,
+            anchor: Anchor::Center,
+        },
+    };
+    state.update(Message::AddGraphic(
+        GraphicId(1),
+        Graphic::TextArrow {
+            from: (point(10), Direction::East),
+            to: (point(20), Direction::West),
+            text: "x".into(),
+        },
+    ));
+    state.update(Message::AddGraphic(
+        GraphicId(2),
+        Graphic::Text {
+            pos: (point(30), Direction::East),
+            text: "y".into(),
+        },
+    ));
+    state.update(Message::AddGraphic(
+        GraphicId(3),
+        Graphic::Rectangle {
+            from: point(40),
+            to: point(50),
+        },
+    ));
+    state.update(Message::RectangleAdded {
+        time_at_start: BigInt::from(60),
+        time_at_end: BigInt::from(70),
+        wave_from: None,
+        wave_to: None,
+        rect: egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(10.0, 10.0)),
+    });
+    let end = |time: i64| crate::arrow::WavePoint {
+        time: BigInt::from(time),
+        attached_item: None,
+        screen_pos: egui::pos2(0.0, 0.0),
+    };
+    state.update(Message::ArrowAdded {
+        wave_point_from: end(100),
+        wave_point_to: end(110),
+        head_mode: crate::arrow::ArrowHeadMode::End,
+    });
+    {
+        let waves = state.user.waves.as_mut().unwrap();
+        assert_eq!(waves.annotations.len(), 2, "the annotations are there");
+        waves.annotation_menu_time = Some(BigInt::from(80));
+        waves.old_max_timestamp = Some(BigInt::from(190));
+    }
+    state.gesture_start_time = Some(BigInt::from(90));
+    let generation = state.user.waves.as_ref().unwrap().cache_generation;
+
+    // ns to ps
+    state.rescale_time(-9, -12);
+    let ticks = |state: &SystemState| {
+        let waves = state.user.waves.as_ref().unwrap();
+        let mut all = vec![
+            waves.cursor.clone().unwrap(),
+            waves.markers[&1].clone(),
+            waves.annotation_menu_time.clone().unwrap(),
+            waves.old_max_timestamp.clone().unwrap(),
+            state.gesture_start_time.clone().unwrap(),
+        ];
+        for id in 1..=3 {
+            match &waves.graphics[&GraphicId(id)] {
+                Graphic::TextArrow { from, to, .. } => {
+                    all.extend([from.0.x.clone(), to.0.x.clone()]);
+                }
+                Graphic::Text { pos, .. } => all.push(pos.0.x.clone()),
+                Graphic::Rectangle { from, to } => all.extend([from.x.clone(), to.x.clone()]),
+            }
+        }
+        use crate::annotation::Annotatable as _;
+        for a in &waves.annotations {
+            all.extend([a.get_start_time(), a.get_end_time()]);
+        }
+        for step in state.undo_stack.iter().chain(&state.redo_stack) {
+            all.extend(step.markers.values().cloned());
+            for a in &step.annotations {
+                all.extend([a.get_start_time(), a.get_end_time()]);
+            }
+        }
+        all.into_iter()
+            .map(|t| num::ToPrimitive::to_i64(&t).unwrap())
+            .collect::<Vec<_>>()
+    };
+    let in_ps = ticks(&state);
+    assert!(in_ps.len() >= 14, "{in_ps:?}");
+    assert!(
+        in_ps.iter().all(|t| t % 1000 == 0 && *t >= 10_000),
+        "{in_ps:?}"
+    );
+    for want in [10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 190] {
+        assert!(in_ps.contains(&(want * 1000)), "{want}: {in_ps:?}");
+    }
+    assert!(state.user.waves.as_ref().unwrap().cache_generation > generation);
+
+    // and back to ns: the same numbers as before
+    state.rescale_time(-12, -9);
+    let in_ns = ticks(&state);
+    assert_eq!(in_ns, in_ps.iter().map(|t| t / 1000).collect::<Vec<_>>());
+    // the same unit: nothing happens
+    let generation = state.user.waves.as_ref().unwrap().cache_generation;
+    state.rescale_time(-9, -9);
+    assert_eq!(ticks(&state), in_ns);
+    assert_eq!(
+        state.user.waves.as_ref().unwrap().cache_generation,
+        generation
+    );
+}
+
+/// The other fixtures, which Surfer's examples do not have: a store whose
+/// unit (fs) is finer than its steps (ns), and one whose steps are finer
+/// than any unit its run fits in 63 bits (10^21 zs and ten steps a zs
+/// apart: the view is in as, and the ten share one tick).
+#[test]
+fn stores_finer_and_coarser_than_their_steps_have_their_view_unit() {
+    let _rt = runtime();
+    let data = |case: &str| example(&format!("libsvcd/rust/tests/data/ams-{case}.svcd"));
+
+    // ramp: 0.25 k V at 10 k ns, rising 2.5e7 V/s, to a level of 25 V at 1 us
+    let mut state = load(&data("ramp"));
+    assert!(unit_is(&state, TimeUnit::FemtoSeconds));
+    assert_eq!(max_time(&state), Some(BigInt::from(1_000_000_000u64)));
+    state.update(Message::AddVariables(vec![var("top.ramp")]));
+    wait_loaded(&mut state);
+    state.update(Message::CursorSet(BigInt::from(15_000_001u64)));
+    let expected = wellen::analog::eval(0.25, Some(2.5e7), 5_000_001, -15);
+    assert_eq!(value_text(&state, "ramp"), Some(text_of(expected)));
+    state.update(Message::CursorSet(BigInt::from(1_000_000_000u64)));
+    assert_eq!(value_text(&state, "ramp").as_deref(), Some("25"));
+
+    // far: one second in, ten events of 1 V rising 1e15 V/s, a zs apart
+    let mut state = load(&data("far"));
+    assert!(unit_is(&state, TimeUnit::AttoSeconds));
+    let second = 1_000_000_000_000_000_000u64; // as
+    assert_eq!(max_time(&state), Some(BigInt::from(second)));
+    {
+        let waves = state.user.waves.as_ref().unwrap();
+        assert_eq!(waves.view_exp, Some(-18));
+        // (the header says ns, the store's unit)
+        assert_eq!(waves.inner.as_waves().unwrap().file_tick_exp(), Some(-9));
+    }
+    state.update(Message::AddVariables(vec![var("top.v")]));
+    wait_loaded(&mut state);
+    state.update(Message::CursorSet(BigInt::from(second)));
+    assert_eq!(value_text(&state, "v").as_deref(), Some("1"));
+    // (an as later the last of them, begun in that tick, has risen 1 mV)
+    state.update(Message::CursorSet(BigInt::from(second + 1)));
+    assert_eq!(value_text(&state, "v").as_deref(), Some("1.001"));
+}
+
+/// 8.6, between the new time table and the signals: when a follow changes
+/// the unit, what was loaded and what was built from it is in ticks that
+/// mean something else now.  None of it is shown against the new time
+/// table: the signals are dropped until they are loaded again, and the
+/// analog row says "Building" instead of drawing the cache of the old
+/// ticks (which it would draw on if the unit were the same).
+#[test]
+fn a_unit_change_shows_nothing_of_the_old_ticks() {
+    let _rt = runtime();
+    let run = Growing::new("examples/svcd/ams-burst.svcd", 1);
+    let mut state = load(&run.store);
+    waves_only(&mut state);
+    let item = add_analog(&mut state, "v", AnalogRenderStyle::Step);
+    settle(&mut state);
+    state.update(Message::CursorSet(BigInt::from(3 * NS_MS)));
+    assert_eq!(value_text(&state, "v").as_deref(), Some("1.5"));
+    let old = entry_of(&state, item).unwrap();
+    assert_eq!(last_sample(&old), 4 * NS_MS);
+    let (cache_generation, signal_generation) = {
+        let waves = state.user.waves.as_ref().unwrap();
+        (waves.cache_generation, waves.signal_generation)
+    };
+
+    // the rest arrives; the follow's result is taken in by hand, so that
+    // the load of the signals it starts has not come in yet
+    run.rest();
+    let snap = state.svcd_snapshot.lock().unwrap().clone().unwrap();
+    assert_eq!(snap.view_exp(), Some(-9));
+    let svcd::Update::Grew(grown) = snap.update().unwrap() else {
+        panic!("the store has grown")
+    };
+    assert_eq!(grown.view_exp(), Some(-18));
+    state.update(Message::SvcdUpdated(Some(grown)));
+
+    // the time table and every tick kept are in as at once
+    assert!(unit_is(&state, TimeUnit::AttoSeconds));
+    assert_eq!(max_time(&state), Some(BigInt::from(6 * AS_MS)));
+    assert_eq!(cursor(&state), Some(BigInt::from(3 * AS_MS)));
+    {
+        let waves = state.user.waves.as_ref().unwrap();
+        assert_eq!(waves.view_exp, Some(-18));
+        assert!(waves.cache_generation > cache_generation);
+        assert!(waves.signal_generation > signal_generation);
+        assert!(waves.inflight_caches.is_empty());
+        let container = waves.inner.as_waves().unwrap();
+        assert!(!container.is_fully_loaded(), "the signals are on their way");
+        // the signal of the old ticks is gone: no value, rather than the
+        // value 3e15 ns into the run
+        let query = container
+            .query_variable(&var("top.v"), &BigUint::from(3 * AS_MS))
+            .unwrap();
+        assert!(query.is_none(), "{query:?}");
+    }
+    assert_eq!(value_text(&state, "v"), None);
+
+    // No frame draws the old cache: the row is empty or says "Building"
+    // until a cache of the new ticks is built from the signals that come.
+    let start = Instant::now();
+    let mut building = 0;
+    loop {
+        let before = state.waves_fully_loaded();
+        let seen = frame(&mut state);
+        let entry = entry_of(&state, item);
+        if seen == Some(Drawn::Ready) {
+            let entry = entry.unwrap();
+            assert!(!std::sync::Arc::ptr_eq(&entry, &old));
+            assert_eq!(last_sample(&entry), 6 * AS_MS);
+            break;
+        }
+        // (no row at all while its signal is away, then "Building")
+        assert!(matches!(seen, None | Some(Drawn::Loading)), "{seen:?}");
+        if !before {
+            building += 1;
+        }
+        assert!(start.elapsed() < Duration::from_secs(20), "timed out");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(building >= 1, "a frame was drawn before the signals came");
+    wait_loaded(&mut state);
+    settle(&mut state);
+    assert_eq!(value_text(&state, "v").as_deref(), Some("1.5"));
+    // the old build's entry, should it still be delivered, is not installed
+    state.user.waves.as_mut().unwrap().analog_cache_built(&old);
+    assert!(!std::sync::Arc::ptr_eq(
+        &entry_of(&state, item).unwrap(),
+        &old
+    ));
+}
+
+/// The draw commands of the (one) analog row, as the draw just done made
+/// them
+fn analog_commands(state: &SystemState) -> Vec<String> {
+    use crate::analog_renderer::AnalogDrawingCommand as Cmd;
+    use crate::drawing_canvas::{AnalogDrawingCommands, DrawingCommands};
+    let draw_data = state.draw_data.borrow();
+    let Some(Some(crate::CachedDrawData::WaveDrawData(data))) = draw_data.first() else {
+        panic!("nothing drawn")
+    };
+    let values = data
+        .draw_commands
+        .values()
+        .find_map(|c| match c {
+            DrawingCommands::Analog(AnalogDrawingCommands::Ready { values, .. }) => Some(values),
+            _ => None,
+        })
+        .expect("an analog row that is ready");
+    values
+        .iter()
+        .map(|c| match c {
+            Cmd::Flat {
+                start_px,
+                start_val,
+                end_px,
+                ..
+            } => format!("flat {start_val} {start_px}..{end_px}"),
+            Cmd::Range {
+                px,
+                min_val,
+                max_val,
+            } => format!("range {min_val}..{max_val} {px}"),
+            Cmd::Ramp {
+                start_px,
+                start_val,
+                end_px,
+                end_val,
+            } => format!("ramp {start_val}..{end_val} {start_px}..{end_px}"),
+        })
+        .collect()
+}
+
+/// What the picture `analog_slope_burst_whole` cannot show.  9.5 lists it
+/// as "the burst as one bar, the idle levels as steps", but the fixture's
+/// last burst event has a slope of -1e12 V/s and holds for a millisecond:
+/// the row is scaled for a ramp to -1e9 V, and at that scale the steps of
+/// half a volt and the bar of one volt are all one line at the top.  They
+/// are drawn, though, and this is where it is checked: the whole run of
+/// `ams-burst` is the idle levels as flat pieces, the burst (500 fs of
+/// 6 ms) as one bar from its lowest to its highest level in the one pixel
+/// it is in, and the ramp its last event leaves behind.
+#[test]
+fn the_whole_burst_run_is_steps_one_bar_and_the_ramp_left_behind() {
+    let _rt = runtime();
+    let mut state = load(&example("examples/svcd/ams-burst.svcd"));
+    waves_only(&mut state);
+    add_analog(&mut state, "v", AnalogRenderStyle::Step);
+    settle(&mut state);
+    assert_eq!(frame(&mut state), Some(Drawn::Ready));
+    let commands = analog_commands(&state);
+    let of = |kind: &str| -> Vec<&String> {
+        commands
+            .iter()
+            .filter(|c| c.starts_with(kind))
+            .collect::<Vec<_>>()
+    };
+
+    // the pixel of the burst (4 ms + 1 ns into 6 ms)
+    let burst = {
+        let canvas = state.last_canvas_rect.borrow().expect("a canvas was drawn");
+        let waves = state.user.waves.as_ref().unwrap();
+        waves.viewports[0]
+            .pixel_from_time(
+                &BigInt::from(4 * AS_MS + 1_000_000_000),
+                canvas.width(),
+                waves.time_range(),
+            )
+            .floor()
+    };
+    // The last event of the burst: 2.9375 V falling 1e12 V/s for the
+    // millisecond until the next level.  One line, to where it has got to.
+    let ramps = of("ramp");
+    assert_eq!(ramps.len(), 1, "{commands:#?}");
+    // (it began 1 ns + 1999 x 250 as after 4 ms)
+    let since = AS_MS - 1_000_000_000 - 1999 * 250;
+    let end = wellen::analog::eval(2.9375, Some(-1e12), u128::from(since), -18);
+    assert!(end < -9.9e8);
+    let values: Vec<f64> = ramps[0]
+        .split(' ')
+        .nth(1)
+        .unwrap()
+        .split("..")
+        .map(|v| v.parse().unwrap())
+        .collect();
+    // (the line is for drawing: its ends are not held to the last bit)
+    assert!(
+        (values[1] - end).abs() <= 1e-12 * end.abs(),
+        "{commands:#?}"
+    );
+    // One bar, in the pixel of the burst, up to the highest level of the
+    // burst (2 + 15/16 V).  Downwards it has the lowest (2 V), or, as the
+    // pixel is some microseconds wide, what the ramp falls to within it:
+    // the line of the ramp goes on from there.
+    let bars = of("range");
+    assert_eq!(bars.len(), 1, "{commands:#?}");
+    let bar: Vec<&str> = bars[0].split(' ').collect();
+    assert_eq!(bar[2], format!("{burst}"), "{commands:#?}");
+    let (low, high) = bar[1].split_once("..").unwrap();
+    assert_eq!(high, "2.9375", "{commands:#?}");
+    let low: f64 = low.parse().unwrap();
+    assert!(
+        low == 2.0 || (low < 2.0 && (low - values[0]).abs() <= 1e-6 * low.abs()),
+        "{commands:#?}"
+    );
+    // The idle levels, each a flat piece: 0, 0.5, 1 and 1.5 V a millisecond
+    // apart (2 V, a nanosecond before the burst, is in the bar unless it
+    // has pixels of its own), and after the ramp 0 V and 1 V.
+    let levels: Vec<&str> = of("flat")
+        .iter()
+        .map(|c| c.split(' ').nth(1).unwrap())
+        .filter(|level| *level != "2")
+        .collect();
+    assert_eq!(levels, ["0", "0.5", "1", "1.5", "0", "1"], "{commands:#?}");
+    // in this order: steps, bar, ramp, steps
+    let kinds: Vec<&str> = commands
+        .iter()
+        .map(|c| c.split(' ').next().unwrap())
+        .collect();
+    let bar_at = kinds.iter().position(|k| *k == "range").unwrap();
+    assert!(bar_at >= 4, "{commands:#?}");
+    assert_eq!(
+        kinds[bar_at + 1..],
+        ["ramp", "flat", "flat"],
+        "{commands:#?}"
+    );
+}
+
+/// What the picture `analog_slope_burst` has on its axis: the times of a
+/// store are labelled in the unit its header declares (ns for `ams-burst`),
+/// with as many digits as its view unit needs (as: 250 as is 0.00025 ns);
+/// the view unit is what a tick is, not what the labels count.  The unit of
+/// the labels is the user's choice as for any file, and as is one of them.
+#[test]
+fn the_time_labels_of_a_store_are_in_its_headers_unit() {
+    let _rt = runtime();
+    let state = load(&example("examples/svcd/ams-burst.svcd"));
+    assert!(unit_is(&state, TimeUnit::AttoSeconds));
+    assert_eq!(state.user.wanted_timeunit, TimeUnit::NanoSeconds);
+    let label = |state: &SystemState, tick: u64| {
+        crate::time::time_string(
+            &BigInt::from(tick),
+            &timescale(state),
+            &state.user.wanted_timeunit,
+            &state.get_time_format(),
+        )
+    };
+    // the second event of the burst, 250 as after 4 ms + 1 ns
+    let tick = 4 * AS_MS + 1_000_000_250;
+    assert_eq!(label(&state, tick), "4000001.00000025 ns");
+    assert_eq!(label(&state, 6 * AS_MS), "6000000 ns");
+
+    let mut state = state;
+    state.update(Message::SetTimeUnit(TimeUnit::AttoSeconds));
+    assert_eq!(label(&state, tick), "4000001000000250 as");
+}
+
+/// Every piece of text the program puts on screen as it is (two frames
+/// without a renderer: what egui is given to paint)
+fn texts_on_screen(state: &mut SystemState) -> Vec<String> {
+    fn collect(shape: &epaint::Shape, texts: &mut Vec<String>) {
+        match shape {
+            epaint::Shape::Text(text) => texts.push(text.galley.text().to_string()),
+            epaint::Shape::Vec(shapes) => shapes.iter().for_each(|s| collect(s, texts)),
+            _ => {}
+        }
+    }
+    let size = crate::tests::analog_slope::program::SIZE;
+    let ui = egui::Ui::new(
+        egui::Context::default(),
+        egui::Id::unique("texts_on_screen"),
+        egui::UiBuilder::default(),
+    );
+    let input = egui::RawInput {
+        screen_rect: Some([emath::Pos2::ZERO, size.to_pos2()].into()),
+        ..Default::default()
+    };
+    let mut shapes = Vec::new();
+    for _ in 0..2 {
+        let mut output = ui.run_ui(input.clone(), |ui| {
+            ui.set_visuals(state.get_visuals());
+            crate::setup_custom_font(ui);
+            state.draw(ui, Some(size));
+        });
+        // (nothing is painted: the textures made for it are not needed)
+        output.textures_delta.clear();
+        shapes = output.shapes;
+    }
+    let mut texts = Vec::new();
+    for clipped in &shapes {
+        collect(&clipped.shape, &mut texts);
+    }
+    texts
+}
+
+/// Spec 11.4 / 6.3: a view that is not exact is marked.  `ams-far` has ten
+/// events a zs apart one second into its run, which no 63 bits of zs can
+/// count: its times are shown rounded down to 1 as, the ten events are one
+/// on screen, and the value an as later is that of the last of them from
+/// the rounded tick on (1.001) -- not what `svcd eval` says for the exact
+/// time (1.000991).  Surfer says that the times are rounded, in the status
+/// bar and in the tooltip of every variable; of an exact view it says
+/// nothing.
+#[test]
+fn a_view_that_is_not_exact_is_marked() {
+    let _rt = runtime();
+    let tip = |state: &SystemState, name: &str| {
+        let field = crate::wave_container::FieldRef {
+            root: var(name),
+            field: vec![],
+        };
+        state.variable_label_tooltip(&field, None)
+    };
+    const NOTE: &str = "Times rounded to 1 as";
+
+    let second = 1_000_000_000_000_000_000u64; // as
+    let mut state = load(&example("libsvcd/rust/tests/data/ams-far.svcd"));
+    state.update(Message::AddVariables(vec![var("top.v")]));
+    wait_loaded(&mut state);
+    {
+        let waves = state.user.waves.as_ref().unwrap();
+        let container = waves.inner.as_waves().unwrap();
+        assert_eq!(container.view_exp(), Some(-18));
+        assert!(!container.view_exact());
+        assert_eq!(waves.times_rounded_note().as_deref(), Some(NOTE));
+    }
+    // what the note is about: the readout an as after the events
+    state.update(Message::CursorSet(BigInt::from(second + 1)));
+    assert_eq!(value_text(&state, "v").as_deref(), Some("1.001"));
+    let exact = wellen::analog::eval(1.0, Some(1e15), 991, -21);
+    assert_eq!(text_of(exact), "1.000991");
+    // the tooltip has it under the value
+    let v = tip(&state, "top.v");
+    assert!(
+        v.contains("\nAt cursor: 1.001  (") && v.ends_with(&format!("\n{NOTE}")),
+        "{v}"
+    );
+    // with no cursor on a ramp it is there all the same
+    state.update(Message::CursorSet(BigInt::from(0)));
+    let v = tip(&state, "top.v");
+    assert!(v.ends_with(&format!("\n{NOTE}")), "{v}");
+    // the status bar has it, next to the name of the store
+    assert!(state.show_statusbar());
+    let texts = texts_on_screen(&mut state);
+    assert!(
+        texts.iter().any(|t| t.ends_with("ams-far.svcd")),
+        "{texts:?}"
+    );
+    assert_eq!(texts.iter().filter(|t| *t == NOTE).count(), 1, "{texts:?}");
+
+    // exact views say nothing: a store in as whose run fits, one with plain
+    // records, a VCD
+    for (path, name) in [
+        ("examples/svcd/ams-burst.svcd", "top.v"),
+        ("examples/svcd/ams-tri.svcd", "top.tri"),
+        ("examples/svcd/select.svcd", "top.v0"),
+        ("examples/counter.vcd", "tb.clk"),
+    ] {
+        let mut state = load(&example(path));
+        state.update(Message::AddVariables(vec![var(name)]));
+        wait_loaded(&mut state);
+        let waves = state.user.waves.as_ref().unwrap();
+        assert!(waves.inner.as_waves().unwrap().view_exact(), "{path}");
+        assert_eq!(waves.times_rounded_note(), None, "{path}");
+        let text = tip(&state, name);
+        assert!(!text.contains("rounded"), "{path}: {text}");
+        assert!(
+            text.starts_with(name) && text.contains("\nType: "),
+            "{path}: {text}"
+        );
+        let texts = texts_on_screen(&mut state);
+        assert!(
+            texts
+                .iter()
+                .any(|t| t.ends_with(path.rsplit('/').next().unwrap())),
+            "{path}: {texts:?}"
+        );
+        assert!(
+            !texts.iter().any(|t| t.contains("rounded")),
+            "{path}: {texts:?}"
+        );
+    }
+
+    // waves loaded over the store do not keep its mark
+    load_over(&mut state, &example("examples/svcd/ams-tri.svcd"));
+    let waves = state.user.waves.as_ref().unwrap();
+    assert_eq!(waves.times_rounded_note(), None);
+    let texts = texts_on_screen(&mut state);
+    assert!(!texts.iter().any(|t| t.contains("rounded")), "{texts:?}");
+}
+
+/// Waves that arrive whole, body and all (a CXXRTL connection that keeps
+/// the variables on screen; `Message::WavesLoaded`), over a store: the ticks
+/// carried over are no longer in the store's view unit, and are not said to
+/// be -- in the state saved afterwards least of all, where a wrong unit
+/// would rescale them by the wrong power of ten when it is loaded again.
+#[test]
+fn waves_given_whole_over_a_store_do_not_keep_its_view_unit() {
+    use crate::tests::analog_slope::{Ev, real_waves};
+    use wellen::{Timescale, TimescaleUnit};
+    let _rt = runtime();
+    let events = [(0, Ev::Level(0.0)), (1_000_000_000, Ev::Level(1.0))];
+    for (timescale, cursor_after) in [
+        // a container without a unit (as a CXXRTL one has none): the ticks
+        // are left as they are, as before stores had view units
+        (
+            Timescale::new(1, TimescaleUnit::Unknown),
+            BigInt::from(2 * AS_MS),
+        ),
+        // a container with one: the ticks are brought to it, as when a
+        // file's body comes in (2 ms in as -> 2 ms in fs)
+        (
+            Timescale::new(1, TimescaleUnit::FemtoSeconds),
+            BigInt::from(2 * AS_MS / 1000),
+        ),
+    ] {
+        let mut state = load(&example("examples/svcd/ams-burst.svcd"));
+        state.update(Message::AddVariables(vec![var("top.v")]));
+        wait_loaded(&mut state);
+        state.update(Message::CursorSet(BigInt::from(2 * AS_MS)));
+        state.update(Message::SetMarker {
+            id: 1,
+            time: BigInt::from(AS_MS),
+        });
+        assert_eq!(state.user.waves.as_ref().unwrap().view_exp, Some(-18));
+        assert!(
+            state
+                .encode_state()
+                .unwrap()
+                .contains("view_exp: Some(-18)")
+        );
+
+        let whole = real_waves(timescale, &[("v", &events)], Some(3_000_000_000_000));
+        assert!(whole.body_loaded());
+        assert_eq!(whole.view_exp(), None);
+        state.update(Message::WavesLoaded(
+            WaveSource::Data,
+            crate::WaveFormat::Vcd,
+            Box::new(whole),
+            crate::wave_source::LoadOptions::KeepAvailable,
+        ));
+        wait_loaded(&mut state);
+
+        let waves = state.user.waves.as_ref().unwrap();
+        assert_eq!(waves.inner.as_waves().unwrap().view_exp(), None);
+        assert_eq!(
+            waves.view_exp, None,
+            "{timescale:?}: the ticks kept are the container's"
+        );
+        assert_eq!(cursor(&state), Some(cursor_after.clone()), "{timescale:?}");
+        assert_eq!(max_time(&state), Some(BigInt::from(3_000_000_000_000u64)));
+        let saved = state.encode_state().unwrap();
+        assert!(saved.contains("view_exp: None"), "{timescale:?}");
+        assert!(!saved.contains("view_exp: Some"), "{timescale:?}");
+    }
+}
+
+/// The two edges of the (one) view, as kept (relative to the time range)
+fn view_edges(state: &SystemState) -> (f64, f64) {
+    let view = &state.user.waves.as_ref().unwrap().viewports[0];
+    (view.curr_left.0, view.curr_right.0)
+}
+
+/// A view unit puts more ticks on screen than an f64 has bits (`ams-far`:
+/// 10^18 as), and a view is two f64 relative to the run.  Zoomed to a
+/// stretch narrower than those can tell apart, the view has a width all the
+/// same (the narrowest they can hold) and the analog row is drawn in it:
+/// the events of this store are at its very end, and zooming to them by
+/// range is how one looks at them.
+#[test]
+fn a_view_narrower_than_an_f64_resolves_is_drawn() {
+    let _rt = runtime();
+    let second = 1_000_000_000_000_000_000u64; // as
+    let mut state = load(&example("libsvcd/rust/tests/data/ams-far.svcd"));
+    waves_only(&mut state);
+    add_analog(&mut state, "v", AnalogRenderStyle::Step);
+    settle(&mut state);
+    assert_eq!(max_time(&state), Some(BigInt::from(second)));
+
+    // by range, as a command, WCP or a session's view gives it
+    state.update(Message::ZoomToRange {
+        start: BigInt::from(second - 50),
+        end: BigInt::from(second),
+        viewport_idx: 0,
+    });
+    let (left, right) = view_edges(&state);
+    assert!(left < right, "a view has a width: {left:e} .. {right:e}");
+    // (the events are in it, and it is some thousands of as wide, not more)
+    assert!(left < 1.0 && right > 1.0, "{left:e} .. {right:e}");
+    assert!((right - left) * 1e18 < 1e4, "{left:e} .. {right:e}");
+    assert_eq!(frame(&mut state), Some(Drawn::Ready));
+    settle(&mut state);
+
+    // with the mouse: a drag from 3/8 to 5/8 of the width around the events,
+    // again and again, each drawn; the view gets no narrower than that
+    state.update(Message::ZoomToFit { viewport_idx: 0 });
+    state.update(Message::ZoomToRange {
+        start: BigInt::from(second / 2),
+        end: BigInt::from(second) + BigInt::from(second / 2),
+        viewport_idx: 0,
+    });
+    for drag in 0..40 {
+        let (start, end) = {
+            let waves = state.user.waves.as_ref().unwrap();
+            let range = waves.time_range();
+            let view = &waves.viewports[0];
+            (
+                view.as_time_bigint(375.0, 1000.0, range),
+                view.as_time_bigint(625.0, 1000.0, range),
+            )
+        };
+        state.update(Message::ZoomToRange {
+            start,
+            end,
+            viewport_idx: 0,
+        });
+        let (left, right) = view_edges(&state);
+        assert!(left < right, "drag {drag}: {left:e} .. {right:e}");
+        assert_eq!(frame(&mut state), Some(Drawn::Ready), "drag {drag}");
+    }
+    let (left, right) = view_edges(&state);
+    assert!((right - left) * 1e18 < 1e4, "{left:e} .. {right:e}");
+    // the wheel and the keys go no further in either
+    for _ in 0..10 {
+        state.update(Message::CanvasZoom {
+            mouse_ptr: Some(BigInt::from(second)),
+            delta: 2.0,
+            viewport_idx: 0,
+        });
+        let (left, right) = view_edges(&state);
+        assert!(left < right, "{left:e} .. {right:e}");
+        assert_eq!(frame(&mut state), Some(Drawn::Ready));
+    }
+    state.update(Message::GoToTime(Some(BigInt::from(second - 7)), 0));
+    let (left, right) = view_edges(&state);
+    assert!(left < right, "{left:e} .. {right:e}");
+    assert_eq!(frame(&mut state), Some(Drawn::Ready));
+}

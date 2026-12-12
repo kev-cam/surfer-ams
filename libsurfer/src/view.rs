@@ -11,7 +11,7 @@ use crate::{
     },
     menus::generic_context_menu,
     time::TimeFormatter,
-    tooltips::variable_tooltip_text,
+    tooltips::variable_tooltip_text_with_unit,
     wave_container::{ScopeId, VarId, VariableMeta},
 };
 use ahash::{AHashSet, AHasher};
@@ -1302,12 +1302,18 @@ impl SystemState {
     ) -> String {
         let tooltip = if let Some(user_waves) = &self.user.waves {
             if field.field.is_empty() {
+                // (the physical unit of a real signal, if the waveform has
+                // one for it: it is data, shown with the type)
+                let unit = user_waves
+                    .inner
+                    .as_waves()
+                    .and_then(|w| w.physical_unit(&field.root));
                 if meta.is_some() {
-                    variable_tooltip_text(meta, &field.root)
+                    variable_tooltip_text_with_unit(meta, &field.root, unit.as_deref())
                 } else {
                     let wave_container = user_waves.inner.as_waves().unwrap();
                     let meta = wave_container.variable_meta(&field.root).ok();
-                    variable_tooltip_text(meta.as_ref(), &field.root)
+                    variable_tooltip_text_with_unit(meta.as_ref(), &field.root, unit.as_deref())
                 }
             } else {
                 "From translator".to_string()
@@ -1320,13 +1326,24 @@ impl SystemState {
             None => tooltip,
         };
         // (the value of the variable itself, not of a field a translator made)
-        match field
+        let tooltip = match field
             .field
             .is_empty()
             .then(|| self.ramp_text(&field.root))
             .flatten()
         {
             Some(ramp) => format!("{tooltip}\n{ramp}"),
+            None => tooltip,
+        };
+        // (times that are not the store's exact ones: said under the value
+        // they may have changed)
+        match self
+            .user
+            .waves
+            .as_ref()
+            .and_then(WaveData::times_rounded_note)
+        {
+            Some(note) => format!("{tooltip}\n{note}"),
             None => tooltip,
         }
     }

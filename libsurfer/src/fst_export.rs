@@ -179,6 +179,10 @@ pub(crate) struct FstExportData {
     /// The last time stamp of the source simulation, so the export can cover the same
     /// time span even if no exported signal changes at that point.
     pub(crate) end_time: Time,
+    /// The unit of `time_table` (of a Super-VCD store: its view unit), when it is
+    /// known: what a level + slope event that is carried by a later change has come
+    /// to by then is worked out with it.
+    pub(crate) timescale: Option<Timescale>,
 }
 
 impl FstExportData {
@@ -244,9 +248,18 @@ impl FstExportData {
                     out.signal_change(*fst_id, bv.bit_string().as_bytes())?;
                 }
                 SignalValueRef::Real(v) => out.signal_change(*fst_id, &v.to_le_bytes())?,
-                // FST has no slopes: the level of a level + slope event
+                // FST has no slopes: of a level + slope event, the value at
+                // the time it is written at.  That is its level, bit for
+                // bit, unless the change that carries it is later than the
+                // event began (`age`: a signal recorded again in the middle
+                // of a ramp), where it is what the ramp has come to by then
+                // -- the value Surfer shows at that time.
                 SignalValueRef::RealSlope(v) => {
-                    out.signal_change(*fst_id, &v.level.to_le_bytes())?;
+                    let value = match self.timescale {
+                        Some(timescale) => v.value_after(0, timescale),
+                        None => v.level,
+                    };
+                    out.signal_change(*fst_id, &value.to_le_bytes())?;
                 }
                 SignalValueRef::String(_) => {
                     // variable-length strings are not declared during export, so this should not occur
@@ -315,7 +328,9 @@ impl WellenContainer {
             signals.insert(signal_ref, signal);
         }
 
-        let timescale = h
+        // (the unit of the time table written below: for a Super-VCD store
+        // its view unit, not what its header declares)
+        let timescale = self
             .timescale()
             .unwrap_or(Timescale::new(1, TimescaleUnit::Unknown));
         let base_exponent = timescale.unit.to_exponent().unwrap_or(0);
@@ -353,6 +368,9 @@ impl WellenContainer {
             time_scale_divisor,
             start_time,
             end_time,
+            timescale: self
+                .timescale()
+                .filter(|ts| ts.unit.to_exponent().is_some()),
         })
     }
 }

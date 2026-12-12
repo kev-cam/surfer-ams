@@ -88,6 +88,15 @@ pub struct WaveData {
     pub scroll_offset: f32,
     pub display_variable_indices: bool,
     pub graphics: HashMap<GraphicId, Graphic>,
+    /// The unit of the ticks kept here (cursor, markers, annotations,
+    /// graphics): one tick is `10^view_exp` s, the view unit of the Super-VCD
+    /// store they were set on.  None: they count the file's own timescale
+    /// (every other format, and every state saved before stores had a view
+    /// unit).  A store's view unit can change while its run is followed, and
+    /// a state can be applied to a store that has got another one since it
+    /// was saved: the ticks are rescaled then (`SystemState::sync_view_unit`).
+    #[serde(default)]
+    pub view_exp: Option<i32>,
     /// These are just stored during operation, so no need to serialize
     #[serde(skip)]
     pub drawing_infos: Vec<ItemDrawingInfo>,
@@ -115,6 +124,18 @@ pub struct WaveData {
     /// Cached effective time offset, updated on waveform load and config change
     #[serde(skip, default)]
     pub(crate) cached_time_range: TimeRange,
+}
+
+/// `tick`, a count of `10^old_exp` s, as a count of `10^new_exp` s: multiplied
+/// when the new unit is the finer one, else divided and rounded down.
+pub(crate) fn rescale_tick(tick: &mut BigInt, old_exp: i32, new_exp: i32) {
+    use num::Integer as _;
+    let power = BigInt::from(10).pow(old_exp.abs_diff(new_exp));
+    match new_exp.cmp(&old_exp) {
+        std::cmp::Ordering::Less => *tick *= power,
+        std::cmp::Ordering::Greater => *tick = tick.div_floor(&power),
+        std::cmp::Ordering::Equal => {}
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -269,6 +290,9 @@ impl WaveData {
             drawing_infos: vec![],
             drawing_infos_signature: None,
             graphics: HashMap::new(),
+            // (the ticks carried over are still in the unit they were set
+            // in: the body of the new waves says what it has)
+            view_exp: self.view_exp,
             total_height: 0.,
             old_max_timestamp,
             cache_generation: self.cache_generation + 1, // Invalidate all existing caches
@@ -353,6 +377,50 @@ impl WaveData {
             .unwrap()
             .load_variables(variables)
             .expect("internal error: failed to load variables")
+    }
+
+    /// The note shown when the times on screen are not the exact times of
+    /// the waveform but rounded to the unit of its time table (a Super-VCD
+    /// store whose run does not fit its finest unit; see
+    /// `WellenContainer::view_exact`): "Times rounded to 1 as".
+    #[must_use]
+    pub fn times_rounded_note(&self) -> Option<String> {
+        let waves = self.inner.as_waves()?;
+        (!waves.view_exact())
+            .then(|| crate::tooltips::times_rounded_text(&self.inner.metadata().timescale))
+    }
+
+    /// Every tick kept here, from counts of `10^old_exp` s to counts of
+    /// `10^new_exp` s (see [`rescale_tick`]): the cursor, the markers, the
+    /// annotations and graphics, and the end of the run as it was
+    /// (`old_max_timestamp`, for `update_viewports`).  Viewports are relative
+    /// to the time range and need nothing; the time range itself is read
+    /// from the waves again by `refresh_time_range`.
+    ///
+    /// The analog caches are of the old ticks (their samples, and the end
+    /// they were built for): none of them is drawn again, in flight or not,
+    /// as after a reload.
+    pub(crate) fn rescale_time(&mut self, old_exp: i32, new_exp: i32) {
+        if old_exp == new_exp {
+            return;
+        }
+        let ticks = self
+            .cursor
+            .iter_mut()
+            .chain(self.markers.values_mut())
+            .chain(self.annotation_menu_time.iter_mut())
+            .chain(self.old_max_timestamp.iter_mut());
+        for tick in ticks {
+            rescale_tick(tick, old_exp, new_exp);
+        }
+        for annotation in &mut self.annotations {
+            annotation.rescale_time(old_exp, new_exp);
+        }
+        for graphic in self.graphics.values_mut() {
+            graphic.rescale_time(old_exp, new_exp);
+        }
+        self.cache_generation += 1;
+        self.inflight_caches.clear();
     }
 
     /// Needs to be called after `update_with`, once the new number of timestamps is available in
@@ -1371,6 +1439,7 @@ mod tests {
             drawing_infos_signature: None,
             total_height: 40.0,
             old_max_timestamp: None,
+            view_exp: None,
             cache_generation: 0,
             signal_generation: 0,
             inflight_caches: HashMap::new(),

@@ -25,7 +25,7 @@ use crate::{
     variable_filter::VariableFilter,
     viewport::Viewport,
     wave_container::{ScopeRef, VariableRef, WaveContainer},
-    wave_data::{TimeRange, WaveData},
+    wave_data::{TimeRange, WaveData, rescale_tick},
     wave_source::{LoadOptions, WaveFormat, WaveSource},
 };
 use egui::{
@@ -406,6 +406,7 @@ impl SystemState {
                             display_item_ref_counter: 0,
                             old_max_timestamp: None,
                             graphics: HashMap::new(),
+                            view_exp: None,
                             cache_generation: 0,
                             signal_generation: 0,
                             inflight_caches: HashMap::new(),
@@ -509,6 +510,7 @@ impl SystemState {
             display_item_ref_counter: 0,
             old_max_timestamp: None,
             graphics: HashMap::new(),
+            view_exp: None,
             cache_generation: 0,
             signal_generation: 0,
             inflight_caches: HashMap::new(),
@@ -619,6 +621,36 @@ impl SystemState {
         // swap back waves for inner, source, format since we want to keep the file
         // fix up all wave references from paths if a wave is loaded
         mem::swap(&mut loaded_state.waves, &mut self.user.waves);
+        // The ticks of the state loaded (cursor, markers, annotations) are
+        // in the unit it was saved in, which need not be the unit of the
+        // waves on screen: a store has a finer view unit once a segment in
+        // a finer unit has arrived.
+        if let (Some(waves), Some(saved)) = (&self.user.waves, &mut loaded_state.waves)
+            && waves.view_exp != saved.view_exp
+        {
+            let file = waves
+                .inner
+                .as_waves()
+                .and_then(WaveContainer::file_tick_exp);
+            let (here, there) = (waves.view_exp, saved.view_exp);
+            if waves.inner.body_loaded() {
+                // (the unit on screen is that of the waves: the state's
+                // ticks come to it)
+                if let (Some(from), Some(to)) = (there.or(file), here.or(file)) {
+                    saved.rescale_time(from, to);
+                }
+            } else {
+                // (the waves have not said yet what unit they have: what is
+                // here goes to the state's unit, and the body, when it
+                // comes, brings all of it to its own)
+                if let (Some(from), Some(to)) = (here.or(file), there.or(file)) {
+                    self.rescale_time(from, to);
+                }
+                if let Some(waves) = &mut self.user.waves {
+                    waves.view_exp = there;
+                }
+            }
+        }
         let load_commands = if let (Some(waves), Some(new_waves)) =
             (&mut self.user.waves, &mut loaded_state.waves)
         {
@@ -678,6 +710,87 @@ impl SystemState {
             waves.refresh_time_range(enable_time_offset);
             waves.update_viewports();
         }
+    }
+
+    /// Every tick kept outside the wave container, from counts of
+    /// `10^old_exp` s to counts of `10^new_exp` s: multiplied when the new
+    /// unit is the finer one, else divided and rounded down.  That is what
+    /// `WaveData::rescale_time` has (cursor, markers, annotations, graphics,
+    /// the end of the run as it was), the markers and annotations of the
+    /// undo and redo steps, and the time a mouse gesture began at.
+    /// Viewports are relative to the time range and need nothing.
+    ///
+    /// The unit of the time table has changed: a Super-VCD store being
+    /// followed got a segment in a finer unit, or what was saved is applied
+    /// to a store that has another view unit by now.
+    pub fn rescale_time(&mut self, old_exp: i32, new_exp: i32) {
+        if old_exp == new_exp {
+            return;
+        }
+        if let Some(waves) = &mut self.user.waves {
+            waves.rescale_time(old_exp, new_exp);
+        }
+        for step in self.undo_stack.iter_mut().chain(&mut self.redo_stack) {
+            for tick in step.markers.values_mut() {
+                rescale_tick(tick, old_exp, new_exp);
+            }
+            for annotation in &mut step.annotations {
+                annotation.rescale_time(old_exp, new_exp);
+            }
+        }
+        if let Some(tick) = &mut self.gesture_start_time {
+            rescale_tick(tick, old_exp, new_exp);
+        }
+        self.invalidate_draw_commands();
+    }
+
+    /// The exponents to take ticks saved with `saved` (`WaveData::view_exp`
+    /// as it was then) to the ticks of the waves on screen: (from, to).
+    /// None: they are the same, or one of them is of a timescale that is
+    /// not known.  (For session records, which only native Surfer keeps.)
+    #[cfg(all(not(windows), not(target_arch = "wasm32")))]
+    pub(crate) fn rescale_from(&self, saved: Option<i32>) -> Option<(i32, i32)> {
+        let waves = self.user.waves.as_ref()?;
+        if saved == waves.view_exp {
+            return None;
+        }
+        let file = waves
+            .inner
+            .as_waves()
+            .and_then(WaveContainer::file_tick_exp);
+        let (from, to) = (saved.or(file)?, waves.view_exp.or(file)?);
+        (from != to).then_some((from, to))
+    }
+
+    /// Brings every tick kept outside the wave container to the unit its
+    /// time table has now, if that is not the unit they are in
+    /// (`WaveData::view_exp`): after the body of a waveform has come in (a
+    /// state from a file or from the waves shown before is applied to it),
+    /// and after a store was followed into another view unit.  Says whether
+    /// the unit changed.  The time range is to be refreshed after it.
+    pub(crate) fn sync_view_unit(&mut self) -> bool {
+        let Some(waves) = self.user.waves.as_ref() else {
+            return false;
+        };
+        let Some(container) = waves.inner.as_waves() else {
+            return false;
+        };
+        if !container.body_loaded() {
+            return false;
+        }
+        let now = container.view_exp();
+        if waves.view_exp == now {
+            return false;
+        }
+        let file = container.file_tick_exp();
+        let (was, is) = (waves.view_exp.or(file), now.or(file));
+        if let (Some(old), Some(new)) = (was, is) {
+            self.rescale_time(old, new);
+        }
+        if let Some(waves) = &mut self.user.waves {
+            waves.view_exp = now;
+        }
+        true
     }
 
     /// Returns true if the waveform and all requested signals have been loaded.

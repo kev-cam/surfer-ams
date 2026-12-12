@@ -740,7 +740,13 @@ impl<'a> CommandBuilder<'a> {
         // the line, or where it crosses the edges of the view (the cuts
         // above are on whole ticks, which can be far outside when zoomed in).
         for edge in [0.0, self.view_width] {
-            let px = edge.clamp(start_px.min(end_px), start_px.max(end_px));
+            // (a view without a width gives pixels that are not numbers;
+            // `clamp` panics on those, and such a line has no place in view)
+            let (low, high) = (start_px.min(end_px), start_px.max(end_px));
+            if low.is_nan() || high.is_nan() {
+                continue;
+            }
+            let px = edge.clamp(low, high);
             let value = if px == start_px {
                 start_val
             } else if px == end_px {
@@ -1026,7 +1032,13 @@ impl RenderContext {
     /// Clamp x to valid pixel range (within VCD file bounds).
     #[must_use]
     pub fn clamp_x(&self, x: f32) -> f32 {
-        x.clamp(self.min_valid_pixel, self.max_valid_pixel)
+        // (`clamp` panics when the bounds are not in order or not numbers,
+        // which is what a view without a width gives)
+        if self.min_valid_pixel <= self.max_valid_pixel {
+            x.clamp(self.min_valid_pixel, self.max_valid_pixel)
+        } else {
+            x
+        }
     }
 
     pub fn draw_line(&self, from: Pos2, to: Pos2, ctx: &mut DrawingContext) {

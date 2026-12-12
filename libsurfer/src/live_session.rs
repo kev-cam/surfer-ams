@@ -113,6 +113,13 @@ pub struct SessionRecord {
     /// has the zoom relative to the time range, which a live run extends
     #[serde(default)]
     pub visible: Vec<(BigInt, BigInt)>,
+    /// The unit of `visible`: ticks of `10^view_exp` s, the view unit the
+    /// store had when this was written (None: of the store's own
+    /// timescale).  The view unit of a run gets finer when a segment in a
+    /// finer unit arrives, so the store can have another one by the time
+    /// the session is restored.
+    #[serde(default)]
+    pub view_exp: Option<i32>,
 }
 
 impl SessionRecord {
@@ -150,6 +157,15 @@ struct Pending {
     view: bool,
 }
 
+/// The view of a record, to be restored: the state-file content, what its
+/// viewports showed, and the unit that is in ([`SessionRecord::view_exp`])
+#[derive(Clone, Debug)]
+struct PendingView {
+    view: String,
+    visible: Vec<(BigInt, BigInt)>,
+    view_exp: Option<i32>,
+}
+
 /// The session-record bookkeeping of a [`SystemState`]
 #[derive(Debug, Default)]
 pub struct LiveSessionState {
@@ -171,9 +187,8 @@ pub struct LiveSessionState {
     pub(crate) offer: Option<Offer>,
     /// A restore chosen at startup, for when its store is loaded
     pending: Option<Pending>,
-    /// A view to restore once the store's body is in (with what its
-    /// viewports showed)
-    pending_view: Option<(String, Vec<(BigInt, BigInt)>)>,
+    /// A view to restore once the store's body is in
+    pending_view: Option<PendingView>,
     /// The record last offered (not offered again)
     handled: Option<(u32, u64, u64)>,
     /// `forget_live_session`: nothing written until our next command
@@ -791,6 +806,7 @@ impl SystemState {
                 .map(|vp| (vp.left_edge_time(range), vp.right_edge_time(range)))
                 .collect()
         });
+        let view_exp = self.user.waves.as_ref().and_then(|w| w.view_exp);
         let store = canonical(live.store());
         // (a record of another Surfer still running stays, unless a
         // command of ours is in force: ours is the one in force then)
@@ -826,6 +842,7 @@ impl SystemState {
             view_default,
             view: view.clone(),
             visible,
+            view_exp,
         };
         match write_record(&dir, &rec) {
             Ok(()) => {
@@ -1178,7 +1195,11 @@ impl SystemState {
             remove_record(dir, &rec.store);
         }
         if view {
-            self.live_session.pending_view = Some((rec.view.clone(), rec.visible.clone()));
+            self.live_session.pending_view = Some(PendingView {
+                view: rec.view.clone(),
+                visible: rec.visible.clone(),
+                view_exp: rec.view_exp,
+            });
         }
         if control {
             let sent = self.live_session_restore_control(rec);
@@ -1240,18 +1261,24 @@ impl SystemState {
         if !loaded {
             return;
         }
-        let Some((view, visible)) = self.live_session.pending_view.take() else {
+        let Some(pending) = self.live_session.pending_view.take() else {
             return;
         };
-        self.live_session_restore_view(&view, &visible);
+        self.live_session_restore_view(&pending.view, &pending.visible, pending.view_exp);
         self.live_session.last_check = None;
         self.live_session_write(None, false);
     }
 
     /// Takes in `view` (state-file content) as a state file is, keeping
     /// this Surfer's config, its setting for these offers and its state
-    /// file
-    fn live_session_restore_view(&mut self, view: &str, visible: &[(BigInt, BigInt)]) {
+    /// file.  `visible` is in ticks of `view_exp` (see
+    /// [`SessionRecord::view_exp`]), which need not be the store's now.
+    fn live_session_restore_view(
+        &mut self,
+        view: &str,
+        visible: &[(BigInt, BigInt)],
+        view_exp: Option<i32>,
+    ) {
         match ron::from_str::<UserState>(view) {
             Ok(mut restored) => {
                 info!("Live session: restoring the view");
@@ -1260,11 +1287,17 @@ impl SystemState {
                 let state_file = self.user.state_file.clone();
                 self.load_state(Box::new(restored), state_file);
                 let viewports = self.user.waves.as_ref().map_or(0, |w| w.viewports.len());
+                let rescale = self.rescale_from(view_exp);
                 for (viewport_idx, (start, end)) in visible.iter().enumerate().take(viewports) {
+                    let (mut start, mut end) = (start.clone(), end.clone());
+                    if let Some((from, to)) = rescale {
+                        crate::wave_data::rescale_tick(&mut start, from, to);
+                        crate::wave_data::rescale_tick(&mut end, from, to);
+                    }
                     if start < end {
                         self.update(Message::ZoomToRange {
-                            start: start.clone(),
-                            end: end.clone(),
+                            start,
+                            end,
                             viewport_idx,
                         });
                     }
@@ -1416,6 +1449,7 @@ mod tests {
             view_default: true,
             view: String::new(),
             visible: vec![],
+            view_exp: None,
         };
         write_record(dir.path(), &rec).unwrap();
         assert_eq!(read_record(dir.path(), &store).unwrap().nonce, 3);

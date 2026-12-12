@@ -1440,6 +1440,12 @@ impl SystemState {
                     });
                 }
 
+                // The body says what a tick is (a store has a view unit of
+                // its own): what was carried over from the waves before or
+                // from a state file (cursor, markers, the end of the run as
+                // it was) is brought to it before anything is compared
+                self.sync_view_unit();
+                let waves = self.user.waves.as_mut()?;
                 // Refresh time offset before updating viewports
                 waves.refresh_time_range(enable_time_offset);
                 // update viewports, now that we have the time table
@@ -1490,6 +1496,11 @@ impl SystemState {
             Message::WavesLoaded(filename, format, new_waves, load_options) => {
                 self.on_waves_loaded(filename, format, new_waves, load_options);
                 // here, the body and thus the number of timestamps is already loaded!
+                // So this is also where the ticks carried over from the waves
+                // before (cursor, markers) meet the unit of these: after a
+                // Super-VCD store they are in its view unit, which waves
+                // that come whole (a CXXRTL connection) do not have.
+                self.sync_view_unit();
                 let enable_time_offset = self.enable_time_offset();
                 let waves = self
                     .user
@@ -1694,10 +1705,23 @@ impl SystemState {
                 if refreshed.is_err() {
                     self.svcd_follow_pending = true;
                 }
-                if let Ok(cmd) = refreshed {
+                if let Ok((cmd, unit_change)) = refreshed {
                     info!("Following the Super-VCD store: {snap:?}");
                     *self.svcd_snapshot.lock().unwrap() = Some(snap);
                     waves.old_max_timestamp = old_max;
+                    // The run has got a segment in a finer unit (or has
+                    // outgrown the unit it had): the time table is in
+                    // another unit than before.  The signals were dropped by
+                    // the container; here every tick kept outside it follows
+                    // (the cursor, the markers, the undo steps, the end of
+                    // the run as it was just above), and the analog caches
+                    // go.  The signals come back by the load below.
+                    if let Some((old_exp, new_exp)) = unit_change {
+                        info!("The store's time unit went from 1e{old_exp} s to 1e{new_exp} s");
+                        waves.signal_generation += 1;
+                    }
+                    self.sync_view_unit();
+                    let waves = self.user.waves.as_mut()?;
                     waves.refresh_time_range(enable_time_offset);
                     waves.update_viewports();
                     self.invalidate_draw_commands();

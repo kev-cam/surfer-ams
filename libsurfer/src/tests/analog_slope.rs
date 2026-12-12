@@ -180,7 +180,7 @@ pub(crate) fn cache_of_events(
 
 // --- the whole program on such a container ---
 
-mod program {
+pub(crate) mod program {
     use std::sync::Arc;
     use std::sync::atomic::Ordering;
     use std::time::{Duration, Instant};
@@ -212,7 +212,7 @@ mod program {
 
     /// The async runtime Surfer's background work runs on (as the snapshot
     /// tests have it)
-    fn runtime() -> tokio::runtime::EnterGuard<'static> {
+    pub(crate) fn runtime() -> tokio::runtime::EnterGuard<'static> {
         let runtime = Box::leak(Box::new(
             tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -231,7 +231,7 @@ mod program {
     }
 
     const US: u64 = 1_000_000; // ps
-    const SIZE: Vec2 = Vec2::new(1000.0, 400.0);
+    pub(crate) const SIZE: Vec2 = Vec2::new(1000.0, 400.0);
 
     fn ps() -> Timescale {
         Timescale::new(1, TimescaleUnit::PicoSeconds)
@@ -284,7 +284,11 @@ mod program {
         state
     }
 
-    fn wait_for(state: &mut SystemState, what: &str, done: impl Fn(&SystemState) -> bool) {
+    pub(crate) fn wait_for(
+        state: &mut SystemState,
+        what: &str,
+        done: impl Fn(&SystemState) -> bool,
+    ) {
         let start = Instant::now();
         while !done(state) {
             state.handle_async_messages();
@@ -298,7 +302,7 @@ mod program {
     }
 
     /// Adds `top.<name>` as the next row, drawn as an analog trace
-    fn add_analog(
+    pub(crate) fn add_analog(
         state: &mut SystemState,
         name: &str,
         style: AnalogRenderStyle,
@@ -333,12 +337,12 @@ mod program {
     /// One frame as the program's main loop has it: a draw, the analog cache
     /// builds the draw asked for, and what background work has sent since.
     /// Gives what the draw made of the analog row.
-    fn frame(state: &mut SystemState) -> Option<Drawn> {
+    pub(crate) fn frame(state: &mut SystemState) -> Option<Drawn> {
         frame_and_bounds(state).0
     }
 
     /// [`frame`], and the value bounds its draw gave the analog row
-    fn frame_and_bounds(state: &mut SystemState) -> (Option<Drawn>, Option<Bounds>) {
+    pub(crate) fn frame_and_bounds(state: &mut SystemState) -> (Option<Drawn>, Option<Bounds>) {
         let mut seen = None;
         let mut bounds = None;
         let mut surface = create_surface((SIZE.x as i32, SIZE.y as i32));
@@ -366,7 +370,7 @@ mod program {
     }
 
     /// Frames until the analog caches are built and drawn
-    fn settle(state: &mut SystemState) {
+    pub(crate) fn settle(state: &mut SystemState) {
         let start = Instant::now();
         loop {
             let seen = frame(state);
@@ -382,7 +386,7 @@ mod program {
     }
 
     /// The picture of the program as it is, once the analog caches are in
-    fn picture(state: &mut SystemState) -> image::RgbaImage {
+    pub(crate) fn picture(state: &mut SystemState) -> image::RgbaImage {
         settle(state);
         let mut surface = create_surface((SIZE.x as i32, SIZE.y as i32));
         surface.canvas().clear(egui_skia_renderer::Color::BLACK);
@@ -420,14 +424,14 @@ mod program {
     }
 
     #[derive(Debug, Clone, Copy, PartialEq)]
-    enum Drawn {
+    pub(crate) enum Drawn {
         /// "Building..."
         Loading,
         Ready,
     }
 
     /// What the draw just done made of the (one) analog row
-    fn drawn(state: &SystemState) -> Option<Drawn> {
+    pub(crate) fn drawn(state: &SystemState) -> Option<Drawn> {
         let draw_data = state.draw_data.borrow();
         let Some(CachedDrawData::WaveDrawData(data)) = draw_data.first()?.as_ref() else {
             return None;
@@ -442,14 +446,14 @@ mod program {
     /// The values an analog row is scaled for: those of what is in view (the
     /// Viewport scale) and those of the whole signal (the Global scale)
     #[derive(Debug, Clone, Copy, PartialEq)]
-    struct Bounds {
-        viewport: (f64, f64),
-        global: (f64, f64),
+    pub(crate) struct Bounds {
+        pub(crate) viewport: (f64, f64),
+        pub(crate) global: (f64, f64),
     }
 
     impl Bounds {
         /// True when neither scale goes beyond `min..=max`
-        fn within(&self, min: f64, max: f64) -> bool {
+        pub(crate) fn within(&self, min: f64, max: f64) -> bool {
             [self.viewport, self.global]
                 .iter()
                 .all(|(low, high)| *low >= min && *high <= max)
@@ -457,7 +461,7 @@ mod program {
     }
 
     /// The bounds the draw just done gave the (one) analog row
-    fn bounds_of(state: &SystemState) -> Option<Bounds> {
+    pub(crate) fn bounds_of(state: &SystemState) -> Option<Bounds> {
         let draw_data = state.draw_data.borrow();
         let Some(CachedDrawData::WaveDrawData(data)) = draw_data.first()?.as_ref() else {
             return None;
@@ -485,7 +489,10 @@ mod program {
         (cache.global_min.min(at_end), cache.global_max.max(at_end))
     }
 
-    fn entry_of(state: &SystemState, item: DisplayedItemRef) -> Option<Arc<AnalogCacheEntry>> {
+    pub(crate) fn entry_of(
+        state: &SystemState,
+        item: DisplayedItemRef,
+    ) -> Option<Arc<AnalogCacheEntry>> {
         let waves = state.user.waves.as_ref().unwrap();
         let DisplayedItem::Variable(var) = &waves.displayed_items[&item] else {
             panic!("a variable")
@@ -509,7 +516,7 @@ mod program {
     }
 
     /// The time of the last sample of a cache
-    fn last_sample(entry: &AnalogCacheEntry) -> u64 {
+    pub(crate) fn last_sample(entry: &AnalogCacheEntry) -> u64 {
         entry
             .get()
             .unwrap()
@@ -519,7 +526,7 @@ mod program {
             .0
     }
 
-    fn text_of(value: f64) -> String {
+    pub(crate) fn text_of(value: f64) -> String {
         crate::translation::numeric_translators::shortest_float_representation(value)
     }
 
@@ -626,7 +633,11 @@ mod program {
     }
 
     /// The rows of the picture that have the trace's colour in column `x`
-    fn trace_rows(picture: &image::RgbaImage, x: u32, colour: ecolor::Color32) -> Vec<u32> {
+    pub(crate) fn trace_rows(
+        picture: &image::RgbaImage,
+        x: u32,
+        colour: ecolor::Color32,
+    ) -> Vec<u32> {
         (0..picture.height())
             .filter(|y| {
                 let p = picture.get_pixel(x, *y).0;
@@ -637,7 +648,7 @@ mod program {
             .collect()
     }
 
-    fn mean(rows: &[u32]) -> f64 {
+    pub(crate) fn mean(rows: &[u32]) -> f64 {
         assert!(!rows.is_empty(), "no trace in this column");
         rows.iter().map(|r| f64::from(*r)).sum::<f64>() / rows.len() as f64
     }
@@ -765,6 +776,126 @@ mod program {
                         "a trace is drawn: {style:?} {scale:?} {start}..{stop}"
                     );
                 }
+            }
+        }
+    }
+
+    /// A run of more ticks than an f64 has bits (5e16 zs here), zoomed by
+    /// range to its last three ticks: the two edges of the view are f64
+    /// relative to the run and cannot be three ticks apart there.  The view
+    /// keeps a width (the narrowest they can hold) and the row is drawn,
+    /// whether the signal has slopes or only levels.
+    #[test]
+    fn a_view_of_a_few_ticks_of_a_very_long_run_is_drawn() {
+        let _rt = runtime();
+        let zs = Timescale::new(1, TimescaleUnit::ZeptoSeconds);
+        let end: u64 = 50_000_000_000_000_000;
+        let step = end / 50;
+        let sloped: Vec<(u64, Ev)> = (0..50u64)
+            .map(|k| {
+                let slope = if k % 2 == 0 { 1e6 } else { -1e6 };
+                (k * step, Ev::Slope((k % 2) as f64, slope))
+            })
+            .collect();
+        let levels: Vec<(u64, Ev)> = (0..50u64)
+            .map(|k| (k * step, Ev::Level((k % 5) as f64)))
+            .collect();
+        for (events, style) in [
+            (&sloped, AnalogRenderStyle::Step),
+            (&sloped, AnalogRenderStyle::Interpolated),
+            (&levels, AnalogRenderStyle::Step),
+            (&levels, AnalogRenderStyle::Interpolated),
+        ] {
+            let mut state = state_of(real_waves(zs, &[("x", events)], Some(end)));
+            add_analog(&mut state, "x", style);
+            settle(&mut state);
+            for (start, stop) in [
+                (end - 3, end),
+                (end, end),
+                (end / 2, end / 2 + 1),
+                (0, 1),
+                (step - 1, step + 1),
+            ] {
+                state.update(Message::ZoomToRange {
+                    start: BigInt::from(start),
+                    end: BigInt::from(stop),
+                    viewport_idx: 0,
+                });
+                let view = state.user.waves.as_ref().unwrap().viewports[0];
+                assert!(
+                    view.curr_left < view.curr_right,
+                    "a view has a width: {start}..{stop} gives {:e}..{:e}",
+                    view.curr_left.0,
+                    view.curr_right.0
+                );
+                assert_eq!(
+                    frame(&mut state),
+                    Some(Drawn::Ready),
+                    "{style:?} {start}..{stop}"
+                );
+            }
+        }
+    }
+
+    /// A view without a width (a state file can hold one: the two edges are
+    /// plain numbers in it) is not a view of anything, but drawing it must
+    /// not bring the program down: no pixel has a time in it.
+    #[test]
+    fn a_view_without_a_width_does_not_stop_the_program() {
+        let _rt = runtime();
+        // a last ramp that runs on to the end, a level after the ramps, and
+        // levels only
+        let ramps = tri(20);
+        let end = 40 * US;
+        let levels: Vec<(u64, Ev)> = (0..20u64).map(|k| (k * US, Ev::Level(k as f64))).collect();
+        let mut both = tri(20);
+        both.push((21 * US, Ev::Level(0.5)));
+        for events in [&ramps, &both, &levels] {
+            for style in [AnalogRenderStyle::Step, AnalogRenderStyle::Interpolated] {
+                // (an analog row, and the same signal as a row of text)
+                let mut state =
+                    state_of(real_waves(ps(), &[("x", events), ("y", events)], Some(end)));
+                add_analog(&mut state, "x", style);
+                state.update(Message::AddVariables(vec![var("y")]));
+                wait_for(
+                    &mut state,
+                    "loading the variable",
+                    SystemState::waves_fully_loaded,
+                );
+                settle(&mut state);
+                for at in [0.0, 0.5, 1.0, 1.2, -0.2] {
+                    let waves = state.user.waves.as_mut().unwrap();
+                    waves.viewports[0].curr_left = crate::viewport::Relative(at);
+                    waves.viewports[0].curr_right = crate::viewport::Relative(at);
+                    state.invalidate_draw_commands();
+                    // (whatever it makes of the row: it comes back)
+                    frame(&mut state);
+                }
+                // and a view the wrong way round
+                let waves = state.user.waves.as_mut().unwrap();
+                waves.viewports[0].curr_left = crate::viewport::Relative(0.75);
+                waves.viewports[0].curr_right = crate::viewport::Relative(0.25);
+                state.invalidate_draw_commands();
+                frame(&mut state);
+                // with everything else that draws the view on screen
+                // (overview, toolbar, status bar) and the cursor in it
+                for msg in [
+                    Message::SetOverviewVisible(true),
+                    Message::SetToolbarVisible(true),
+                    Message::SetStatusbarVisible(true),
+                    Message::CursorSet(BigInt::from(end)),
+                ] {
+                    state.update(msg);
+                }
+                let waves = state.user.waves.as_mut().unwrap();
+                waves.viewports[0].curr_left = crate::viewport::Relative(1.0);
+                waves.viewports[0].curr_right = crate::viewport::Relative(1.0);
+                state.invalidate_draw_commands();
+                frame(&mut state);
+                // a view with a width is drawn as ever afterwards
+                state.update(Message::ZoomToFit { viewport_idx: 0 });
+                state.invalidate_draw_commands();
+                assert_eq!(frame(&mut state), Some(Drawn::Ready));
             }
         }
     }

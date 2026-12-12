@@ -71,6 +71,25 @@ pub enum Graphic {
     },
 }
 
+impl Graphic {
+    /// The times it is placed at, in ticks of another unit (see
+    /// `WaveData::rescale_time`)
+    pub(crate) fn rescale_time(&mut self, old_exp: i32, new_exp: i32) {
+        use crate::wave_data::rescale_tick;
+        match self {
+            Graphic::TextArrow { from, to, .. } => {
+                rescale_tick(&mut from.0.x, old_exp, new_exp);
+                rescale_tick(&mut to.0.x, old_exp, new_exp);
+            }
+            Graphic::Text { pos, .. } => rescale_tick(&mut pos.0.x, old_exp, new_exp),
+            Graphic::Rectangle { from, to } => {
+                rescale_tick(&mut from.x, old_exp, new_exp);
+                rescale_tick(&mut to.x, old_exp, new_exp);
+            }
+        }
+    }
+}
+
 impl WaveData {
     // FIXME: This function should probably not be here, we should instead update ItemDrawingInfo to
     // have this info

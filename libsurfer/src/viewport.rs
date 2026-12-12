@@ -357,6 +357,18 @@ impl Viewport {
         range: &TimeRange,
     ) {
         let rel_min_width = self.min_width.relative(range);
+        // The edges are f64 relative to the range.  In a run of some 2^53
+        // ticks or more (a store counted in as or zs) half a tick is less
+        // than the step between two f64 near 1.0: `center - w` and
+        // `center + w` would both be `center`, a view without a width, in
+        // which no pixel has a time.  The narrowest view is therefore the
+        // wider of a tick and a few such steps.
+        let ulp = f64::EPSILON * target_left.0.abs().max(target_right.0.abs()).max(1.0);
+        let rel_min_width = if ulp.is_finite() {
+            Relative(rel_min_width.0.max(4.0 * ulp))
+        } else {
+            rel_min_width
+        };
 
         if (target_right - target_left) <= rel_min_width + Relative(f64::EPSILON) {
             let center = (target_left + target_right) * 0.5;
@@ -600,6 +612,133 @@ mod tests {
             width + f64::EPSILON >= rel_min,
             "width {width} < min {rel_min}"
         );
+    }
+
+    /// The end of a move under way (as the program does it: only a view
+    /// that is moving is moved)
+    fn settle(vp: &mut Viewport) {
+        if vp.is_moving() {
+            vp.move_viewport(10.0);
+        }
+    }
+
+    /// In a run of more ticks than an f64 has bits, a tick is less than the
+    /// step between two f64 near the end of the run: the narrowest view is
+    /// then a few of those steps, never nothing.
+    #[test]
+    fn a_view_keeps_a_width_in_a_run_of_more_ticks_than_an_f64_resolves() {
+        for (start, end) in [
+            (0, 1i64 << 53),
+            (0, 50_000_000_000_000_000),
+            (0, 1_000_000_000_000_000_000),
+            (1_000_000_000_000_000, 1_000_000_000_000_000_000),
+            (0, i64::MAX),
+        ] {
+            let range = TimeRange {
+                start: bi(start),
+                end: bi(end),
+            };
+            let len = end - start;
+            for at in [
+                start,
+                start + 1,
+                start + len / 3,
+                start + len / 2,
+                end - 1000,
+                end - 50,
+                end - 3,
+                end,
+            ] {
+                for width in [0, 1, 3, 50] {
+                    for strategy in [
+                        ViewportStrategy::Instant,
+                        ViewportStrategy::EaseInOut { duration: 0.3 },
+                    ] {
+                        let mut vp = Viewport {
+                            move_strategy: strategy,
+                            ..Default::default()
+                        };
+                        vp.zoom_to_range(&bi(at.saturating_sub(width)), &bi(at), &range);
+                        // (on the way there, too)
+                        let mut frames = 0;
+                        loop {
+                            assert!(
+                                vp.curr_left < vp.curr_right,
+                                "{start}..{end} at {at} - {width}: {:e} .. {:e}",
+                                vp.curr_left.0,
+                                vp.curr_right.0
+                            );
+                            if !vp.is_moving() {
+                                break;
+                            }
+                            vp.move_viewport(0.01);
+                            frames += 1;
+                        }
+                        assert!(frames < 40);
+                        // every pixel has a time and every time a pixel
+                        for time in [start, at, end] {
+                            let px = vp.pixel_from_time(&bi(time), 1000.0, &range);
+                            assert!(px.is_finite(), "{start}..{end} at {at}: {px}");
+                        }
+                        assert!(vp.as_absolute_time(500.0, 1000.0, &range).0.is_finite());
+                        // the view is on the stretch asked for, and no wider
+                        // than some f64 steps
+                        let (left, right) = (
+                            vp.curr_left.absolute(&range).0,
+                            vp.curr_right.absolute(&range).0,
+                        );
+                        let slack = len as f64 * 16.0 * f64::EPSILON + 2.0;
+                        assert!(
+                            left <= at as f64 && right >= (at - width) as f64,
+                            "{start}..{end} at {at} - {width}: {left} .. {right}"
+                        );
+                        assert!(
+                            right - left <= width as f64 + slack,
+                            "{start}..{end} at {at} - {width}: {left} .. {right}"
+                        );
+                        // zooming in further and scrolling keep it
+                        vp.handle_canvas_zoom(Some(bi(at)), 2.0, &range);
+                        settle(&mut vp);
+                        assert!(vp.curr_left < vp.curr_right);
+                        vp.handle_canvas_zoom(None, 0.5, &range);
+                        settle(&mut vp);
+                        assert!(vp.curr_left < vp.curr_right);
+                        vp.zoom_to_time(&bi(at), 0.5, &range);
+                        settle(&mut vp);
+                        assert!(vp.curr_left < vp.curr_right);
+                        vp.go_to_time(&bi(at), &range);
+                        settle(&mut vp);
+                        assert!(vp.curr_left < vp.curr_right);
+                        vp.handle_canvas_scroll(3.0);
+                        settle(&mut vp);
+                        assert!(vp.curr_left < vp.curr_right);
+                    }
+                }
+            }
+        }
+    }
+
+    /// The narrowest view of a run of ordinary length is one tick, as ever
+    #[test]
+    fn the_narrowest_view_of_an_ordinary_run_is_a_tick() {
+        for end in [10i64, 1000, 6_000_000, 6_000_000_000_000] {
+            let range = TimeRange {
+                start: bi(0),
+                end: bi(end),
+            };
+            let mut vp = Viewport::default();
+            vp.zoom_to_range(&bi(end / 2), &bi(end / 2), &range);
+            let half = 0.5 / end as f64;
+            assert_eq!(vp.curr_left.0, 0.5 - half, "{end}");
+            assert_eq!(vp.curr_right.0, 0.5 + half, "{end}");
+            // (and at the end of the run, where the f64 are coarsest and
+            // the view is kept from running out beyond the end)
+            vp.zoom_to_range(&bi(end), &bi(end), &range);
+            let right = 1.0 + 2.0 * half * vp.edge_space;
+            let near = |a: f64, b: f64| (a - b).abs() <= 4.0 * f64::EPSILON;
+            assert!(near(vp.curr_right.0, right), "{end}");
+            assert!(near(vp.curr_left.0, right - 2.0 * half), "{end}");
+        }
     }
 
     #[test]
