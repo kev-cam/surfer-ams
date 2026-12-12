@@ -723,6 +723,9 @@ impl SystemState {
                 let type_limits_available = meta
                     .as_ref()
                     .is_some_and(|m| translator.numeric_range(m).is_some());
+                let statsim_available =
+                    crate::pwl_views::statsim_siblings(wave_container, &variable.variable_ref)
+                        .is_some();
 
                 SubMenuButton::new("Analog")
                     .config(
@@ -735,6 +738,7 @@ impl SystemState {
                             variable,
                             group_target,
                             type_limits_available,
+                            statsim_available,
                         );
                     });
             }
@@ -899,12 +903,35 @@ impl SystemState {
         variable: &crate::displayed_item::DisplayedVariable,
         group_target: MessageTarget<VisibleItemIndex>,
         type_limits_available: bool,
+        statsim_available: bool,
     ) {
-        use crate::displayed_item::{AnalogRenderStyle, AnalogSettings, AnalogYAxisScale};
+        use crate::displayed_item::{
+            AnalogRenderStyle, AnalogSettings, AnalogView, AnalogYAxisScale,
+        };
 
         let current = variable.analog.as_ref().map(|a| a.settings);
         let current_style = current.map(|s| s.render_style);
         let current_scale = current.map(|s| s.y_axis_scale);
+        let current_view = current.map(|s| s.view);
+
+        // How the numbers are shown: the waveform has them one way only
+        ui.label("View");
+        for view in [AnalogView::Voltage, AnalogView::Logic, AnalogView::StatSim] {
+            let available = view != AnalogView::StatSim || statsim_available;
+            let response = ui.add_enabled(
+                available,
+                egui::RadioButton::new(current_view == Some(view), view.label()),
+            );
+            if !available {
+                response.on_disabled_hover_text(
+                    "For a field p0, p1 or px of a record that has all three",
+                );
+            } else if response.clicked() && current_view != Some(view) {
+                msgs.push(Message::SetAnalogView(group_target, view));
+            }
+        }
+
+        ui.separator();
 
         ui.label("Render style");
         if ui.radio(current.is_none(), "Off").clicked() && current.is_some() {

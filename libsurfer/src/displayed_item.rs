@@ -124,10 +124,41 @@ impl AnalogYAxisScale {
     }
 }
 
+/// How the row of a real signal is shown.  The waveform says nothing about
+/// it (one dump of levels and slopes, any of the views): see `pwl_views`.
+#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Default)]
+pub enum AnalogView {
+    /// The value as a line (a voltage, or whatever the numbers are)
+    #[default]
+    Voltage,
+    /// 0 below the low threshold, 1 above the high one, x between
+    Logic,
+    /// The probabilities p0/p1/px of the stat-sim record the signal is a
+    /// field of, with the spans where the data is not stable highlighted
+    StatSim,
+}
+
+impl AnalogView {
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Voltage => "Voltage",
+            Self::Logic => "Logic (0/1)",
+            Self::StatSim => "Stat-sim (p0/p1/px)",
+        }
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Default)]
 pub struct AnalogSettings {
     pub render_style: AnalogRenderStyle,
     pub y_axis_scale: AnalogYAxisScale,
+    #[serde(default)]
+    pub view: AnalogView,
+    /// The thresholds of the logic view (low, high); `None`: 30 % and 70 %
+    /// of the signal's range
+    #[serde(default)]
+    pub logic_thresholds: Option<(f64, f64)>,
 }
 
 impl AnalogSettings {

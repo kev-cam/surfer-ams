@@ -44,6 +44,7 @@ pub mod menus;
 pub mod message;
 pub mod mousegestures;
 pub mod overview;
+pub mod pwl_views;
 pub mod rectangle;
 pub mod remote;
 pub mod server_file_window;
@@ -133,7 +134,8 @@ use crate::async_util::perform_work;
 use crate::config::{SurferConfig, SurferTheme};
 use crate::dialog::{OpenSiblingStateFileDialog, ReloadWaveformDialog};
 use crate::displayed_item::{
-    AnalogVarState, DisplayedFieldRef, DisplayedItem, DisplayedItemRef, FieldFormat,
+    AnalogSettings, AnalogVarState, AnalogView, DisplayedFieldRef, DisplayedItem, DisplayedItemRef,
+    FieldFormat,
 };
 use crate::displayed_item_tree::VisibleItemIndex;
 use crate::drawing_canvas::TxDrawingCommands;
@@ -1162,6 +1164,70 @@ impl SystemState {
                         }
                     }
                 }
+            }
+            Message::SetAnalogView(target, view) => {
+                self.save_current_canvas("Set analog view".into());
+                self.invalidate_draw_commands();
+                let multiplier = self.user.config.layout.analog_waveform_multiplier;
+                let waves = self.user.waves.as_mut()?;
+                let mut shown = vec![];
+                waves.update_targets(target, |var| {
+                    var.analog_default_pending = false;
+                    let analog = var
+                        .analog
+                        .get_or_insert_with(|| AnalogVarState::new(AnalogSettings::default()));
+                    analog.settings.view = view;
+                    // (logic is as high as a bit; the other views draw in
+                    // an analog row's height)
+                    var.height_scaling_factor = match view {
+                        AnalogView::Logic => None,
+                        _ => var.height_scaling_factor.or(Some(multiplier)),
+                    };
+                    shown.push(var.variable_ref.clone());
+                });
+                // The stat-sim view draws the record's other fields too:
+                // they are loaded now (not when the row is first drawn)
+                if view == AnalogView::StatSim {
+                    let container = waves.inner.as_waves()?;
+                    let fields: Vec<_> = shown
+                        .iter()
+                        .filter_map(|v| crate::pwl_views::statsim_siblings(container, v))
+                        .flatten()
+                        .collect();
+                    if !fields.is_empty() {
+                        self.update(Message::LoadVariables(fields));
+                    }
+                }
+            }
+            Message::SetLogicThresholds(target, thresholds) => {
+                self.save_current_canvas("Set logic thresholds".into());
+                self.invalidate_draw_commands();
+                let waves = self.user.waves.as_mut()?;
+                waves.update_targets(target, |var| {
+                    var.analog_default_pending = false;
+                    let analog = var
+                        .analog
+                        .get_or_insert_with(|| AnalogVarState::new(AnalogSettings::default()));
+                    analog.settings.logic_thresholds = thresholds;
+                    if analog.settings.view != AnalogView::Logic {
+                        analog.settings.view = AnalogView::Logic;
+                        var.height_scaling_factor = None;
+                    }
+                });
+            }
+            Message::LoadVariables(variables) => {
+                let waves = self.user.waves.as_mut()?;
+                let cmd = match waves.inner.as_waves_mut()?.load_variables(variables.iter()) {
+                    Ok(cmd) => cmd,
+                    Err(e) => {
+                        error!("{e:#?}");
+                        return None;
+                    }
+                };
+                if let Some(cmd) = cmd {
+                    self.load_variables(cmd);
+                }
+                self.invalidate_draw_commands();
             }
             Message::MoveCursorToTransition {
                 next,

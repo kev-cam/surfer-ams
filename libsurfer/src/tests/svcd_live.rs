@@ -2936,6 +2936,8 @@ use crate::message::MessageTarget;
 const ANALOG_DEFAULT: AnalogSettings = AnalogSettings {
     render_style: AnalogRenderStyle::Step,
     y_axis_scale: AnalogYAxisScale::Viewport,
+    view: crate::displayed_item::AnalogView::Voltage,
+    logic_thresholds: None,
 };
 
 /// The rows of `top.<name>`, from the top of the screen
@@ -3080,6 +3082,7 @@ fn the_analog_default_does_not_override_a_choice() {
     let other = AnalogSettings {
         render_style: AnalogRenderStyle::Interpolated,
         y_axis_scale: AnalogYAxisScale::Global,
+        ..Default::default()
     };
     state.update(Message::SetAnalogSettings(first, None));
     state.update(Message::SetAnalogSettings(second, Some(other)));

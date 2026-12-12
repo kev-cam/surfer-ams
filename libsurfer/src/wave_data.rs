@@ -699,6 +699,7 @@ impl WaveData {
                     crate::displayed_item::AnalogSettings {
                         render_style: crate::displayed_item::AnalogRenderStyle::Step,
                         y_axis_scale: crate::displayed_item::AnalogYAxisScale::Viewport,
+                        ..Default::default()
                     },
                 ));
                 if var.height_scaling_factor.is_none() {
@@ -1360,6 +1361,40 @@ impl WaveData {
                         || entry.signal_generation == self.signal_generation
                 })
         })
+    }
+
+    /// Apply `update` to the variables `target` names: the one given, or the
+    /// focused one and those selected
+    pub fn update_targets(
+        &mut self,
+        target: crate::message::MessageTarget<crate::displayed_item_tree::VisibleItemIndex>,
+        mut update: impl FnMut(&mut crate::displayed_item::DisplayedVariable),
+    ) {
+        let mut refs = vec![];
+        match target {
+            crate::message::MessageTarget::Explicit(vidx) => {
+                refs.extend(self.items_tree.get_visible(vidx).map(|node| node.item_ref));
+            }
+            crate::message::MessageTarget::CurrentSelection => {
+                refs.extend(
+                    self.focused_item
+                        .and_then(|focused| self.items_tree.get_visible(focused))
+                        .map(|node| node.item_ref),
+                );
+                refs.extend(
+                    self.items_tree
+                        .iter_visible_selected()
+                        .map(|node| node.item_ref),
+                );
+            }
+        }
+        refs.sort_unstable();
+        refs.dedup();
+        for item_ref in refs {
+            if let Some(DisplayedItem::Variable(var)) = self.displayed_items.get_mut(&item_ref) {
+                update(var);
+            }
+        }
     }
 
     /// Spawn async worker to build analog cache.

@@ -43,6 +43,34 @@ The labels have two decimals where that says both bounds exactly. Otherwise they
 Values of 10000 and more, or below 0.001, are written with an exponent (`6.55e4`).
 Where the waveform has a physical unit for the signal (a Super-VCD store can), the labels end with it, and such values have its SI prefix instead of an exponent (`2.50 μA`, `-1.00 GV`).
 
+### Views: voltage, logic, stat-sim
+
+A waveform stores a real signal one way only, as levels and level + slope
+events (piecewise-linear).  How a row shows it is chosen per row, under
+*Analog → View* in the row's menu or with `item_set_analog_view`:
+
+- **Voltage**: the line itself (the default).
+- **Logic (0/1)**: 0 at or below a low threshold, 1 at or above a high one,
+  x between.  The edges are where the line crosses the thresholds, which on
+  a ramp is between its events.  A signal that crosses and comes back
+  inside one pixel still gets an edge, so a glitch never disappears when
+  zoomed out.  The thresholds are 30 % and 70 % of the signal's range
+  unless set with `item_set_logic_thresholds LOW HIGH` (or one `LEVEL`;
+  `auto` to go back).  The row is a normal logic row's height.
+- **Stat-sim (p0/p1/px)**: for a field `p0`, `p1` or `px` of a record that
+  has all three (stat-sim's `prob_load`, as nvc dumps it).  The three
+  probabilities are stacked per pixel: p1 filled from the bottom in the
+  row's colour, px above it in the colour of undefined values, p0 faint at
+  the top.  The line is at p1 + px/2: high for a clean 1, low for a clean
+  0, in the middle for invalid data.  Pixels where the data is not stable,
+  on a ramp or with px above 0, are shaded amber.  A clock edge inside such
+  a span samples data that is changing or invalid: a timing hazard.  The
+  other two fields are loaded when the view is chosen; they need not be
+  rows themselves.
+
+Nothing about the view is written into the waveform: one dump of nvc,
+Xyce or VACASK can be looked at all three ways.
+
 ### Anti-Aliasing Behavior
 
 When zoomed out such that multiple signal transitions occur within a single pixel, the renderer displays a vertical bar spanning the true min/max range for that pixel.

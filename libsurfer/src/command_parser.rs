@@ -290,6 +290,8 @@ pub(crate) fn get_parser(state: &SystemState) -> Command<Message> {
             "item_set_format",
             "item_set_height",
             "item_set_analog",
+            "item_set_analog_view",
+            "item_set_logic_thresholds",
             "item_unset_color",
             "item_unset_background_color",
             "item_unfocus",
@@ -854,6 +856,37 @@ pub(crate) fn get_parser(state: &SystemState) -> Command<Message> {
                         )))
                     }),
                 ),
+                "item_set_analog_view" => single_word(
+                    vec![
+                        "voltage".to_string(),
+                        "logic".to_string(),
+                        "statsim".to_string(),
+                    ],
+                    Box::new(|word| {
+                        use crate::displayed_item::AnalogView;
+                        let view = match word {
+                            "voltage" => AnalogView::Voltage,
+                            "logic" => AnalogView::Logic,
+                            "statsim" => AnalogView::StatSim,
+                            _ => return None,
+                        };
+                        Some(Command::Terminal(Message::SetAnalogView(
+                            MessageTarget::CurrentSelection,
+                            view,
+                        )))
+                    }),
+                ),
+                "item_set_logic_thresholds" => Some(Command::NonTerminal(
+                    ParamGreed::Rest,
+                    vec!["auto".to_string()],
+                    Box::new(|query, _| {
+                        let thresholds = parse_logic_thresholds(query)?;
+                        Some(Command::Terminal(Message::SetLogicThresholds(
+                            MessageTarget::CurrentSelection,
+                            thresholds,
+                        )))
+                    }),
+                )),
                 "item_unset_color" => Some(Command::Terminal(Message::ItemColorChange(
                     MessageTarget::CurrentSelection,
                     None,
@@ -1363,4 +1396,53 @@ pub(crate) fn get_parser(state: &SystemState) -> Command<Message> {
             }
         }),
     )
+}
+
+/// The thresholds of `item_set_logic_thresholds`: `auto`, one threshold
+/// (`LEVEL`: both at it) or two (`LOW HIGH`, either order); numbers may have
+/// SI prefixes (`300m`, `1.2`)
+fn parse_logic_thresholds(query: &str) -> Option<Option<(f64, f64)>> {
+    let words: Vec<&str> = query.split_whitespace().collect();
+    let number = |word: &str| -> Option<f64> {
+        let (digits, scale) = match word.chars().last()? {
+            'f' => (&word[..word.len() - 1], 1e-15),
+            'p' => (&word[..word.len() - 1], 1e-12),
+            'n' => (&word[..word.len() - 1], 1e-9),
+            'u' | 'µ' => (&word[..word.len() - word.chars().last()?.len_utf8()], 1e-6),
+            'm' => (&word[..word.len() - 1], 1e-3),
+            'k' => (&word[..word.len() - 1], 1e3),
+            'M' => (&word[..word.len() - 1], 1e6),
+            _ => (word, 1.0),
+        };
+        let v = digits.parse::<f64>().ok()? * scale;
+        v.is_finite().then_some(v)
+    };
+    match words[..] {
+        ["auto"] => Some(None),
+        [level] => {
+            let v = number(level)?;
+            Some(Some((v, v)))
+        }
+        [a, b] => {
+            let (a, b) = (number(a)?, number(b)?);
+            Some(Some((a.min(b), a.max(b))))
+        }
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod logic_threshold_tests {
+    use super::parse_logic_thresholds;
+
+    #[test]
+    fn thresholds_parse() {
+        assert_eq!(parse_logic_thresholds("auto"), Some(None));
+        assert_eq!(parse_logic_thresholds("0.5"), Some(Some((0.5, 0.5))));
+        assert_eq!(parse_logic_thresholds("0.7 0.3"), Some(Some((0.3, 0.7))));
+        assert_eq!(parse_logic_thresholds("300m 1.2"), Some(Some((0.3, 1.2))));
+        assert_eq!(parse_logic_thresholds("x"), None);
+        assert_eq!(parse_logic_thresholds(""), None);
+        assert_eq!(parse_logic_thresholds("1 2 3"), None);
+    }
 }

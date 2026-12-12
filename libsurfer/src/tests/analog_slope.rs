@@ -327,6 +327,7 @@ pub(crate) mod program {
             Some(AnalogSettings {
                 render_style: style,
                 y_axis_scale: AnalogYAxisScale::Viewport,
+                ..Default::default()
             }),
         ));
         state.update(Message::ItemHeightScalingFactorChange(target, 8.0));
@@ -439,7 +440,7 @@ pub(crate) mod program {
         data.draw_commands.values().find_map(|c| match c {
             DrawingCommands::Analog(AnalogDrawingCommands::Loading) => Some(Drawn::Loading),
             DrawingCommands::Analog(AnalogDrawingCommands::Ready { .. }) => Some(Drawn::Ready),
-            DrawingCommands::Digital(_) => None,
+            DrawingCommands::Digital(_) | DrawingCommands::StatSim(_) => None,
         })
     }
 
@@ -761,6 +762,7 @@ pub(crate) mod program {
                     Some(AnalogSettings {
                         render_style: style,
                         y_axis_scale: scale,
+                        ..Default::default()
                     }),
                 ));
                 for (start, stop) in views {
@@ -1274,6 +1276,7 @@ pub(crate) mod program {
             Some(AnalogSettings {
                 render_style: AnalogRenderStyle::Step,
                 y_axis_scale: AnalogYAxisScale::Viewport,
+                ..Default::default()
             }),
         ));
         let start = Instant::now();
@@ -2136,6 +2139,7 @@ pub(crate) mod program {
                 Some(AnalogSettings {
                     render_style: AnalogRenderStyle::Step,
                     y_axis_scale: AnalogYAxisScale::Viewport,
+                    ..Default::default()
                 }),
                 Some(height),
                 false

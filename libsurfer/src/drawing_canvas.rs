@@ -49,9 +49,22 @@ pub struct DrawnRegion {
     trace_value: TraceValue,
 }
 
+impl DrawnRegion {
+    /// A region of a value made by Surfer itself (not by a translator)
+    pub(crate) fn new(inner: Option<TranslatedValue>, force_anti_alias: bool) -> Self {
+        Self {
+            inner,
+            force_anti_alias,
+            trace_value: TraceValue::Normal,
+        }
+    }
+}
+
 pub enum DrawingCommands {
     Digital(DigitalDrawingCommands),
     Analog(AnalogDrawingCommands),
+    /// The stat-sim view of a real signal (`pwl_views`)
+    StatSim(crate::pwl_views::StatSimDrawingCommands),
 }
 
 pub enum AnalogDrawingCommands {
@@ -177,7 +190,22 @@ fn variable_draw_commands(
         VariableInfo::Bool | VariableInfo::Clock | VariableInfo::Event
     );
 
-    if is_analog_mode && !is_bool {
+    let view = displayed_variable.analog.as_ref().map(|a| a.settings.view);
+    if is_analog_mode
+        && !is_bool
+        && view == Some(crate::displayed_item::AnalogView::StatSim)
+        && let Some(commands) = crate::pwl_views::statsim_draw_commands(
+            displayed_variable,
+            display_id,
+            waves,
+            view_width,
+            viewport_idx,
+        )
+    {
+        // (a signal that is not a field of a stat-sim record is drawn as
+        // a voltage, below)
+        Some(commands)
+    } else if is_analog_mode && !is_bool {
         variable_analog_draw_commands(
             displayed_variable,
             display_id,
@@ -1150,6 +1178,15 @@ impl SystemState {
                                     y_offset,
                                     height_scaling_factor,
                                     brightness_shift,
+                                    ctx,
+                                );
+                            }
+                            DrawingCommands::StatSim(commands) => {
+                                crate::pwl_views::draw_statsim(
+                                    commands,
+                                    color,
+                                    y_offset,
+                                    height_scaling_factor,
                                     ctx,
                                 );
                             }

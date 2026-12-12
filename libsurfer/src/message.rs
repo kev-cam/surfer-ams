@@ -518,6 +518,19 @@ pub enum Message {
         MessageTarget<VisibleItemIndex>,
         Option<crate::displayed_item::AnalogSettings>,
     ),
+    /// Show the rows as a voltage, as logic or as stat-sim probabilities
+    /// (making them analog rows if they are not), their other analog
+    /// settings kept
+    SetAnalogView(
+        MessageTarget<VisibleItemIndex>,
+        crate::displayed_item::AnalogView,
+    ),
+    /// The thresholds (low, high) of the logic view of the rows; `None`:
+    /// 30 % and 70 % of each signal's range
+    SetLogicThresholds(MessageTarget<VisibleItemIndex>, Option<(f64, f64)>),
+    /// Load the signals of variables that are not shown themselves (the
+    /// fields a stat-sim row draws)
+    LoadVariables(Vec<VariableRef>),
     BuildAnalogCache {
         display_id: DisplayedItemRef,
         cache_key: AnalogCacheKey,

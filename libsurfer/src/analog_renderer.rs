@@ -127,6 +127,39 @@ pub(crate) fn variable_analog_draw_commands(
         }
     };
 
+    // The logic view of the signal: from the same cache
+    if render_mode.settings.view == crate::displayed_item::AnalogView::Logic {
+        let local_msgs = if rebuild {
+            vec![Message::BuildAnalogCache {
+                display_id,
+                cache_key,
+            }]
+        } else {
+            vec![]
+        };
+        // (an out-of-date cache is not run on past its end, as below)
+        let mut last_time = range.end.to_u64().unwrap_or(0);
+        if rebuild || wave_container.signals_behind_time_table() {
+            last_time = last_time.min(cache.max_timestamp);
+        }
+        let time_at = |px: f64| {
+            viewport
+                .as_absolute_time(px, view_width, range)
+                .0
+                .to_u64()
+                .unwrap_or(0)
+        };
+        return Some(crate::pwl_views::logic_draw_commands(
+            cache,
+            &render_mode.settings,
+            time_at,
+            view_width,
+            last_time,
+            display_id,
+            local_msgs,
+        ));
+    }
+
     let meta = wave_container
         .variable_meta(&displayed_variable.variable_ref)
         .ok();

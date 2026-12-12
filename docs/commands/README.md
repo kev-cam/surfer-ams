@@ -147,6 +147,19 @@ Not all commands are available unless a file is loaded. Also, some commands are 
 
   Set the analog display mode of the currently focused item.
 
+* ``item_set_analog_view voltage | logic | statsim``
+
+  Show the selected real signals as a voltage (the line), as logic (0/1,
+  x between the thresholds) or as stat-sim probabilities (the fields p0, p1
+  and px of the record the signal is a field of, with the spans where the
+  data is not stable highlighted).
+
+* ``item_set_logic_thresholds auto | <LEVEL> | <LOW> <HIGH>``
+
+  The thresholds of the logic view of the selected signals: below LOW is
+  0, above HIGH is 1, x between.  `auto` (the default) is 30 % and 70 % of
+  each signal's range.  Numbers may have SI prefixes (`300m`).
+
 * ``theme_select <THEME_NAME>``
 
   Switch to the given color theme.
