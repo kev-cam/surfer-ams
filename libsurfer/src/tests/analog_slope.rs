@@ -440,7 +440,9 @@ pub(crate) mod program {
         data.draw_commands.values().find_map(|c| match c {
             DrawingCommands::Analog(AnalogDrawingCommands::Loading) => Some(Drawn::Loading),
             DrawingCommands::Analog(AnalogDrawingCommands::Ready { .. }) => Some(Drawn::Ready),
-            DrawingCommands::Digital(_) | DrawingCommands::StatSim(_) => None,
+            DrawingCommands::Digital(_)
+            | DrawingCommands::StatSim(_)
+            | DrawingCommands::SpectrumPower(_) => None,
         })
     }
 

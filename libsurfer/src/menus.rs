@@ -735,6 +735,9 @@ impl SystemState {
                 let statsim_available =
                     crate::pwl_views::statsim_siblings(wave_container, &variable.variable_ref)
                         .is_some();
+                let power_available =
+                    crate::spectrum::record_of_field(wave_container, &variable.variable_ref)
+                        .is_some();
 
                 SubMenuButton::new("Analog")
                     .config(
@@ -748,6 +751,7 @@ impl SystemState {
                             group_target,
                             type_limits_available,
                             statsim_available,
+                            power_available,
                         );
                     });
             }
@@ -913,6 +917,7 @@ impl SystemState {
         group_target: MessageTarget<VisibleItemIndex>,
         type_limits_available: bool,
         statsim_available: bool,
+        power_available: bool,
     ) {
         use crate::displayed_item::{
             AnalogRenderStyle, AnalogSettings, AnalogView, AnalogYAxisScale,
@@ -925,16 +930,27 @@ impl SystemState {
 
         // How the numbers are shown: the waveform has them one way only
         ui.label("View");
-        for view in [AnalogView::Voltage, AnalogView::Logic, AnalogView::StatSim] {
-            let available = view != AnalogView::StatSim || statsim_available;
+        for view in [
+            AnalogView::Voltage,
+            AnalogView::Logic,
+            AnalogView::StatSim,
+            AnalogView::SpectrumPower,
+        ] {
+            let available = match view {
+                AnalogView::StatSim => statsim_available,
+                AnalogView::SpectrumPower => power_available,
+                _ => true,
+            };
             let response = ui.add_enabled(
                 available,
                 egui::RadioButton::new(current_view == Some(view), view.label()),
             );
             if !available {
-                response.on_disabled_hover_text(
-                    "For a field p0, p1 or px of a record that has all three",
-                );
+                response.on_disabled_hover_text(if view == AnalogView::StatSim {
+                    "For a field p0, p1 or px of a record that has all three"
+                } else {
+                    "For a field of a spectrum record (freq, df and arrays of lines)"
+                });
             } else if response.clicked() && current_view != Some(view) {
                 msgs.push(Message::SetAnalogView(group_target, view));
             }

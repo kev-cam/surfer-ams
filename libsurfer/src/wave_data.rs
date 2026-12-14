@@ -124,6 +124,10 @@ pub struct WaveData {
     /// Cached effective time offset, updated on waveform load and config change
     #[serde(skip, default)]
     pub(crate) cached_time_range: TimeRange,
+    /// The histories of the spectra in the data (`spectrum`), built when
+    /// asked for
+    #[serde(skip, default)]
+    pub(crate) spectrum_cache: crate::spectrum::HistoryCache,
 }
 
 /// `tick`, a count of `10^old_exp` s, as a count of `10^new_exp` s: multiplied
@@ -299,6 +303,7 @@ impl WaveData {
             signal_generation: 0,
             inflight_caches: HashMap::new(),
             cached_time_range: TimeRange::default(),
+            spectrum_cache: crate::spectrum::HistoryCache::default(),
         };
 
         new_wavedata.update_metadata(translators);
@@ -1544,6 +1549,7 @@ mod tests {
                 start: BigInt::from(0),
                 end: BigInt::from(0),
             },
+            spectrum_cache: crate::spectrum::HistoryCache::default(),
         }
     }
 

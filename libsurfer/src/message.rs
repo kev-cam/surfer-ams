@@ -382,6 +382,9 @@ pub enum Message {
     /// What the spectrum pane shows: the spectrum at the cursor, or a
     /// waterfall of the visible time range
     SpectrumSetMode(crate::spectrum::SpectrumMode),
+    /// Add a row with the total power of a spectrum record over time to
+    /// the waveform view (its `freq`, in the view `SpectrumPower`)
+    SpectrumPowerRow(ScopeRef),
     SetMeasureDragStart(Option<Pos2>),
     /// Set or clear focus state for a widget identified by id string.
     SetTextEditFocused(String, bool),

@@ -559,6 +559,14 @@ impl SystemState {
             {
                 msgs.push(Message::SpectrumAdd(Some(scope.clone())));
             }
+            if wave
+                .inner
+                .as_waves()
+                .is_some_and(|wc| crate::spectrum::spectrum_of(wc, scope).is_some())
+                && ui.button("Show spectrum power row").clicked()
+            {
+                msgs.push(Message::SpectrumPowerRow(scope.clone()));
+            }
 
             if is_array_scope && ui.button("Show Memory Viewer").clicked() {
                 msgs.push(Message::OpenMemoryViewer {

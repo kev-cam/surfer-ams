@@ -12,8 +12,8 @@ use wellen::{
 };
 
 use crate::spectrum::{
-    LineOrder, PowerScale, SpectrumHistory, find_spectra, fmt_hz, fmt_seconds, heat, spectrum_of,
-    waterfall_image,
+    LineOrder, PowerColumn, PowerScale, SpectrumHistory, find_spectra, fmt_hz, fmt_seconds, heat,
+    power_columns, power_scale, record_of_field, spectrum_of, waterfall_image,
 };
 use crate::wave_container::{ScopeRef, ScopeRefExt, VariableRef, VariableRefExt, WaveContainer};
 use crate::wellen::{BodyResult, LoadSignalPayload, LoadSignalsResult, WellenContainer};
@@ -266,6 +266,56 @@ fn what_the_record_holds_at_each_event() {
     assert_eq!(h.events_in(10, 30), 1..4);
     assert_eq!(h.events_in(11, 29), 2..3);
     assert_eq!(h.events_in(31, 39), 4..4);
+}
+
+#[test]
+fn the_power_row_has_the_most_of_each_pixel() {
+    let mut f = fixture();
+    let h = loaded_history(&mut f);
+    // (silent, 34 W on 100 Hz, silent, 37 W on 200 Hz)
+    assert!(h.total[0].is_nan() && h.total[2].is_nan());
+    assert_eq!(h.total[1], 34.0);
+    assert_eq!(h.total[3], 37.0);
+    assert_eq!(h.total_range(), Some((34.0, 37.0)));
+    let (lo, hi) = power_scale(&h);
+    // (6 dB below the weakest: it shows as a bar; 1 dB above the strongest)
+    assert!((lo - (PowerScale::Dbm.of(34.0) - 6.0)).abs() < 1e-9);
+    assert!((hi - (PowerScale::Dbm.of(37.0) + 1.0)).abs() < 1e-9);
+
+    let powers = |cols: Vec<PowerColumn>| cols.iter().map(|c| c.power).collect::<Vec<_>>();
+    // 5 ticks a pixel: each event where it is in force, nothing where the
+    // net is silent
+    let fine = power_columns(&h, |px| (px * 5.0) as u64, 8.0, 40);
+    assert_eq!(
+        fine.iter().map(|c| c.px).collect::<Vec<_>>(),
+        (0..8).map(|i| i as f32).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        powers(fine),
+        [
+            None,
+            None,
+            Some(34.0),
+            Some(34.0),
+            None,
+            None,
+            Some(37.0),
+            Some(37.0)
+        ]
+    );
+    // 20 ticks a pixel: the most of the events in it, a short burst kept
+    assert_eq!(
+        powers(power_columns(&h, |px| (px * 20.0) as u64, 2.0, 40)),
+        [Some(34.0), Some(37.0)]
+    );
+    // nothing after the end of the data
+    assert_eq!(power_columns(&h, |px| (px * 20.0) as u64, 4.0, 40).len(), 3);
+    // a field of the record is in it; the record itself, another scope's
+    // field are not
+    let wc = &f.waves;
+    let field = VariableRef::from_hierarchy_string("top.pin.freq");
+    assert_eq!(record_of_field(wc, &field).unwrap().scope, scope("top.pin"));
+    assert!(record_of_field(wc, &VariableRef::from_hierarchy_string("top.cfg.freq")).is_none());
 }
 
 #[test]

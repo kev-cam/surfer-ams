@@ -65,6 +65,8 @@ pub enum DrawingCommands {
     Analog(AnalogDrawingCommands),
     /// The stat-sim view of a real signal (`pwl_views`)
     StatSim(crate::pwl_views::StatSimDrawingCommands),
+    /// The power of a spectrum record over time (`spectrum`)
+    SpectrumPower(crate::spectrum::PowerDrawingCommands),
 }
 
 pub enum AnalogDrawingCommands {
@@ -204,6 +206,18 @@ fn variable_draw_commands(
     {
         // (a signal that is not a field of a stat-sim record is drawn as
         // a voltage, below)
+        Some(commands)
+    } else if is_analog_mode
+        && view == Some(crate::displayed_item::AnalogView::SpectrumPower)
+        && let Some(commands) = crate::spectrum::power_draw_commands(
+            displayed_variable,
+            display_id,
+            waves,
+            view_width,
+            viewport_idx,
+        )
+    {
+        // (likewise a signal that is not a field of a spectrum record)
         Some(commands)
     } else if is_analog_mode && !is_bool {
         variable_analog_draw_commands(
@@ -1183,6 +1197,15 @@ impl SystemState {
                             }
                             DrawingCommands::StatSim(commands) => {
                                 crate::pwl_views::draw_statsim(
+                                    commands,
+                                    color,
+                                    y_offset,
+                                    height_scaling_factor,
+                                    ctx,
+                                );
+                            }
+                            DrawingCommands::SpectrumPower(commands) => {
+                                crate::spectrum::draw_power(
                                     commands,
                                     color,
                                     y_offset,

@@ -269,6 +269,9 @@ pub struct SpectrumHistory {
     /// `re² + im²` of each line: event-major, then set, then line.  NaN:
     /// no number (not written, not recorded).
     pub power: Vec<f32>,
+    /// The power of every line of each event, W: NaN when nothing is on the
+    /// net
+    pub total: Vec<f64>,
 }
 
 /// The number of a real's value (NaN: none, or not recorded)
@@ -392,6 +395,7 @@ impl SpectrumHistory {
             freq: Vec::with_capacity(times.len()),
             df: Vec::with_capacity(times.len()),
             power: Vec::with_capacity(times.len() * line_at.len()),
+            total: vec![],
         };
         for t in times {
             let written = seq_at.as_mut().is_none_or(|s| s.at(t) != 0.0);
@@ -409,7 +413,25 @@ impl SpectrumHistory {
                 });
             }
         }
+        h.total = (0..h.times.len())
+            .map(|e| {
+                if h.silent(e) {
+                    f64::NAN
+                } else {
+                    (0..n).map(|k| h.line_power(e, None, k)).sum()
+                }
+            })
+            .collect();
         Some(h)
+    }
+
+    /// The lowest and highest total power of the events that have a
+    /// signal, W (`None`: there is none)
+    #[must_use]
+    pub fn total_range(&self) -> Option<(f64, f64)> {
+        let mut live = self.total.iter().copied().filter(|p| p.is_finite());
+        let first = live.next()?;
+        Some(live.fold((first, first), |(lo, hi), p| (lo.min(p), hi.max(p))))
     }
 
     /// The event in force at `t`: the last at or before it
@@ -443,10 +465,10 @@ impl SpectrumHistory {
         }
     }
 
-    /// The power of every line at event `e`, W
+    /// The power of every line at event `e`, W (NaN: nothing on the net)
     #[must_use]
     pub fn total_power(&self, e: usize) -> f64 {
-        (0..self.n).map(|k| self.line_power(e, None, k)).sum()
+        self.total[e]
     }
 
     /// The events at `t0..=t1`
@@ -627,9 +649,62 @@ impl SpectrumMode {
 }
 
 struct CachedHistory {
-    generation: u64,
+    generation: (u64, u64),
     end: Option<BigUint>,
     history: Arc<SpectrumHistory>,
+}
+
+/// The histories of the spectra of one waveform, shared by the pane and the
+/// power rows (`WaveData::spectrum_cache`): each is built once for the data
+/// as it is, again when it is reloaded, followed further or replaced.
+#[derive(Default)]
+pub struct HistoryCache(std::sync::Mutex<HashMap<ScopeRef, CachedHistory>>);
+
+/// The history of `record` in `waves`; `Err` with the variables to load
+/// while any of them is not loaded
+pub fn history_of(
+    waves: &WaveData,
+    record: &SpectrumRecord,
+) -> Result<Arc<SpectrumHistory>, Vec<VariableRef>> {
+    let Some(wc) = waves.inner.as_waves() else {
+        return Err(vec![]);
+    };
+    let generation = (waves.cache_generation, waves.signal_generation);
+    let end = wc.max_timestamp();
+    let mut cache = waves
+        .spectrum_cache
+        .0
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(c) = cache.get(&record.scope)
+        && c.generation == generation
+        && c.end == end
+    {
+        return Ok(c.history.clone());
+    }
+    match SpectrumHistory::build(wc, record) {
+        Some(history) => {
+            let history = Arc::new(history);
+            cache.insert(
+                record.scope.clone(),
+                CachedHistory {
+                    generation,
+                    end,
+                    history: history.clone(),
+                },
+            );
+            Ok(history)
+        }
+        None => Err(record
+            .variables()
+            .into_iter()
+            .filter(|v| {
+                wc.signal_id(v)
+                    .map(|id| !wc.is_signal_loaded(&id))
+                    .unwrap_or(false)
+            })
+            .collect()),
+    }
 }
 
 #[derive(PartialEq, Clone)]
@@ -663,7 +738,6 @@ pub struct SpectrumPane {
     pub waterfall_of: usize,
     /// The size of the waterfall's plot area when last drawn, points
     waterfall_px: Option<egui::Vec2>,
-    histories: HashMap<ScopeRef, CachedHistory>,
     texture: Option<(WaterfallKey, TextureHandle, (f64, f64), f64)>,
 }
 
@@ -685,51 +759,8 @@ impl SpectrumPane {
 
     pub fn remove(&mut self, scope: &ScopeRef) {
         self.shown.retain(|s| s != scope);
-        self.histories.remove(scope);
         if self.waterfall_of >= self.shown.len() {
             self.waterfall_of = 0;
-        }
-    }
-
-    /// The history of `record`, built when out of date; `Err` with the
-    /// variables to load while any is not loaded
-    fn history(
-        &mut self,
-        waves: &WaveData,
-        record: &SpectrumRecord,
-    ) -> Result<Arc<SpectrumHistory>, Vec<VariableRef>> {
-        let Some(wc) = waves.inner.as_waves() else {
-            return Err(vec![]);
-        };
-        let end = wc.max_timestamp();
-        if let Some(c) = self.histories.get(&record.scope)
-            && c.generation == waves.cache_generation
-            && c.end == end
-        {
-            return Ok(c.history.clone());
-        }
-        match SpectrumHistory::build(wc, record) {
-            Some(history) => {
-                let history = Arc::new(history);
-                self.histories.insert(
-                    record.scope.clone(),
-                    CachedHistory {
-                        generation: waves.cache_generation,
-                        end,
-                        history: history.clone(),
-                    },
-                );
-                Ok(history)
-            }
-            None => Err(record
-                .variables()
-                .into_iter()
-                .filter(|v| {
-                    wc.signal_id(v)
-                        .map(|id| !wc.is_signal_loaded(&id))
-                        .unwrap_or(false)
-                })
-                .collect()),
         }
     }
 }
@@ -870,7 +901,7 @@ impl SystemState {
         let mut to_load = vec![];
         let mut histories = vec![];
         for record in &records {
-            match pane.history(waves, record) {
+            match history_of(waves, record) {
                 Ok(h) => histories.push(Some(h)),
                 Err(vars) => {
                     to_load.extend(vars);
@@ -912,6 +943,13 @@ impl SystemState {
                 ui.colored_label(color, record.short_name())
                     .on_hover_text(record.scope.to_string());
                 ui.label(text);
+                if ui
+                    .small_button("⏷ row")
+                    .on_hover_text("Show its power over time as a row of the waveform view")
+                    .clicked()
+                {
+                    msgs.push(Message::SpectrumPowerRow(record.scope.clone()));
+                }
                 ui.add_space(12.0);
             }
         });
@@ -1104,4 +1142,244 @@ impl SystemState {
             }
         }
     }
+}
+
+// --- the power row ---
+//
+// A field of a spectrum record shown in the view `AnalogView::SpectrumPower`
+// is the record's total power over time, in dBm: per pixel the most of the
+// events in force in it, nothing where nothing is on the net.
+
+/// The spectrum record a variable is a field of
+#[must_use]
+pub fn record_of_field(waves: &WaveContainer, variable: &VariableRef) -> Option<SpectrumRecord> {
+    spectrum_of(waves, &variable.path)
+}
+
+/// One pixel of a power row
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PowerColumn {
+    pub px: f32,
+    /// The most total power in the pixel, W; `None`: nothing on the net
+    pub power: Option<f64>,
+}
+
+/// The power row of `h` over pixels `0..end_px`, the time at a pixel's left
+/// edge `time_at(px)`, nothing after `last_time`
+pub fn power_columns(
+    h: &SpectrumHistory,
+    time_at: impl Fn(f64) -> u64,
+    end_px: f32,
+    last_time: u64,
+) -> Vec<PowerColumn> {
+    let mut columns = vec![];
+    let mut px = 0.0f32;
+    while px < end_px {
+        let t0 = time_at(f64::from(px));
+        if t0 > last_time {
+            break;
+        }
+        let t1 = time_at(f64::from(px) + 1.0).max(t0 + 1).min(last_time + 1);
+        // the event in force at t0, and those that start before t1
+        let first = h.event_at(t0);
+        let last = h.times.partition_point(|&e| e < t1);
+        let power = first
+            .map_or(0..last, |f| f..last.max(f + 1))
+            .map(|e| h.total[e])
+            .filter(|p| p.is_finite())
+            .fold(None, |m: Option<f64>, p| Some(m.map_or(p, |m| m.max(p))));
+        columns.push(PowerColumn { px, power });
+        px += 1.0;
+    }
+    columns
+}
+
+/// What a power row draws
+pub struct PowerDrawingCommands {
+    pub columns: Vec<PowerColumn>,
+    /// The scale of the row, dBm: (bottom, top)
+    pub range: (f64, f64),
+    /// The record's signals are being loaded
+    pub loading: bool,
+}
+
+/// The scale of a power row, dBm: from below the weakest event with a
+/// signal (no more than 100 dB below the strongest), so that it still shows
+/// as a bar, to a little above the strongest
+#[must_use]
+pub fn power_scale(h: &SpectrumHistory) -> (f64, f64) {
+    let Some((lo, hi)) = h.total_range() else {
+        return (-100.0, 0.0);
+    };
+    let (lo, hi) = (PowerScale::Dbm.of(lo), PowerScale::Dbm.of(hi));
+    let lo = lo.max(hi - 100.0);
+    let span = hi - lo;
+    (lo - (span * 0.25).max(6.0), hi + (span * 0.05).max(1.0))
+}
+
+pub(crate) fn power_draw_commands(
+    displayed_variable: &crate::displayed_item::DisplayedVariable,
+    display_id: crate::displayed_item::DisplayedItemRef,
+    waves: &WaveData,
+    view_width: f32,
+    viewport_idx: usize,
+) -> Option<crate::drawing_canvas::VariableDrawCommands> {
+    let wc = waves.inner.as_waves()?;
+    let record = record_of_field(wc, &displayed_variable.variable_ref)?;
+    let (commands, local_msgs) = match history_of(waves, &record) {
+        Err(unloaded) => (
+            PowerDrawingCommands {
+                columns: vec![],
+                range: (0.0, 1.0),
+                loading: true,
+            },
+            if unloaded.is_empty() {
+                vec![]
+            } else {
+                vec![Message::LoadVariables(unloaded)]
+            },
+        ),
+        Ok(h) => {
+            let viewport = &waves.viewports[viewport_idx];
+            let range = waves.time_range();
+            let last_time = range.end.to_u64().unwrap_or(0);
+            let time_at = |px: f64| {
+                viewport
+                    .as_absolute_time(px, view_width, range)
+                    .0
+                    .to_u64()
+                    .unwrap_or(0)
+            };
+            (
+                PowerDrawingCommands {
+                    columns: power_columns(
+                        &h,
+                        time_at,
+                        view_width.floor().max(0.0) + 1.0,
+                        last_time,
+                    ),
+                    range: power_scale(&h),
+                    loading: false,
+                },
+                vec![],
+            )
+        }
+    };
+    let mut local_commands = HashMap::new();
+    local_commands.insert(
+        vec![],
+        crate::drawing_canvas::DrawingCommands::SpectrumPower(commands),
+    );
+    Some(crate::drawing_canvas::VariableDrawCommands {
+        draw_clock_edges: false,
+        clock_edges: vec![],
+        display_id,
+        local_commands,
+        local_msgs,
+    })
+}
+
+/// Draw a power row: the power as a line filled down to the row's bottom
+/// where something is on the net, nothing elsewhere; the top and bottom of
+/// the scale written at the left
+pub fn draw_power(
+    commands: &PowerDrawingCommands,
+    color: Color32,
+    offset: f32,
+    height_scaling_factor: f32,
+    ctx: &mut crate::view::DrawingContext,
+) {
+    use emath::{Align2, Pos2, Rect};
+    use epaint::{CornerRadius, PathShape, Stroke};
+
+    let row_height = ctx.cfg.line_height * height_scaling_factor;
+    if commands.loading {
+        let pos = (ctx.to_screen)(ctx.cfg.canvas_size.x * 0.5, offset + row_height * 0.5);
+        ctx.painter.text(
+            pos,
+            Align2::CENTER_CENTER,
+            "Loading the spectrum...",
+            egui::FontId::monospace(ctx.cfg.text_size),
+            ctx.theme.foreground.gamma_multiply(0.6),
+        );
+        return;
+    }
+    let (bottom, top_dbm) = commands.range;
+    let top = offset + row_height * 0.1;
+    let height = row_height * 0.8;
+    let y_at = |dbm: f64| {
+        let f = ((dbm - bottom) / (top_dbm - bottom).max(1e-9)).clamp(0.0, 1.0);
+        top + height * (1.0 - f as f32)
+    };
+    let base = top + height;
+    let stroke = Stroke::new(1.5, color);
+    let mut line: Vec<Pos2> = vec![];
+    let flush = |line: &mut Vec<Pos2>, ctx: &mut crate::view::DrawingContext| {
+        if line.len() > 1 {
+            ctx.painter
+                .add(PathShape::line(std::mem::take(line), stroke));
+        }
+        line.clear();
+    };
+    for (i, column) in commands.columns.iter().enumerate() {
+        let x0 = column.px;
+        let x1 = commands
+            .columns
+            .get(i + 1)
+            .map_or(column.px + 1.0, |next| next.px);
+        let Some(power) = column.power else {
+            flush(&mut line, ctx);
+            continue;
+        };
+        let y = y_at(PowerScale::Dbm.of(power));
+        ctx.painter.rect_filled(
+            Rect::from_two_pos((ctx.to_screen)(x0, y), (ctx.to_screen)(x1, base)),
+            CornerRadius::ZERO,
+            color.gamma_multiply(0.3),
+        );
+        if line.is_empty() {
+            line.push((ctx.to_screen)(x0, base));
+        }
+        line.push((ctx.to_screen)(x0, y));
+        line.push((ctx.to_screen)(x1, y));
+        if commands
+            .columns
+            .get(i + 1)
+            .is_none_or(|c| c.power.is_none())
+        {
+            line.push((ctx.to_screen)(x1, base));
+        }
+    }
+    flush(&mut line, ctx);
+
+    // the scale
+    let font = egui::FontId::monospace(ctx.cfg.text_size * 0.8);
+    let weak = ctx.theme.foreground.gamma_multiply(0.55);
+    for (dbm, y, align) in [
+        (top_dbm, offset + 1.0, Align2::LEFT_TOP),
+        (bottom, offset + row_height - 1.0, Align2::LEFT_BOTTOM),
+    ] {
+        ctx.painter.text(
+            (ctx.to_screen)(2.0, y),
+            align,
+            format!("{dbm:.0} dBm"),
+            font.clone(),
+            weak,
+        );
+    }
+}
+
+/// The value of a power row at `t`: the power of the event in force, or
+/// what is (not) on the net
+#[must_use]
+pub fn power_text(waves: &WaveData, variable: &VariableRef, t: u64) -> Option<String> {
+    let record = record_of_field(waves.inner.as_waves()?, variable)?;
+    let Ok(h) = history_of(waves, &record) else {
+        return Some("loading…".to_string());
+    };
+    Some(match h.event_at(t) {
+        None => "-".to_string(),
+        Some(e) if h.silent(e) => "nothing".to_string(),
+        Some(e) => format!("{:.1} dBm", PowerScale::Dbm.of(h.total[e])),
+    })
 }

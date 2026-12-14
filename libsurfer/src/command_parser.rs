@@ -865,6 +865,7 @@ pub(crate) fn get_parser(state: &SystemState) -> Command<Message> {
                         "voltage".to_string(),
                         "logic".to_string(),
                         "statsim".to_string(),
+                        "power".to_string(),
                     ],
                     Box::new(|word| {
                         use crate::displayed_item::AnalogView;
@@ -872,6 +873,7 @@ pub(crate) fn get_parser(state: &SystemState) -> Command<Message> {
                             "voltage" => AnalogView::Voltage,
                             "logic" => AnalogView::Logic,
                             "statsim" => AnalogView::StatSim,
+                            "power" => AnalogView::SpectrumPower,
                             _ => return None,
                         };
                         Some(Command::Terminal(Message::SetAnalogView(
@@ -1166,6 +1168,14 @@ pub(crate) fn get_parser(state: &SystemState) -> Command<Message> {
                     }),
                 ),
                 "spectrum_close" => Some(Command::Terminal(Message::SpectrumClose)),
+                "spectrum_power_row" => single_word(
+                    scopes.clone(),
+                    Box::new(|word| {
+                        Some(Command::Terminal(Message::SpectrumPowerRow(
+                            ScopeRef::from_hierarchy_string(word),
+                        )))
+                    }),
+                ),
                 "dump_tree" => Some(Command::Terminal(Message::DumpTree)),
                 "group_marked" => optional_single_word(
                     vec![],

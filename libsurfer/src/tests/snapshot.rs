@@ -4424,3 +4424,12 @@ snapshot_ui_with_file_and_msgs! {spectrum_waterfall, "examples/spectrum.vcd", [
     Message::SpectrumSetMode(crate::spectrum::SpectrumMode::Waterfall),
     Message::CursorSet(BigInt::from(44)),
 ]}
+
+// A power row: the record's total power over time in dBm, filled where
+// something is on the net, nothing between the packets; its value at the
+// cursor in dBm
+snapshot_ui_with_file_and_msgs! {spectrum_power_row, "examples/spectrum.vcd", [
+    Message::AddVariables(vec![VariableRef::from_hierarchy_string("top.pin.freq")]),
+    Message::SpectrumPowerRow(ScopeRef::from_strs(&["top", "pin"])),
+    Message::CursorSet(BigInt::from(44)),
+]}

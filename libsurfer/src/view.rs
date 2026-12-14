@@ -2015,6 +2015,18 @@ impl SystemState {
         };
 
         let variable = &displayed_variable.variable_ref;
+        // (a power row's value is the record's power, not the field's)
+        if displayed_field_ref.field.is_empty()
+            && displayed_variable.analog.as_ref().map(|a| a.settings.view)
+                == Some(crate::displayed_item::AnalogView::SpectrumPower)
+            && let Some(text) = crate::spectrum::power_text(
+                waves,
+                variable,
+                num::ToPrimitive::to_u64(ucursor).unwrap_or(0),
+            )
+        {
+            return Some(text);
+        }
         let meta = waves
             .inner
             .as_waves()

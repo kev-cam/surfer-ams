@@ -688,6 +688,42 @@ impl SystemState {
             }
             Message::SpectrumRemove(scope) => self.spectrum.remove(&scope),
             Message::SpectrumClose => self.spectrum.open = false,
+            Message::SpectrumPowerRow(scope) => {
+                let waves = self.user.waves.as_ref()?;
+                let Some(record) = crate::spectrum::spectrum_of(waves.inner.as_waves()?, &scope)
+                else {
+                    warn!("{scope} is not a spectrum (no freq, df and arrays of lines)");
+                    return None;
+                };
+                self.save_current_canvas(format!("Add power row of {scope}"));
+                let multiplier = self.user.config.layout.analog_waveform_multiplier;
+                let waves = self.user.waves.as_mut()?;
+                let (cmd, added) = waves.add_variables(
+                    &self.translators,
+                    vec![record.freq.clone()],
+                    None,
+                    true,
+                    false,
+                    None,
+                );
+                for id in &added {
+                    if let Some(DisplayedItem::Variable(var)) = waves.displayed_items.get_mut(id) {
+                        var.analog_default_pending = false;
+                        var.analog
+                            .get_or_insert_with(|| AnalogVarState::new(AnalogSettings::default()))
+                            .settings
+                            .view = AnalogView::SpectrumPower;
+                        var.height_scaling_factor = Some(multiplier);
+                        var.manual_name = Some(format!("{} power", record.short_name()));
+                    }
+                }
+                if let Some(cmd) = cmd {
+                    self.load_variables(cmd);
+                }
+                // (the row draws from every line of the record)
+                self.update(Message::LoadVariables(record.variables()));
+                self.invalidate_draw_commands();
+            }
             Message::SpectrumSetMode(mode) => {
                 self.spectrum.mode = mode;
                 self.spectrum.open = true;

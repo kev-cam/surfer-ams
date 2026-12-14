@@ -136,6 +136,9 @@ pub enum AnalogView {
     /// The probabilities p0/p1/px of the stat-sim record the signal is a
     /// field of, with the spans where the data is not stable highlighted
     StatSim,
+    /// The total power of the spectrum record the signal is a field of, in
+    /// dBm (`spectrum`)
+    SpectrumPower,
 }
 
 impl AnalogView {
@@ -145,6 +148,7 @@ impl AnalogView {
             Self::Voltage => "Voltage",
             Self::Logic => "Logic (0/1)",
             Self::StatSim => "Stat-sim (p0/p1/px)",
+            Self::SpectrumPower => "Spectrum power (dBm)",
         }
     }
 }

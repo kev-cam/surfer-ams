@@ -413,6 +413,7 @@ impl SystemState {
                             annotation_groups: vec![],
                             annotation_list_visible: false,
                             cached_time_range: TimeRange::default(),
+                            spectrum_cache: crate::spectrum::HistoryCache::default(),
                         },
                         None,
                     ),
@@ -517,6 +518,7 @@ impl SystemState {
             annotation_groups: vec![],
             annotation_list_visible: false,
             cached_time_range: TimeRange::default(),
+            spectrum_cache: crate::spectrum::HistoryCache::default(),
         };
 
         let enable_time_offset = self.enable_time_offset();

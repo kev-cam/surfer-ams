@@ -147,12 +147,13 @@ Not all commands are available unless a file is loaded. Also, some commands are 
 
   Set the analog display mode of the currently focused item.
 
-* ``item_set_analog_view voltage | logic | statsim``
+* ``item_set_analog_view voltage | logic | statsim | power``
 
   Show the selected real signals as a voltage (the line), as logic (0/1,
-  x between the thresholds) or as stat-sim probabilities (the fields p0, p1
+  x between the thresholds), as stat-sim probabilities (the fields p0, p1
   and px of the record the signal is a field of, with the spans where the
-  data is not stable highlighted).
+  data is not stable highlighted) or as the power of the spectrum record the
+  signal is a field of (see Spectra).
 
 * ``item_set_logic_thresholds auto | <LEVEL> | <LOW> <HIGH>``
 
@@ -390,6 +391,13 @@ moves the cursor to the event there).  A record's right-click menu in the hierar
 * ``spectrum_close``
 
   Close the spectrum pane (the spectra in it are kept).
+
+* ``spectrum_power_row <SCOPE_NAME>``
+
+  Add a row with the total power of a record over time to the waveform view, in dBm (the
+  record's `freq` in the view `power`): per pixel the most of the events in it, nothing where
+  nothing is on the net; its value at the cursor is the power of the event in force.  Also
+  "Show spectrum power row" in the record's right-click menu, and "⏷ row" in the pane.
 
 ## Viewports
 
