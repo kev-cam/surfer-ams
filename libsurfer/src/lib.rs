@@ -48,6 +48,7 @@ pub mod pwl_views;
 pub mod rectangle;
 pub mod remote;
 pub mod server_file_window;
+pub mod spectrum;
 pub mod state;
 pub mod state_file_io;
 pub mod state_util;
@@ -661,6 +662,35 @@ impl SystemState {
                 self.memory_viewer.open = true;
                 self.memory_viewer.scope = Some(scope);
                 self.memory_viewer.name = name;
+            }
+            Message::SpectrumAdd(scope) => {
+                if let Some(scope) = scope {
+                    let waves = self.user.waves.as_mut()?;
+                    let Some(record) =
+                        crate::spectrum::spectrum_of(waves.inner.as_waves()?, &scope)
+                    else {
+                        warn!("{scope} is not a spectrum (no freq, df and arrays of lines)");
+                        return None;
+                    };
+                    if let Some(cmd) = waves
+                        .inner
+                        .as_waves_mut()?
+                        .load_variables(record.variables().iter())
+                        .map_err(|e| error!("{e:#?}"))
+                        .ok()
+                        .flatten()
+                    {
+                        self.load_variables(cmd);
+                    }
+                    self.spectrum.add(scope);
+                }
+                self.spectrum.open = true;
+            }
+            Message::SpectrumRemove(scope) => self.spectrum.remove(&scope),
+            Message::SpectrumClose => self.spectrum.open = false,
+            Message::SpectrumSetMode(mode) => {
+                self.spectrum.mode = mode;
+                self.spectrum.open = true;
             }
             Message::SetCursorWindowVisible(visibility) => {
                 self.user.show_cursor_window = visibility;

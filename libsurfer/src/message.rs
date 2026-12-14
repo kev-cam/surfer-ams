@@ -372,6 +372,16 @@ pub enum Message {
         scope: ScopeRef,
         name: Option<String>,
     },
+    /// Show the spectrum of a record (a scope `spectrum::spectrum_of`
+    /// recognises) in the spectrum pane, opening it; `None`: only open it
+    SpectrumAdd(Option<ScopeRef>),
+    /// Take a spectrum out of the spectrum pane
+    SpectrumRemove(ScopeRef),
+    /// Close the spectrum pane (what it shows is kept)
+    SpectrumClose,
+    /// What the spectrum pane shows: the spectrum at the cursor, or a
+    /// waterfall of the visible time range
+    SpectrumSetMode(crate::spectrum::SpectrumMode),
     SetMeasureDragStart(Option<Pos2>),
     /// Set or clear focus state for a widget identified by id string.
     SetTextEditFocused(String, bool),

@@ -362,6 +362,35 @@ Not all commands are available unless a file is loaded. Also, some commands are 
 
   Open a memory viewer window for the given array (scope).
 
+## Spectra
+
+A spectrum is a record that holds, at each of its events, the lines of a spectrum: real
+variables `freq` (the carrier, Hz; below 0: nothing on the net) and `df` (the line spacing),
+and one or more arrays of lines `NAME[0]` .. `NAME[N-1]`, each a record of two reals (`i`/`q`,
+`re`/`im` or `real`/`imag`), such as the `rf_spectrum` of an nvc `--std=2040` RF model.
+Several arrays (polarisations) are added as powers; an optional `seq` marks the events.
+The spectrum pane at the bottom of the window shows the spectrum in force at the cursor
+(each line a stem, in dBm with the amplitudes taken as √W, or dB or magnitude; lines in FFT or
+natural order) or a waterfall of the visible time range (frequency across, time down; a click
+moves the cursor to the event there).  A record's right-click menu in the hierarchy has
+"Show spectrum", and View has "Toggle spectrum pane".
+
+* ``spectrum_add <SCOPE_NAME>``
+
+  Show the spectrum of a record in the spectrum pane, opening it.
+
+* ``spectrum_remove <SCOPE_NAME>``
+
+  Take a spectrum out of the pane.
+
+* ``spectrum_mode <cursor|waterfall>``
+
+  Show the spectra at the cursor, or the waterfall of one of them.
+
+* ``spectrum_close``
+
+  Close the spectrum pane (the spectra in it are kept).
+
 ## Viewports
 
 * ``viewport_add``

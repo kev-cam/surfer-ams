@@ -5,6 +5,7 @@ mod pwl_views;
 mod remote;
 pub(crate) mod snapshot;
 #[cfg(all(not(windows), not(target_arch = "wasm32")))]
+mod spectrum;
 mod svcd_live;
 mod wcp;
 mod wcp_tcp;

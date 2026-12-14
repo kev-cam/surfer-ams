@@ -1,0 +1,1107 @@
+//! Spectra: signals that carry a spectrum at every event, and the pane that
+//! shows them against frequency.
+//!
+//! An RF signal of an event-driven simulation (nvc `--std=2040`, stat-sim
+//! `rf`) is a record that holds the lines of a spectrum: the complex
+//! amplitude of each line, the carrier and the line spacing.  A dump has it
+//! as a scope of real variables and nothing says it is a spectrum, so it is
+//! recognised by its shape (see [`spectrum_of`]):
+//!
+//! - real variables `freq` (Hz, the carrier: line 0) and `df` (Hz, the
+//!   spacing of the lines) in the scope;
+//! - one or more arrays of lines, each a run of scopes `NAME[0]` ..
+//!   `NAME[N-1]` holding two reals, the line's real and imaginary parts
+//!   (`i`/`q`, `re`/`im` or `real`/`imag`).  Several arrays are several sets
+//!   of lines on the same grid, such as two polarisations: their powers add.
+//! - optionally `seq`, which changes at every event (an event that leaves
+//!   every number as it was is still an event).
+//!
+//! A carrier below 0 Hz means nothing is on the net, and `seq` = 0 that
+//! nothing was ever written to it.  Line `k` is at `freq + k df` in natural
+//! order; in FFT order (stat-sim's, the default) the upper half of the lines
+//! are the negative offsets, `k - N`.
+//!
+//! Amplitudes are taken to be in √W, so the power of a line is
+//! `re² + im²` W, shown in dBm unless the pane is set to dB or magnitude.
+//!
+//! The pane shows the spectrum in force at the cursor, or a waterfall of the
+//! events in the active viewport (frequency across, time down; a click moves
+//! the cursor to that event).
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use ecolor::Color32;
+use egui::{ColorImage, TextureHandle, TextureOptions, Ui};
+use egui_plot::{
+    HLine, HoverPosition, Legend, Line, Plot, PlotImage, PlotPoint, PlotPoints, Points,
+};
+use num::{BigInt, BigUint, ToPrimitive};
+use surfer_translation_types::VariableValue;
+
+use crate::message::Message;
+use crate::system_state::SystemState;
+use crate::time::{TimeFormatter, TimeUnit};
+use crate::wave_container::{ScopeRef, ScopeRefExt, VariableRef, WaveContainer};
+use crate::wave_data::WaveData;
+
+/// The names a line's two parts go by: (real part, imaginary part)
+pub const LINE_PARTS: [(&str, &str); 3] = [("i", "q"), ("re", "im"), ("real", "imag")];
+
+/// The (real part, imaginary part) of a line
+pub type LineVars = (VariableRef, VariableRef);
+
+/// One array of lines of a spectrum record: `name[0]` .. `name[N-1]`
+#[derive(Debug, Clone, PartialEq)]
+pub struct LineSet {
+    pub name: String,
+    /// (real part, imaginary part) of each line, line 0 first
+    pub lines: Vec<LineVars>,
+}
+
+/// A scope that holds a spectrum (see the module's description)
+#[derive(Debug, Clone, PartialEq)]
+pub struct SpectrumRecord {
+    pub scope: ScopeRef,
+    pub freq: VariableRef,
+    pub df: VariableRef,
+    pub seq: Option<VariableRef>,
+    /// All of the same length, at least one
+    pub sets: Vec<LineSet>,
+}
+
+impl SpectrumRecord {
+    /// Lines per set
+    #[must_use]
+    pub fn lines(&self) -> usize {
+        self.sets.first().map_or(0, |s| s.lines.len())
+    }
+
+    /// Every variable of the record
+    #[must_use]
+    pub fn variables(&self) -> Vec<VariableRef> {
+        let mut vars = vec![self.freq.clone(), self.df.clone()];
+        vars.extend(self.seq.iter().cloned());
+        for set in &self.sets {
+            for (re, im) in &set.lines {
+                vars.push(re.clone());
+                vars.push(im.clone());
+            }
+        }
+        vars
+    }
+
+    /// A short name: the record and the two scopes above it
+    #[must_use]
+    pub fn short_name(&self) -> String {
+        let strs = self.scope.strs();
+        let from = strs.len().saturating_sub(3);
+        strs[from..].join(".")
+    }
+}
+
+fn is_real(waves: &WaveContainer, variable: &VariableRef) -> bool {
+    waves
+        .variable_meta(variable)
+        .is_ok_and(|m| m.encoding == surfer_translation_types::VariableEncoding::Real)
+}
+
+/// `name[k]` as (name, k)
+fn indexed(name: &str) -> Option<(&str, usize)> {
+    let open = name.rfind('[')?;
+    let index = name[open + 1..].strip_suffix(']')?.trim().parse().ok()?;
+    Some((&name[..open], index))
+}
+
+/// The spectrum `scope` holds, if it has the shape of one
+#[must_use]
+pub fn spectrum_of(waves: &WaveContainer, scope: &ScopeRef) -> Option<SpectrumRecord> {
+    let vars = waves.variables_in_scope(scope);
+    let find = |name: &str| vars.iter().find(|v| v.name.eq_ignore_ascii_case(name));
+    let freq = find("freq").filter(|v| is_real(waves, v))?.clone();
+    let df = find("df").filter(|v| is_real(waves, v))?.clone();
+    let seq = find("seq").cloned();
+
+    // the arrays of lines, by name, in the order they come
+    let mut sets: Vec<(String, Vec<Option<LineVars>>)> = vec![];
+    for child in waves.child_scopes(scope).ok()? {
+        let Some((name, k)) = child.strs().last().and_then(|s| indexed(s)) else {
+            continue;
+        };
+        let parts = waves.variables_in_scope(&child);
+        if parts.len() != 2 {
+            continue;
+        }
+        let part = |n: &str| parts.iter().find(|v| v.name.eq_ignore_ascii_case(n));
+        let Some(line) = LINE_PARTS.iter().find_map(|(re, im)| {
+            let (re, im) = (part(re)?, part(im)?);
+            (is_real(waves, re) && is_real(waves, im)).then(|| (re.clone(), im.clone()))
+        }) else {
+            continue;
+        };
+        let at = match sets.iter().position(|(n, _)| n == name) {
+            Some(at) => at,
+            None => {
+                sets.push((name.to_string(), vec![]));
+                sets.len() - 1
+            }
+        };
+        let lines = &mut sets[at].1;
+        if lines.len() <= k {
+            lines.resize(k + 1, None);
+        }
+        lines[k] = Some(line);
+    }
+    // whole arrays only, all of one length
+    let sets: Vec<LineSet> = sets
+        .into_iter()
+        .filter_map(|(name, lines)| {
+            let lines: Option<Vec<_>> = lines.into_iter().collect();
+            Some(LineSet {
+                name,
+                lines: lines?,
+            })
+        })
+        .collect();
+    let n = sets.first()?.lines.len();
+    if n == 0 || sets.iter().any(|s| s.lines.len() != n) {
+        return None;
+    }
+    Some(SpectrumRecord {
+        scope: scope.clone(),
+        freq,
+        df,
+        seq,
+        sets,
+    })
+}
+
+/// Every spectrum of the design, in hierarchy order (at most `limit`)
+#[must_use]
+pub fn find_spectra(waves: &WaveContainer, limit: usize) -> Vec<SpectrumRecord> {
+    let mut found = vec![];
+    let mut stack: Vec<ScopeRef> = waves.root_scopes().into_iter().rev().collect();
+    while let Some(scope) = stack.pop() {
+        if found.len() >= limit {
+            break;
+        }
+        if let Some(record) = spectrum_of(waves, &scope) {
+            found.push(record);
+            continue; // the lines are not spectra of their own
+        }
+        if let Ok(children) = waves.child_scopes(&scope) {
+            stack.extend(children.into_iter().rev());
+        }
+    }
+    found
+}
+
+/// Where line `k` of `n` sits, in lines from the carrier
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LineOrder {
+    /// `k` for the lower half, `k - n` for the upper (stat-sim's)
+    #[default]
+    Fft,
+    /// `k`
+    Natural,
+}
+
+impl LineOrder {
+    #[must_use]
+    pub fn offset(self, k: usize, n: usize) -> i64 {
+        let (k, n) = (k as i64, n as i64);
+        match self {
+            LineOrder::Fft if k >= n / 2 && n > 1 => k - n,
+            _ => k,
+        }
+    }
+}
+
+/// How the power of a line is shown
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PowerScale {
+    /// 10 log10(P / 1 mW), the amplitudes taken as √W
+    #[default]
+    Dbm,
+    /// 10 log10(P)
+    Db,
+    /// |X| = √P
+    Magnitude,
+}
+
+impl PowerScale {
+    #[must_use]
+    pub fn of(self, power: f64) -> f64 {
+        match self {
+            PowerScale::Dbm => 10.0 * (power.max(1e-300) / 1e-3).log10(),
+            PowerScale::Db => 10.0 * power.max(1e-300).log10(),
+            PowerScale::Magnitude => power.sqrt(),
+        }
+    }
+
+    #[must_use]
+    pub fn unit(self) -> &'static str {
+        match self {
+            PowerScale::Dbm => "dBm",
+            PowerScale::Db => "dB",
+            PowerScale::Magnitude => "|X|",
+        }
+    }
+
+    /// A logarithmic scale (the floor of a plot is a distance below its peak)
+    #[must_use]
+    pub fn is_log(self) -> bool {
+        !matches!(self, PowerScale::Magnitude)
+    }
+}
+
+/// What a spectrum record holds at each of its events
+#[derive(Debug, Clone, PartialEq)]
+pub struct SpectrumHistory {
+    /// Lines per set
+    pub n: usize,
+    pub set_names: Vec<String>,
+    /// The time of each event, rising
+    pub times: Vec<u64>,
+    /// The carrier at each event: NaN when nothing is on the net
+    pub freq: Vec<f64>,
+    pub df: Vec<f64>,
+    /// `re² + im²` of each line: event-major, then set, then line.  NaN:
+    /// no number (not written, not recorded).
+    pub power: Vec<f32>,
+}
+
+/// The number of a real's value (NaN: none, or not recorded)
+fn real_of(value: &VariableValue) -> f64 {
+    match value {
+        VariableValue::BigUint(bits) => bits.to_u64().map_or(f64::NAN, f64::from_bits),
+        VariableValue::String(s) => s.trim().parse().unwrap_or(f64::NAN),
+    }
+}
+
+/// The changes of `variable` as (time, number); `None` when it is not loaded
+fn changes(waves: &WaveContainer, variable: &VariableRef) -> Option<Vec<(u64, f64)>> {
+    let id = waves.signal_id(variable).ok()?;
+    if !waves.is_signal_loaded(&id) {
+        return None;
+    }
+    let accessor = waves.signal_accessor(id).ok()?;
+    Some(
+        accessor
+            .iter_changes()
+            .map(|(t, v)| (t, real_of(&v)))
+            .collect(),
+    )
+}
+
+/// The change times of `variable` (any kind)
+fn change_times(waves: &WaveContainer, variable: &VariableRef) -> Option<Vec<u64>> {
+    let id = waves.signal_id(variable).ok()?;
+    if !waves.is_signal_loaded(&id) {
+        return None;
+    }
+    let accessor = waves.signal_accessor(id).ok()?;
+    let mut times: Vec<u64> = accessor.iter_changes().map(|(t, _)| t).collect();
+    times.dedup();
+    Some(times)
+}
+
+/// A walk through the changes of one variable at rising times
+struct Cursor<'a> {
+    changes: &'a [(u64, f64)],
+    at: usize,
+}
+
+impl Cursor<'_> {
+    /// The number in force at `t` (NaN before the first change)
+    fn at(&mut self, t: u64) -> f64 {
+        while self.at < self.changes.len() && self.changes[self.at].0 <= t {
+            self.at += 1;
+        }
+        if self.at == 0 {
+            f64::NAN
+        } else {
+            self.changes[self.at - 1].1
+        }
+    }
+}
+
+impl SpectrumHistory {
+    /// The events of `record`, from its loaded signals (`None` while any of
+    /// them is not loaded)
+    #[must_use]
+    pub fn build(waves: &WaveContainer, record: &SpectrumRecord) -> Option<Self> {
+        let n = record.lines();
+        let freq = changes(waves, &record.freq)?;
+        let df = changes(waves, &record.df)?;
+        let mut lines = vec![];
+        for set in &record.sets {
+            for (re, im) in &set.lines {
+                lines.push((changes(waves, re)?, changes(waves, im)?));
+            }
+        }
+        // the events: the changes of seq, else of any number of the record
+        let mut times = match &record.seq {
+            Some(seq) => change_times(waves, seq)?,
+            None => {
+                let mut times: Vec<u64> = freq.iter().chain(&df).map(|c| c.0).collect();
+                for (re, im) in &lines {
+                    times.extend(re.iter().chain(im).map(|c| c.0));
+                }
+                times.sort_unstable();
+                times
+            }
+        };
+        times.dedup();
+        let seq0: Option<Vec<(u64, f64)>> = record.seq.as_ref().and_then(|seq| {
+            // seq = 0: never written (an integer: its value as bits)
+            let id = waves.signal_id(seq).ok()?;
+            let accessor = waves.signal_accessor(id).ok()?;
+            Some(
+                accessor
+                    .iter_changes()
+                    .map(|(t, v)| {
+                        let zero = match &v {
+                            VariableValue::BigUint(b) => *b == BigUint::ZERO,
+                            VariableValue::String(s) => s.trim().trim_start_matches('0').is_empty(),
+                        };
+                        (t, if zero { 0.0 } else { 1.0 })
+                    })
+                    .collect(),
+            )
+        });
+
+        let mut f_at = Cursor {
+            changes: &freq,
+            at: 0,
+        };
+        let mut df_at = Cursor {
+            changes: &df,
+            at: 0,
+        };
+        let mut seq_at = seq0.as_deref().map(|c| Cursor { changes: c, at: 0 });
+        let mut line_at: Vec<(Cursor, Cursor)> = lines
+            .iter()
+            .map(|(re, im)| (Cursor { changes: re, at: 0 }, Cursor { changes: im, at: 0 }))
+            .collect();
+
+        let mut h = SpectrumHistory {
+            n,
+            set_names: record.sets.iter().map(|s| s.name.clone()).collect(),
+            times: Vec::with_capacity(times.len()),
+            freq: Vec::with_capacity(times.len()),
+            df: Vec::with_capacity(times.len()),
+            power: Vec::with_capacity(times.len() * line_at.len()),
+        };
+        for t in times {
+            let written = seq_at.as_mut().is_none_or(|s| s.at(t) != 0.0);
+            let f = f_at.at(t);
+            let d = df_at.at(t);
+            h.times.push(t);
+            h.freq.push(if written && f >= 0.0 { f } else { f64::NAN });
+            h.df.push(d);
+            for (re, im) in &mut line_at {
+                let (re, im) = (re.at(t), im.at(t));
+                h.power.push(if written {
+                    (re * re + im * im) as f32
+                } else {
+                    f32::NAN
+                });
+            }
+        }
+        Some(h)
+    }
+
+    /// The event in force at `t`: the last at or before it
+    #[must_use]
+    pub fn event_at(&self, t: u64) -> Option<usize> {
+        self.times.partition_point(|&e| e <= t).checked_sub(1)
+    }
+
+    /// Nothing on the net at event `e` (or never written)
+    #[must_use]
+    pub fn silent(&self, e: usize) -> bool {
+        self.freq[e].is_nan()
+    }
+
+    /// The frequency of line `k` at event `e`, Hz
+    #[must_use]
+    pub fn line_freq(&self, e: usize, k: usize, order: LineOrder) -> f64 {
+        self.freq[e] + order.offset(k, self.n) as f64 * self.df[e]
+    }
+
+    /// The power of line `k` at event `e`: of set `set`, or of all sets
+    #[must_use]
+    pub fn line_power(&self, e: usize, set: Option<usize>, k: usize) -> f64 {
+        let sets = self.set_names.len();
+        let base = e * sets * self.n;
+        match set {
+            Some(s) => f64::from(self.power[base + s * self.n + k]),
+            None => (0..sets)
+                .map(|s| f64::from(self.power[base + s * self.n + k]))
+                .sum(),
+        }
+    }
+
+    /// The power of every line at event `e`, W
+    #[must_use]
+    pub fn total_power(&self, e: usize) -> f64 {
+        (0..self.n).map(|k| self.line_power(e, None, k)).sum()
+    }
+
+    /// The events at `t0..=t1`
+    #[must_use]
+    pub fn events_in(&self, t0: u64, t1: u64) -> std::ops::Range<usize> {
+        let first = self.times.partition_point(|&e| e < t0);
+        let last = self.times.partition_point(|&e| e <= t1);
+        first..last.max(first)
+    }
+}
+
+/// The colour of `x` in 0..=1 (dark blue through green to yellow)
+#[must_use]
+pub fn heat(x: f32) -> Color32 {
+    const STOPS: [[f32; 3]; 5] = [
+        [68.0, 1.0, 84.0],
+        [59.0, 82.0, 139.0],
+        [33.0, 145.0, 140.0],
+        [94.0, 201.0, 98.0],
+        [253.0, 231.0, 37.0],
+    ];
+    let x = x.clamp(0.0, 1.0) * (STOPS.len() - 1) as f32;
+    let i = (x.floor() as usize).min(STOPS.len() - 2);
+    let f = x - i as f32;
+    let c = |j: usize| (STOPS[i][j] + (STOPS[i + 1][j] - STOPS[i][j]) * f).round() as u8;
+    Color32::from_rgb(c(0), c(1), c(2))
+}
+
+/// A time with an SI prefix and up to 7 significant digits: 298.4215 µs
+#[must_use]
+pub fn fmt_seconds(t: f64) -> String {
+    if t == 0.0 {
+        return "0 s".to_string();
+    }
+    let a = t.abs();
+    let (scale, unit) = [
+        (1.0, "s"),
+        (1e-3, "ms"),
+        (1e-6, "µs"),
+        (1e-9, "ns"),
+        (1e-12, "ps"),
+        (1e-15, "fs"),
+    ]
+    .into_iter()
+    .find(|(scale, _)| a >= *scale)
+    .unwrap_or((1e-15, "fs"));
+    let v = t / scale;
+    let digits = 6usize.saturating_sub(v.abs().log10().floor().max(0.0) as usize);
+    let s = format!("{v:.digits$}");
+    let s = s.trim_end_matches('0').trim_end_matches('.');
+    format!("{s} {unit}")
+}
+
+/// A frequency with an SI prefix: 2.402 GHz
+#[must_use]
+pub fn fmt_hz(f: f64) -> String {
+    let a = f.abs();
+    let (scale, unit) = if a >= 1e9 {
+        (1e9, "GHz")
+    } else if a >= 1e6 {
+        (1e6, "MHz")
+    } else if a >= 1e3 {
+        (1e3, "kHz")
+    } else {
+        (1.0, "Hz")
+    };
+    let v = f / scale;
+    let s = format!("{v:.6}");
+    let s = s.trim_end_matches('0').trim_end_matches('.');
+    format!("{s} {unit}")
+}
+
+/// The waterfall of `t0..t1` as an image of `rows` rows, each an equal slice
+/// of the time (the first at `t0`, at the top), and at most `max_cols`
+/// columns (frequency).  A pixel is the largest power of what is in force
+/// in its slice and line, on the scale `scale` from `top - range` (dark) to
+/// `top` (bright); a pixel with nothing is transparent.  Returns the image,
+/// its frequency span and the peak (`None`: no signal in `t0..t1`).
+#[must_use]
+pub fn waterfall_image(
+    h: &SpectrumHistory,
+    (t0, t1): (u64, u64),
+    rows: usize,
+    order: LineOrder,
+    scale: PowerScale,
+    range: f64,
+    max_cols: usize,
+) -> Option<(ColorImage, (f64, f64), f64)> {
+    if h.n == 0 || t1 <= t0 || rows == 0 {
+        return None;
+    }
+    // the events in force somewhere in t0..t1, those with a signal
+    let first = h.event_at(t0).unwrap_or(0);
+    let last = h.times.partition_point(|&e| e < t1);
+    let live: Vec<usize> = (first..last.max(first)).filter(|&e| !h.silent(e)).collect();
+    if live.is_empty() {
+        return None;
+    }
+    let (mut fmin, mut fmax, mut df) = (f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY);
+    for &e in &live {
+        for k in 0..h.n {
+            let f = h.line_freq(e, k, order);
+            fmin = fmin.min(f);
+            fmax = fmax.max(f);
+        }
+        if h.df[e] > 0.0 {
+            df = df.min(h.df[e]);
+        }
+    }
+    if !df.is_finite() {
+        df = 1.0;
+    }
+    // a column per line spacing (and half a spacing round the ends)
+    let (f0, f1) = (fmin - df / 2.0, fmax + df / 2.0);
+    let cols = (((f1 - f0) / df).round() as usize).clamp(1, max_cols);
+
+    let span = (t1 - t0) as f64;
+    let at = |t: u64| (t.clamp(t0, t1) - t0) as f64 / span * rows as f64;
+    let mut grid = vec![f64::NEG_INFINITY; rows * cols];
+    let mut peak = f64::NEG_INFINITY;
+    for &e in &live {
+        // in force from its time to the next event's
+        let end = h.times.get(e + 1).copied().unwrap_or(t1).min(t1);
+        // the rows it is in: from the one of its start to the one before its end
+        let r0 = (at(h.times[e]) as usize).min(rows - 1);
+        let r1 = ((at(end).ceil() as usize).saturating_sub(1)).clamp(r0, rows - 1);
+        for k in 0..h.n {
+            let p = h.line_power(e, None, k);
+            if p.is_nan() {
+                continue;
+            }
+            let v = scale.of(p);
+            peak = peak.max(v);
+            let col = ((h.line_freq(e, k, order) - f0) / (f1 - f0) * cols as f64) as usize;
+            let col = col.min(cols - 1);
+            for row in r0..=r1 {
+                let cell = &mut grid[row * cols + col];
+                *cell = cell.max(v);
+            }
+        }
+    }
+    if !peak.is_finite() {
+        return None;
+    }
+    let bottom = if scale.is_log() { peak - range } else { 0.0 };
+    let pixels = grid
+        .iter()
+        .map(|&v| {
+            if v == f64::NEG_INFINITY {
+                Color32::TRANSPARENT
+            } else {
+                heat(((v - bottom) / (peak - bottom).max(1e-30)) as f32)
+            }
+        })
+        .collect();
+    Some((ColorImage::new([cols, rows], pixels), (f0, f1), peak))
+}
+
+/// What the pane shows
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+pub enum SpectrumMode {
+    /// The spectrum in force at the cursor
+    #[default]
+    AtCursor,
+    /// The events of the active viewport
+    Waterfall,
+}
+
+impl SpectrumMode {
+    #[must_use]
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "cursor" | "at_cursor" => Some(SpectrumMode::AtCursor),
+            "waterfall" => Some(SpectrumMode::Waterfall),
+            _ => None,
+        }
+    }
+}
+
+struct CachedHistory {
+    generation: u64,
+    end: Option<BigUint>,
+    history: Arc<SpectrumHistory>,
+}
+
+#[derive(PartialEq, Clone)]
+struct WaterfallKey {
+    scope: ScopeRef,
+    generation: u64,
+    end: Option<BigUint>,
+    span: (u64, u64),
+    rows: usize,
+    max_cols: usize,
+    order: LineOrder,
+    scale: PowerScale,
+    range: u32,
+}
+
+/// The spectrum pane
+#[derive(Default)]
+pub struct SpectrumPane {
+    pub open: bool,
+    /// The spectra shown, in the order they were added
+    pub shown: Vec<ScopeRef>,
+    pub mode: SpectrumMode,
+    pub scale: PowerScale,
+    pub order: LineOrder,
+    /// Each set of lines (polarisation) on its own instead of their sum
+    pub split: bool,
+    /// The span of the colours of the waterfall and the floor of the stems
+    /// below the peak, dB
+    pub range_db: f32,
+    /// The spectrum the waterfall is of (index into `shown`)
+    pub waterfall_of: usize,
+    /// The size of the waterfall's plot area when last drawn, points
+    waterfall_px: Option<egui::Vec2>,
+    histories: HashMap<ScopeRef, CachedHistory>,
+    texture: Option<(WaterfallKey, TextureHandle, (f64, f64), f64)>,
+}
+
+impl SpectrumPane {
+    #[must_use]
+    pub fn new() -> Self {
+        SpectrumPane {
+            range_db: 80.0,
+            ..Default::default()
+        }
+    }
+
+    pub fn add(&mut self, scope: ScopeRef) {
+        if !self.shown.contains(&scope) {
+            self.shown.push(scope);
+        }
+        self.open = true;
+    }
+
+    pub fn remove(&mut self, scope: &ScopeRef) {
+        self.shown.retain(|s| s != scope);
+        self.histories.remove(scope);
+        if self.waterfall_of >= self.shown.len() {
+            self.waterfall_of = 0;
+        }
+    }
+
+    /// The history of `record`, built when out of date; `Err` with the
+    /// variables to load while any is not loaded
+    fn history(
+        &mut self,
+        waves: &WaveData,
+        record: &SpectrumRecord,
+    ) -> Result<Arc<SpectrumHistory>, Vec<VariableRef>> {
+        let Some(wc) = waves.inner.as_waves() else {
+            return Err(vec![]);
+        };
+        let end = wc.max_timestamp();
+        if let Some(c) = self.histories.get(&record.scope)
+            && c.generation == waves.cache_generation
+            && c.end == end
+        {
+            return Ok(c.history.clone());
+        }
+        match SpectrumHistory::build(wc, record) {
+            Some(history) => {
+                let history = Arc::new(history);
+                self.histories.insert(
+                    record.scope.clone(),
+                    CachedHistory {
+                        generation: waves.cache_generation,
+                        end,
+                        history: history.clone(),
+                    },
+                );
+                Ok(history)
+            }
+            None => Err(record
+                .variables()
+                .into_iter()
+                .filter(|v| {
+                    wc.signal_id(v)
+                        .map(|id| !wc.is_signal_loaded(&id))
+                        .unwrap_or(false)
+                })
+                .collect()),
+        }
+    }
+}
+
+const COLORS: [Color32; 6] = [
+    Color32::from_rgb(0x4e, 0x9a, 0xe6),
+    Color32::from_rgb(0xe6, 0x7e, 0x22),
+    Color32::from_rgb(0x2e, 0xcc, 0x71),
+    Color32::from_rgb(0xe7, 0x4c, 0x3c),
+    Color32::from_rgb(0x9b, 0x59, 0xb6),
+    Color32::from_rgb(0xf1, 0xc4, 0x0f),
+];
+
+impl SystemState {
+    /// The spectrum pane, at the bottom of the window
+    pub(crate) fn add_spectrum_panel(&mut self, ui: &mut Ui, msgs: &mut Vec<Message>) {
+        if !self.spectrum.open {
+            return;
+        }
+        egui::Panel::bottom("spectrum")
+            .resizable(true)
+            .default_size(280.0)
+            .show(ui, |ui| {
+                self.draw_spectrum_pane(ui, msgs);
+                // the rest: the pane keeps its size while it has little to show
+                ui.allocate_space(ui.available_size());
+            });
+    }
+
+    fn draw_spectrum_pane(&mut self, ui: &mut Ui, msgs: &mut Vec<Message>) {
+        let Some(waves) = &self.user.waves else {
+            ui.label("No waveform loaded");
+            return;
+        };
+        let Some(wc) = waves.inner.as_waves() else {
+            ui.label("Spectra need a waveform file");
+            return;
+        };
+        let formatter = TimeFormatter::new(
+            &wc.metadata().timescale,
+            &TimeUnit::Auto,
+            &self.get_time_format(),
+        );
+        // one tick of the time table, s
+        let timescale = wc.metadata().timescale;
+        let tick = f64::from(timescale.multiplier.unwrap_or(1))
+            * 10f64.powi(i32::from(timescale.unit.exponent()));
+        let pane = &mut self.spectrum;
+
+        // the controls
+        let mut add = None;
+        ui.horizontal(|ui| {
+            ui.strong("Spectrum");
+            ui.selectable_value(&mut pane.mode, SpectrumMode::AtCursor, "At cursor");
+            ui.selectable_value(&mut pane.mode, SpectrumMode::Waterfall, "Waterfall");
+            ui.separator();
+            egui::ComboBox::from_id_salt("spectrum scale")
+                .selected_text(pane.scale.unit())
+                .show_ui(ui, |ui| {
+                    for s in [PowerScale::Dbm, PowerScale::Db, PowerScale::Magnitude] {
+                        ui.selectable_value(&mut pane.scale, s, s.unit());
+                    }
+                });
+            egui::ComboBox::from_id_salt("spectrum order")
+                .selected_text(match pane.order {
+                    LineOrder::Fft => "FFT order",
+                    LineOrder::Natural => "natural order",
+                })
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut pane.order, LineOrder::Fft, "FFT order")
+                        .on_hover_text("the upper half of the lines are below the carrier");
+                    ui.selectable_value(&mut pane.order, LineOrder::Natural, "natural order")
+                        .on_hover_text("line k at the carrier + k spacings");
+                });
+            if pane.mode == SpectrumMode::AtCursor {
+                ui.checkbox(&mut pane.split, "each set")
+                    .on_hover_text("each array of lines (polarisation) on its own");
+            }
+            if pane.scale.is_log() {
+                ui.add(
+                    egui::DragValue::new(&mut pane.range_db)
+                        .range(10.0..=200.0)
+                        .suffix(" dB")
+                        .speed(1.0),
+                )
+                .on_hover_text("the range shown below the peak");
+            }
+            ui.separator();
+            ui.menu_button("Add…", |ui| {
+                let found = find_spectra(wc, 500);
+                if found.is_empty() {
+                    ui.label("No spectra in this design");
+                }
+                for record in found {
+                    if pane.shown.contains(&record.scope) {
+                        continue;
+                    }
+                    if ui
+                        .button(record.scope.to_string())
+                        .on_hover_text(format!(
+                            "{} lines × {} ({})",
+                            record.lines(),
+                            record.sets.len(),
+                            record
+                                .sets
+                                .iter()
+                                .map(|s| s.name.as_str())
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        ))
+                        .clicked()
+                    {
+                        add = Some(record.scope.clone());
+                        ui.close();
+                    }
+                }
+            });
+            if ui.button("Close").clicked() {
+                msgs.push(Message::SpectrumClose);
+            }
+        });
+        if let Some(scope) = add {
+            pane.add(scope);
+        }
+
+        // the spectra shown
+        let records: Vec<SpectrumRecord> = pane
+            .shown
+            .iter()
+            .filter_map(|s| spectrum_of(wc, s))
+            .collect();
+        if records.is_empty() {
+            ui.label(
+                "No spectrum shown: add one (Add…, or right-click its record in the hierarchy)",
+            );
+            return;
+        }
+        let mut to_load = vec![];
+        let mut histories = vec![];
+        for record in &records {
+            match pane.history(waves, record) {
+                Ok(h) => histories.push(Some(h)),
+                Err(vars) => {
+                    to_load.extend(vars);
+                    histories.push(None);
+                }
+            }
+        }
+        if !to_load.is_empty() {
+            msgs.push(Message::LoadVariables(to_load));
+        }
+        let mut remove = None;
+        let cursor = waves.cursor.as_ref().and_then(BigInt::to_u64);
+        ui.horizontal_wrapped(|ui| {
+            for (i, (record, h)) in records.iter().zip(&histories).enumerate() {
+                let color = COLORS[i % COLORS.len()];
+                if ui.small_button("×").on_hover_text("remove").clicked() {
+                    remove = Some(record.scope.clone());
+                }
+                let text = match (h, cursor) {
+                    (None, _) => "loading…".to_string(),
+                    (Some(_), None) => "place the cursor".to_string(),
+                    (Some(h), Some(t)) => match h.event_at(t) {
+                        None => "no event yet".to_string(),
+                        Some(e) if h.silent(e) => format!(
+                            "nothing on the net (event at {})",
+                            fmt_seconds(h.times[e] as f64 * tick)
+                        ),
+                        Some(e) => format!(
+                            "event at {}: carrier {}, {} lines of {}, {:.1} {}",
+                            fmt_seconds(h.times[e] as f64 * tick),
+                            fmt_hz(h.freq[e]),
+                            h.n,
+                            fmt_hz(h.df[e]),
+                            pane.scale.of(h.total_power(e)),
+                            pane.scale.unit()
+                        ),
+                    },
+                };
+                ui.colored_label(color, record.short_name())
+                    .on_hover_text(record.scope.to_string());
+                ui.label(text);
+                ui.add_space(12.0);
+            }
+        });
+        if let Some(scope) = remove {
+            pane.remove(&scope);
+        }
+
+        match pane.mode {
+            SpectrumMode::AtCursor => {
+                let floor_of = |peak: f64| {
+                    if pane.scale.is_log() {
+                        peak - f64::from(pane.range_db)
+                    } else {
+                        0.0
+                    }
+                };
+                let mut series = vec![];
+                let mut peak = f64::NEG_INFINITY;
+                if let Some(t) = cursor {
+                    for (i, (record, h)) in records.iter().zip(&histories).enumerate() {
+                        let Some(h) = h else { continue };
+                        let Some(e) = h.event_at(t).filter(|&e| !h.silent(e)) else {
+                            continue;
+                        };
+                        let sets: Vec<Option<usize>> = if pane.split && h.set_names.len() > 1 {
+                            (0..h.set_names.len()).map(Some).collect()
+                        } else {
+                            vec![None]
+                        };
+                        for (j, set) in sets.into_iter().enumerate() {
+                            let mut points: Vec<[f64; 2]> = (0..h.n)
+                                .map(|k| {
+                                    [
+                                        h.line_freq(e, k, pane.order),
+                                        pane.scale.of(h.line_power(e, set, k)),
+                                    ]
+                                })
+                                .filter(|p| p[1].is_finite())
+                                .collect();
+                            points.sort_by(|a, b| a[0].total_cmp(&b[0]));
+                            peak = points.iter().fold(peak, |m, p| m.max(p[1]));
+                            let name = match set {
+                                Some(s) => format!("{}.{}", record.short_name(), h.set_names[s]),
+                                None => record.short_name(),
+                            };
+                            let color = COLORS[(i + j * records.len()) % COLORS.len()];
+                            series.push((name, color, points));
+                        }
+                    }
+                }
+                let floor = floor_of(peak);
+                let unit = pane.scale.unit();
+                Plot::new("spectrum at cursor")
+                    .legend(Legend::default())
+                    .x_axis_formatter(|mark, _| fmt_hz(mark.value))
+                    .y_axis_formatter(move |mark, _| format!("{:.0} {unit}", mark.value))
+                    .label_formatter(move |pos| match pos {
+                        HoverPosition::NearDataPoint {
+                            plot_name,
+                            position,
+                            ..
+                        } => Some(format!(
+                            "{plot_name}\n{}\n{:.2} {unit}",
+                            fmt_hz(position.x),
+                            position.y
+                        )),
+                        HoverPosition::Elsewhere { position } => Some(fmt_hz(position.x)),
+                    })
+                    .include_y(if peak.is_finite() { floor } else { 0.0 })
+                    .show(ui, |plot_ui| {
+                        for (name, color, points) in series {
+                            let points: Vec<[f64; 2]> = points
+                                .into_iter()
+                                .map(|p| [p[0], p[1].max(floor)])
+                                .collect();
+                            plot_ui.points(
+                                Points::new(name.clone(), PlotPoints::from(points.clone()))
+                                    .color(color)
+                                    .radius(2.5)
+                                    .stems(floor as f32),
+                            );
+                            plot_ui.line(
+                                Line::new(name, PlotPoints::from(points))
+                                    .color(color.gamma_multiply(0.35))
+                                    .width(1.0),
+                            );
+                        }
+                    });
+            }
+            SpectrumMode::Waterfall => {
+                if pane.waterfall_of >= records.len() {
+                    pane.waterfall_of = 0;
+                }
+                if records.len() > 1 {
+                    ui.horizontal(|ui| {
+                        ui.label("Waterfall of");
+                        for (i, record) in records.iter().enumerate() {
+                            ui.selectable_value(&mut pane.waterfall_of, i, record.short_name());
+                        }
+                    });
+                }
+                let Some(h) = histories[pane.waterfall_of].clone() else {
+                    ui.label("loading…");
+                    return;
+                };
+                let viewport = waves.viewports[waves.last_active_viewport_idx];
+                let range = waves.time_range();
+                let t0 = viewport.left_edge_time(range).max(BigInt::ZERO);
+                let t1 = viewport.right_edge_time(range).max(BigInt::ZERO);
+                let (t0, t1) = (t0.to_u64().unwrap_or(0), t1.to_u64().unwrap_or(u64::MAX));
+                // a row and a column per pixel at most, each the most of what is in it: the
+                // texture is never scaled down (which would drop rows, short bursts with them)
+                // (the plot's area of the frame before: the image fills it)
+                let px =
+                    pane.waterfall_px.unwrap_or(ui.available_size()) * ui.ctx().pixels_per_point();
+                let rows = (px.y as usize).clamp(16, 4096);
+                let max_cols = (px.x as usize).clamp(16, 4096);
+                let key = WaterfallKey {
+                    scope: records[pane.waterfall_of].scope.clone(),
+                    generation: waves.cache_generation,
+                    end: wc.max_timestamp(),
+                    span: (t0, t1),
+                    rows,
+                    max_cols,
+                    order: pane.order,
+                    scale: pane.scale,
+                    range: pane.range_db as u32,
+                };
+                if pane.texture.as_ref().is_none_or(|(k, ..)| *k != key) {
+                    pane.texture = waterfall_image(
+                        &h,
+                        (t0, t1),
+                        rows,
+                        pane.order,
+                        pane.scale,
+                        f64::from(pane.range_db),
+                        max_cols,
+                    )
+                    .map(|(image, span, peak)| {
+                        // the lines sharp; were it scaled down after all, rows are blended,
+                        // not dropped
+                        let options = TextureOptions {
+                            magnification: egui::TextureFilter::Nearest,
+                            minification: egui::TextureFilter::Linear,
+                            ..TextureOptions::NEAREST
+                        };
+                        let texture = ui.ctx().load_texture("spectrum waterfall", image, options);
+                        (key.clone(), texture, span, peak)
+                    });
+                }
+                let Some((_, texture, (f0, f1), peak)) = &pane.texture else {
+                    ui.label("No signal in the visible time range");
+                    return;
+                };
+                // time down: y = -t
+                let center = PlotPoint::new((f0 + f1) / 2.0, -((t0 as f64 + t1 as f64) / 2.0));
+                let size = egui::vec2((f1 - f0) as f32, (t1 - t0) as f32);
+                let fmt = formatter;
+                let unit = pane.scale.unit();
+                ui.label(format!(
+                    "peak {peak:.1} {unit} in the visible time range; a click moves the cursor to the event there"
+                ));
+                let response = Plot::new("spectrum waterfall")
+                    .x_axis_formatter(|mark, _| fmt_hz(mark.value))
+                    .y_axis_formatter(move |mark, _| {
+                        fmt.format(&BigInt::from((-mark.value).max(0.0) as u64))
+                    })
+                    .label_formatter(|pos| match pos {
+                        HoverPosition::NearDataPoint { position, .. }
+                        | HoverPosition::Elsewhere { position } => Some(fmt_hz(position.x)),
+                    })
+                    .include_y(-(t0 as f64))
+                    .include_y(-(t1 as f64))
+                    // the image fills the plot: a pixel of it to a pixel of the screen
+                    .set_margin_fraction(egui::Vec2::ZERO)
+                    .show(ui, |plot_ui| {
+                        plot_ui.image(PlotImage::new("waterfall", texture.id(), center, size));
+                        if let Some(t) = cursor {
+                            plot_ui.hline(HLine::new("cursor", -(t as f64)).color(Color32::WHITE));
+                        }
+                        plot_ui.pointer_coordinate()
+                    });
+                pane.waterfall_px = Some(response.transform.frame().size());
+                if response.response.clicked()
+                    && let Some(p) = response.inner
+                    && let Some(e) = h.event_at((-p.y).max(0.0) as u64)
+                {
+                    msgs.push(Message::CursorSet(BigInt::from(h.times[e])));
+                }
+            }
+        }
+    }
+}

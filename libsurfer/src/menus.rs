@@ -321,6 +321,15 @@ impl SystemState {
             )
             .add_closing_menu(msgs, ui);
             b(
+                "Toggle spectrum pane",
+                if self.spectrum.open {
+                    Message::SpectrumClose
+                } else {
+                    Message::SpectrumAdd(None)
+                },
+            )
+            .add_closing_menu(msgs, ui);
+            b(
                 "Toggle statusbar",
                 Message::SetStatusbarVisible(!self.show_statusbar()),
             )

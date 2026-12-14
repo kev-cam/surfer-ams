@@ -1,0 +1,355 @@
+//! Spectra (`spectrum`): records recognised by their shape, what they hold
+//! at each event, and the waterfall of a time range.  The fixture is built in
+//! memory: a record `top.pin` with a carrier, a line spacing, a sequence
+//! number and two sets of four lines (`h`, `v`), next to records that look
+//! like one but are not.
+use std::sync::Arc;
+
+use ecolor::Color32;
+use wellen::{
+    Encoder, HierarchyBuilder, ScopeType, SignalEncoding, SignalRef, Timescale, TimescaleUnit,
+    VarDirection, VarType,
+};
+
+use crate::spectrum::{
+    LineOrder, PowerScale, SpectrumHistory, find_spectra, fmt_hz, fmt_seconds, heat, spectrum_of,
+    waterfall_image,
+};
+use crate::wave_container::{ScopeRef, ScopeRefExt, VariableRef, VariableRefExt, WaveContainer};
+use crate::wellen::{BodyResult, LoadSignalPayload, LoadSignalsResult, WellenContainer};
+
+/// The value of one signal at one time
+enum V {
+    Real(f64),
+    Bits(u32),
+}
+
+/// What the fixture writes: (time in ns, signal name, value)
+type Change = (u64, &'static str, V);
+
+/// The fixture's signals, by full name below `top`
+struct Fixture {
+    waves: WaveContainer,
+}
+
+const LINES: usize = 4;
+
+/// top.pin: freq, df, seq, h[0..4].{i,q}, v[0..4].{i,q}
+/// top.cfg: freq only (no df, no lines)
+/// top.gap: freq, df and h[0], h[2] (h[1] missing)
+fn build(changes: &[Change], end: u64) -> Fixture {
+    let mut b = HierarchyBuilder::new(Timescale::new(1, TimescaleUnit::NanoSeconds), None, None);
+    let mut names: Vec<(String, SignalRef, SignalEncoding)> = vec![];
+    let mut add = |b: &mut HierarchyBuilder, path: String, name: &str, enc: SignalEncoding| {
+        let id = b.new_signal(enc);
+        let vt = if enc == SignalEncoding::Real {
+            VarType::Real
+        } else {
+            VarType::Integer
+        };
+        b.add_var(name, vt, VarDirection::Unknown, None, None, None, id);
+        names.push((format!("{path}.{name}"), id, enc));
+    };
+    b.push_scope("top", ScopeType::Module, None);
+    b.push_scope("pin", ScopeType::VhdlRecord, None);
+    for set in ["h", "v"] {
+        for k in 0..LINES {
+            let scope = format!("{set}[{k}]");
+            b.push_scope(&scope, ScopeType::VhdlRecord, None);
+            add(&mut b, format!("pin.{scope}"), "i", SignalEncoding::Real);
+            add(&mut b, format!("pin.{scope}"), "q", SignalEncoding::Real);
+            b.pop_scope();
+        }
+    }
+    add(&mut b, "pin".into(), "freq", SignalEncoding::Real);
+    add(&mut b, "pin".into(), "df", SignalEncoding::Real);
+    add(
+        &mut b,
+        "pin".into(),
+        "seq",
+        SignalEncoding::BitVector(32.try_into().unwrap()),
+    );
+    b.pop_scope();
+    b.push_scope("cfg", ScopeType::VhdlRecord, None);
+    add(&mut b, "cfg".into(), "freq", SignalEncoding::Real);
+    b.pop_scope();
+    b.push_scope("gap", ScopeType::VhdlRecord, None);
+    add(&mut b, "gap".into(), "freq", SignalEncoding::Real);
+    add(&mut b, "gap".into(), "df", SignalEncoding::Real);
+    for k in [0, 2] {
+        let scope = format!("h[{k}]");
+        b.push_scope(&scope, ScopeType::VhdlRecord, None);
+        add(&mut b, format!("gap.{scope}"), "i", SignalEncoding::Real);
+        add(&mut b, format!("gap.{scope}"), "q", SignalEncoding::Real);
+        b.pop_scope();
+    }
+    b.pop_scope();
+    b.pop_scope();
+    let hierarchy = b.finish();
+
+    let mut e = Encoder::new(&hierarchy);
+    let mut now = None;
+    for (t, name, v) in changes {
+        if now != Some(*t) {
+            e.time_change(*t);
+            now = Some(*t);
+        }
+        let (_, id, _) = names
+            .iter()
+            .find(|(n, ..)| n == name)
+            .unwrap_or_else(|| panic!("no signal {name}"));
+        match v {
+            V::Real(x) => e.real_change(*id, *x).unwrap(),
+            V::Bits(x) => e.vcd_value_change(*id, format!("b{x:b}").as_bytes()),
+        }
+    }
+    e.time_change(end);
+    let (source, time_table) = e.finish();
+    let mut container = WellenContainer::new(Arc::new(hierarchy), None, None);
+    assert!(
+        container
+            .add_body(BodyResult::Local(wellen::viewers::BodyResult {
+                source,
+                time_table
+            }))
+            .unwrap()
+            .is_none()
+    );
+    Fixture {
+        waves: WaveContainer::Wellen(Box::new(container)),
+    }
+}
+
+fn load(waves: &mut WaveContainer, vars: &[VariableRef]) {
+    let mut cmd = waves.load_variables(vars.iter()).unwrap();
+    while let Some(c) = cmd {
+        let (signals, from_unique_id, payload) = c.destruct();
+        let LoadSignalPayload::Local(mut source, hierarchy) = payload else {
+            panic!("a local container")
+        };
+        let loaded = source.load_signals(&signals, &hierarchy, false);
+        let res = LoadSignalsResult::local(source, loaded, from_unique_id);
+        cmd = waves.on_signals_loaded(res).unwrap().0;
+    }
+}
+
+fn scope(s: &str) -> ScopeRef {
+    ScopeRef::from_hierarchy_string(s)
+}
+
+/// Line k of h: (k + 1, 0); of v: (0, 1).  Power of line k: (k + 1)² + 1.
+fn lines_at(t: u64) -> Vec<Change> {
+    const H: [(&str, &str); LINES] = [
+        ("pin.h[0].i", "pin.h[0].q"),
+        ("pin.h[1].i", "pin.h[1].q"),
+        ("pin.h[2].i", "pin.h[2].q"),
+        ("pin.h[3].i", "pin.h[3].q"),
+    ];
+    const W: [(&str, &str); LINES] = [
+        ("pin.v[0].i", "pin.v[0].q"),
+        ("pin.v[1].i", "pin.v[1].q"),
+        ("pin.v[2].i", "pin.v[2].q"),
+        ("pin.v[3].i", "pin.v[3].q"),
+    ];
+    let mut c = vec![];
+    for k in 0..LINES {
+        c.push((t, H[k].0, V::Real((k + 1) as f64)));
+        c.push((t, H[k].1, V::Real(0.0)));
+        c.push((t, W[k].0, V::Real(0.0)));
+        c.push((t, W[k].1, V::Real(1.0)));
+    }
+    c
+}
+
+/// seq 0 at 0 (never written); at 10 ns a spectrum on 100 Hz, 10 Hz apart;
+/// at 20 ns nothing on the net; at 30 ns the same lines on 200 Hz with
+/// h[0] = (0, 2); the run ends at 40 ns
+fn fixture() -> Fixture {
+    let mut c: Vec<Change> = vec![
+        (0, "pin.seq", V::Bits(0)),
+        (0, "pin.freq", V::Real(0.0)),
+        (0, "pin.df", V::Real(0.0)),
+        (0, "cfg.freq", V::Real(1.0)),
+    ];
+    c.extend(lines_at(10));
+    c.extend([
+        (10, "pin.seq", V::Bits(1)),
+        (10, "pin.freq", V::Real(100.0)),
+        (10, "pin.df", V::Real(10.0)),
+        (20, "pin.seq", V::Bits(2)),
+        (20, "pin.freq", V::Real(-1.0)),
+        (30, "pin.seq", V::Bits(3)),
+        (30, "pin.freq", V::Real(200.0)),
+        (30, "pin.h[0].i", V::Real(0.0)),
+        (30, "pin.h[0].q", V::Real(2.0)),
+    ]);
+    c.sort_by_key(|(t, ..)| *t);
+    build(&c, 40)
+}
+
+fn loaded_history(f: &mut Fixture) -> SpectrumHistory {
+    let record = spectrum_of(&f.waves, &scope("top.pin")).unwrap();
+    assert!(
+        SpectrumHistory::build(&f.waves, &record).is_none(),
+        "nothing loaded yet"
+    );
+    load(&mut f.waves, &record.variables());
+    SpectrumHistory::build(&f.waves, &record).unwrap()
+}
+
+#[test]
+fn a_record_is_a_spectrum_by_its_shape() {
+    let f = fixture();
+    let record = spectrum_of(&f.waves, &scope("top.pin")).expect("top.pin");
+    assert_eq!(record.lines(), LINES);
+    let sets: Vec<&str> = record.sets.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(sets, ["h", "v"]);
+    assert_eq!(record.freq.name, "freq");
+    assert_eq!(record.df.name, "df");
+    assert_eq!(record.seq.as_ref().map(|v| v.name.as_str()), Some("seq"));
+    let (re, im) = &record.sets[1].lines[2];
+    assert_eq!(re.full_path_string(), "top.pin.v[2].i");
+    assert_eq!(im.full_path_string(), "top.pin.v[2].q");
+    // 3 + 2 × 4 × 2
+    assert_eq!(record.variables().len(), 19);
+    assert_eq!(record.short_name(), "top.pin");
+
+    // no df and no lines; a hole in the lines; a line is not a spectrum
+    assert!(spectrum_of(&f.waves, &scope("top.cfg")).is_none());
+    assert!(spectrum_of(&f.waves, &scope("top.gap")).is_none());
+    assert!(spectrum_of(&f.waves, &scope("top.pin.h[0]")).is_none());
+
+    let found: Vec<String> = find_spectra(&f.waves, 100)
+        .iter()
+        .map(|r| r.scope.to_string())
+        .collect();
+    assert_eq!(found, ["top.pin"]);
+    assert!(find_spectra(&f.waves, 0).is_empty());
+}
+
+#[test]
+fn what_the_record_holds_at_each_event() {
+    let mut f = fixture();
+    let h = loaded_history(&mut f);
+    assert_eq!(h.n, LINES);
+    assert_eq!(h.set_names, ["h", "v"]);
+    assert_eq!(h.times, [0, 10, 20, 30]);
+
+    // before the first event, and seq = 0: nothing
+    assert_eq!(h.event_at(0), Some(0));
+    assert!(h.silent(0));
+    // the spectrum on 100 Hz
+    let e = h.event_at(15).unwrap();
+    assert_eq!(e, 1);
+    assert!(!h.silent(e));
+    let freqs: Vec<f64> = (0..LINES)
+        .map(|k| h.line_freq(e, k, LineOrder::Fft))
+        .collect();
+    assert_eq!(freqs, [100.0, 110.0, 80.0, 90.0]);
+    let freqs: Vec<f64> = (0..LINES)
+        .map(|k| h.line_freq(e, k, LineOrder::Natural))
+        .collect();
+    assert_eq!(freqs, [100.0, 110.0, 120.0, 130.0]);
+    assert_eq!(h.line_power(e, Some(0), 2), 9.0);
+    assert_eq!(h.line_power(e, Some(1), 2), 1.0);
+    assert_eq!(h.line_power(e, None, 2), 10.0);
+    assert_eq!(h.total_power(e), 2.0 + 5.0 + 10.0 + 17.0);
+    // a carrier below 0: nothing on the net
+    assert!(h.silent(h.event_at(25).unwrap()));
+    // on 200 Hz, h[0] changed, the rest as they were
+    let e = h.event_at(1000).unwrap();
+    assert_eq!(e, 3);
+    assert_eq!(h.line_freq(e, 0, LineOrder::Fft), 200.0);
+    assert_eq!(h.line_power(e, None, 0), 4.0 + 1.0);
+    assert_eq!(h.line_power(e, None, 3), 17.0);
+
+    assert_eq!(h.events_in(10, 30), 1..4);
+    assert_eq!(h.events_in(11, 29), 2..3);
+    assert_eq!(h.events_in(31, 39), 4..4);
+}
+
+#[test]
+fn the_waterfall_has_a_row_per_slice_of_time() {
+    let mut f = fixture();
+    let h = loaded_history(&mut f);
+    let (image, (f0, f1), peak) =
+        waterfall_image(&h, (0, 40), 4, LineOrder::Fft, PowerScale::Dbm, 80.0, 1000).unwrap();
+    // lines from 80 to 210 Hz, 10 Hz apart, and half a spacing round them
+    assert_eq!((f0, f1), (75.0, 215.0));
+    assert_eq!(image.size, [14, 4]);
+    // 17 W
+    assert!(
+        (peak - 10.0 * (17.0f64 / 1e-3).log10()).abs() < 1e-9,
+        "{peak}"
+    );
+    let lit = |row: usize| {
+        (0..14)
+            .filter(|&c| image.pixels[row * 14 + c] != Color32::TRANSPARENT)
+            .collect::<Vec<_>>()
+    };
+    // 0..10: not written; 10..20: 80..110 Hz; 20..30: silent; 30..40: 180..210 Hz
+    assert!(lit(0).is_empty());
+    assert_eq!(lit(1), [0, 1, 2, 3]);
+    assert!(lit(2).is_empty());
+    assert_eq!(lit(3), [10, 11, 12, 13]);
+    // the peak is the brightest: line 3 (17 W), at 90 Hz in FFT order
+    assert_eq!(image.pixels[14 + 1], heat(1.0));
+    assert_ne!(image.pixels[14 + 3], heat(1.0));
+
+    // two rows per event, and a row per 40 ns: the most of what is in it
+    let (image, ..) =
+        waterfall_image(&h, (0, 40), 8, LineOrder::Fft, PowerScale::Dbm, 80.0, 1000).unwrap();
+    assert_eq!(image.size, [14, 8]);
+    let lit_rows: Vec<usize> = (0..8)
+        .filter(|&r| (0..14).any(|c| image.pixels[r * 14 + c] != Color32::TRANSPARENT))
+        .collect();
+    // 10..20 ns and 30..40 ns, all of each: an event is in force up to the next
+    assert_eq!(lit_rows, [2, 3, 6, 7]);
+    // 3 rows over 0..40: 10..20 ns is in rows 0 and 1, 30..40 ns in row 2
+    let (image, ..) =
+        waterfall_image(&h, (0, 40), 3, LineOrder::Fft, PowerScale::Dbm, 80.0, 1000).unwrap();
+    let lit_rows: Vec<usize> = (0..3)
+        .filter(|&r| (0..14).any(|c| image.pixels[r * 14 + c] != Color32::TRANSPARENT))
+        .collect();
+    assert_eq!(lit_rows, [0, 1, 2]);
+    let (image, ..) =
+        waterfall_image(&h, (0, 40), 1, LineOrder::Fft, PowerScale::Dbm, 80.0, 1000).unwrap();
+    let lit: Vec<usize> = (0..14)
+        .filter(|&c| image.pixels[c] != Color32::TRANSPARENT)
+        .collect();
+    assert_eq!(lit, [0, 1, 2, 3, 10, 11, 12, 13]);
+
+    // nothing on the net in 20..30
+    assert!(
+        waterfall_image(&h, (21, 29), 4, LineOrder::Fft, PowerScale::Dbm, 80.0, 1000).is_none()
+    );
+    // in force from before the range
+    assert!(
+        waterfall_image(&h, (12, 18), 4, LineOrder::Fft, PowerScale::Dbm, 80.0, 1000).is_some()
+    );
+}
+
+#[test]
+fn scales_orders_and_labels() {
+    assert!((PowerScale::Dbm.of(1e-3) - 0.0).abs() < 1e-12);
+    assert!((PowerScale::Dbm.of(1.0) - 30.0).abs() < 1e-12);
+    assert!((PowerScale::Db.of(100.0) - 20.0).abs() < 1e-12);
+    assert_eq!(PowerScale::Magnitude.of(9.0), 3.0);
+    assert!(PowerScale::Dbm.of(0.0).is_finite());
+    assert_eq!(LineOrder::Fft.offset(0, 64), 0);
+    assert_eq!(LineOrder::Fft.offset(31, 64), 31);
+    assert_eq!(LineOrder::Fft.offset(32, 64), -32);
+    assert_eq!(LineOrder::Fft.offset(63, 64), -1);
+    assert_eq!(LineOrder::Natural.offset(63, 64), 63);
+    assert_eq!(LineOrder::Fft.offset(0, 1), 0);
+    assert_eq!(fmt_hz(2.402e9), "2.402 GHz");
+    assert_eq!(fmt_hz(500e3), "500 kHz");
+    assert_eq!(fmt_hz(-250e3), "-250 kHz");
+    assert_eq!(fmt_hz(12.0), "12 Hz");
+    assert_eq!(fmt_seconds(298.421517357e-6), "298.4215 µs");
+    assert_eq!(fmt_seconds(0.0), "0 s");
+    assert_eq!(fmt_seconds(2e-6), "2 µs");
+    assert_eq!(fmt_seconds(1.5), "1.5 s");
+    assert_eq!(heat(0.0), Color32::from_rgb(68, 1, 84));
+    assert_eq!(heat(1.0), Color32::from_rgb(253, 231, 37));
+}

@@ -371,6 +371,10 @@ pub(crate) fn get_parser(state: &SystemState) -> Command<Message> {
             "frame_buffer_set_width",
             "frame_buffer_set_range",
             "memory_viewer_open",
+            "spectrum_add",
+            "spectrum_remove",
+            "spectrum_mode",
+            "spectrum_close",
             "pause_simulation",
             "unpause_simulation",
             "undo",
@@ -1138,6 +1142,30 @@ pub(crate) fn get_parser(state: &SystemState) -> Command<Message> {
                         }))
                     }),
                 ),
+                "spectrum_add" => single_word(
+                    scopes.clone(),
+                    Box::new(|word| {
+                        Some(Command::Terminal(Message::SpectrumAdd(Some(
+                            ScopeRef::from_hierarchy_string(word),
+                        ))))
+                    }),
+                ),
+                "spectrum_remove" => single_word(
+                    scopes.clone(),
+                    Box::new(|word| {
+                        Some(Command::Terminal(Message::SpectrumRemove(
+                            ScopeRef::from_hierarchy_string(word),
+                        )))
+                    }),
+                ),
+                "spectrum_mode" => single_word(
+                    vec!["cursor".to_string(), "waterfall".to_string()],
+                    Box::new(|word| {
+                        crate::spectrum::SpectrumMode::parse(word)
+                            .map(|mode| Command::Terminal(Message::SpectrumSetMode(mode)))
+                    }),
+                ),
+                "spectrum_close" => Some(Command::Terminal(Message::SpectrumClose)),
                 "dump_tree" => Some(Command::Terminal(Message::DumpTree)),
                 "group_marked" => optional_single_word(
                     vec![],

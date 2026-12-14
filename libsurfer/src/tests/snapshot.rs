@@ -3947,8 +3947,8 @@ fn theme_menu_radio_button() {
 
     // Frames 3-6: hover over "Theme" to open the submenu (no click, so the
     // View dropdown stays open).  "Theme" is near the bottom of the View
-    // dropdown at approximately y=365.
-    let theme_pos = Pos2::new(50.0, 365.0);
+    // dropdown at approximately y=411.
+    let theme_pos = Pos2::new(50.0, 411.0);
     for _ in 0..4 {
         backend.run(
             RawInput {
@@ -4398,3 +4398,29 @@ snapshot_ui! {pwl_view_statsim, || {
     use crate::displayed_item::AnalogView::{Logic, StatSim};
     statsim_cdc(&[("q.p0", StatSim), ("d.p0", StatSim), ("clk.p0", StatSim), ("clk.p1", Logic)])
 }}
+
+// The spectrum pane: a record of examples/spectrum.vcd (8 lines in two sets,
+// h 20 dB above v, a tone that moves a line either side of the carrier from
+// one 2 ns event to the next; a packet on 2.402 GHz at 10 ns, one on 2.426
+// GHz at 40 ns), at the cursor: stems in dBm about the carrier
+snapshot_ui_with_file_and_msgs! {spectrum_at_cursor, "examples/spectrum.vcd", [
+    Message::AddVariables(vec![VariableRef::from_hierarchy_string("top.pin.freq")]),
+    Message::SpectrumAdd(Some(ScopeRef::from_strs(&["top", "pin"]))),
+    Message::CursorSet(BigInt::from(13)),
+]}
+
+// ... each set on its own
+snapshot_ui_with_file_and_msgs! {spectrum_at_cursor_each_set, "examples/spectrum.vcd",
+    (|state: &mut SystemState| state.spectrum.split = true), [
+    Message::SpectrumAdd(Some(ScopeRef::from_strs(&["top", "pin"]))),
+    Message::CursorSet(BigInt::from(41)),
+]}
+
+// ... and the waterfall of the whole run: the two packets, the tone moving
+// from event to event, nothing between them
+snapshot_ui_with_file_and_msgs! {spectrum_waterfall, "examples/spectrum.vcd", [
+    Message::AddVariables(vec![VariableRef::from_hierarchy_string("top.pin.freq")]),
+    Message::SpectrumAdd(Some(ScopeRef::from_strs(&["top", "pin"]))),
+    Message::SpectrumSetMode(crate::spectrum::SpectrumMode::Waterfall),
+    Message::CursorSet(BigInt::from(44)),
+]}

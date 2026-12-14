@@ -49,7 +49,7 @@ default = ["performance_plot", "https"]
 accesskit = ["eframe/accesskit", "eframe/web_screen_reader"]
 f128 = ["dep:f128"]
 https = ["reqwest/rustls-no-provider", "dep:rustls"]
-performance_plot = ["dep:egui_plot"]
+performance_plot = []
 python = ["pyo3", "surfer-translation-types/pyo3"]
 # Enable when building the wasm32 target for the VS Code extension.
 # Activates VS Code-specific behaviour (e.g. receiving the file URL via postMessage
@@ -76,7 +76,7 @@ eframe.workspace = true
 egui.workspace = true
 egui-remixicon.workspace = true
 egui_extras.workspace = true
-egui_plot = { workspace = true, optional = true }
+egui_plot.workspace = true
 emath.workspace = true
 enum-iterator.workspace = true
 epaint.workspace = true

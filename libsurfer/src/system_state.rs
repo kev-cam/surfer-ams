@@ -141,6 +141,8 @@ pub struct SystemState {
     pub(crate) frame_buffer_pixel_cache: Option<FrameBufferPixelCache>,
     pub(crate) memory_viewer: MemoryViewerState,
     pub(crate) memory_viewer_cache: Option<MemoryViewerCache>,
+    /// The spectrum pane (`spectrum`)
+    pub(crate) spectrum: crate::spectrum::SpectrumPane,
     // Benchmarking stuff
     /// Invalidate draw commands every frame to make performance comparison easier
     pub(crate) continuous_redraw: bool,
@@ -243,6 +245,7 @@ impl SystemState {
             frame_buffer_array_cache: None,
             frame_buffer_pixel_cache: None,
             memory_viewer: MemoryViewerState::default(),
+            spectrum: crate::spectrum::SpectrumPane::new(),
             memory_viewer_cache: None,
             url_callback: None,
             continuous_redraw: false,

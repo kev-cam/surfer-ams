@@ -311,6 +311,8 @@ impl SystemState {
             self.add_overview_panel(ui, waves, &mut msgs);
         }
 
+        self.add_spectrum_panel(ui, &mut msgs);
+
         if self.show_hierarchy() {
             Panel::left("variable select left panel")
                 .default_size(300.)
