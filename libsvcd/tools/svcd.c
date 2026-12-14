@@ -8,6 +8,7 @@
 #include "svcd_nvc.h"
 #include "svcd_index.h"
 #include "svcd_spice.h"
+#include "svcd_diff.h"
 
 #include <dirent.h>
 #include <errno.h>
@@ -29,6 +30,7 @@ static int usage(void)
             "       svcd export-events STORE [-o FILE] [--reals] [--parts]  (lossless text, exact times)\n"
             "       svcd export-raw STORE [-o FILE]  (the SPICE3 raw file of a SPICE run's store)\n"
             "       svcd eval STORE TIME [GLOB...] [--from-start]  (real variables at TIME, e.g. 15ns)\n"
+            "       svcd diff A B [GLOB...] [options]  (where two runs first differ; svcd diff lists the options)\n"
             "       svcd reindex [--clear] PATH...  (every store under the paths)\n"
             "       svcd find                 (runs, newest first; -n N, default 50)\n"
             "       svcd find RUN             (its slices and segments)\n"
@@ -1617,6 +1619,211 @@ done:
     return rc;
 }
 
+/*----------------------------------------------------------------------
+ * svcd diff A B: the first divergence (svcd_diff.h).  Exit 0: the runs
+ * agree, 1: they differ, 2: trouble (as diff(1)).
+ */
+typedef struct diff_out {
+    const char *a, *b;
+    int quiet;
+    char first_path[512], first_time[64];
+    int have_first;
+} diff_out;
+
+static void diff_hit(void *user, const svcd_diff_hit *h)
+{
+    diff_out *d = (diff_out *)user;
+    char t[64];
+    if (h->what == SVCD_DIFF_VALUE && !d->have_first) {
+        svcd_time_format_exact(&h->t, d->first_time, sizeof d->first_time);
+        snprintf(d->first_path, sizeof d->first_path, "%s", h->path);
+        d->have_first = 1;
+    }
+    if (d->quiet) return;
+    switch (h->what) {
+    case SVCD_DIFF_ONLY_A: printf("only in A: %s\n", h->path); break;
+    case SVCD_DIFF_ONLY_B: printf("only in B: %s\n", h->path); break;
+    case SVCD_DIFF_KIND:
+        printf("kind: %s is %s in A, %s in B\n", h->path, h->a, h->b);
+        break;
+    case SVCD_DIFF_END:
+        svcd_time_format_exact(&h->t, t, sizeof t);
+        printf("%s  (end)  A ends at %s, B at %s\n", t, h->a, h->b);
+        break;
+    default:
+        svcd_time_format_exact(&h->t, t, sizeof t);
+        printf("%s%s  %s  A=%s  B=%s\n", h->estimated ? "~" : "", t, h->path, h->a, h->b);
+    }
+}
+
+typedef struct diff_globs {
+    char **v;
+    int n;
+} diff_globs;
+
+static int diff_want(void *user, const char *path)
+{
+    const diff_globs *g = (const diff_globs *)user;
+    for (int i = 0; i < g->n; ++i)
+        if (sel_match(g->v[i], path)) return 1;
+    return 0;
+}
+
+static int diff_usage(void)
+{
+    fprintf(stderr,
+            "usage: svcd diff A B [GLOB...] [--abstol X] [--reltol X] [--ttol TIME]\n"
+            "                 [--start TIME] [--end TIME] [--map A_PREFIX=B_PREFIX] [--all]\n"
+            "                 [--common] [-q] [--record RUN]\n"
+            "  The first time the runs in stores A and B differ: a signal's value (a real by\n"
+            "  more than abstol + reltol*|value|; ttol: an edge or a ramp moved by up to TIME is\n"
+            "  no difference), or where they end.  GLOBs: the signals compared (default: all).\n"
+            "  --all: the first divergence of every signal.  --common: paths in one store only\n"
+            "  are not a difference.  --map: A's paths under A_PREFIX are B's under B_PREFIX\n"
+            "  (runs of two tops).  -q: no output.  --record RUN: diverge_time and\n"
+            "  diverge_signal of RUN in the index.  Exit 0: no difference, 1: differ, 2: trouble.\n");
+    return 2;
+}
+
+static int diff_time_arg(const char *s, svcd_time *t)
+{
+    if (svcd_time_parse_exact(s, t) == 0) return 0;
+    fprintf(stderr, "svcd: diff: '%s' is not a time (a number and a unit: 10ns, 1.5us, 0)\n", s);
+    return -1;
+}
+
+static int diff_num_arg(const char *opt, const char *s, double *v)
+{
+    char *end;
+    *v = strtod(s, &end);
+    if (end != s && !*end && *v >= 0) return 0;
+    fprintf(stderr, "svcd: diff: %s wants a number >= 0, not '%s'\n", opt, s);
+    return -1;
+}
+
+static int diff_main(int argc, char **argv)
+{
+    svcd_diff_opts o;
+    diff_globs g = {NULL, 0};
+    diff_out d;
+    const char *record = NULL;
+    char err[512] = "";
+    svcd_diff_opts_default(&o);
+    memset(&d, 0, sizeof d);
+    if (argc < 4) return diff_usage();
+    d.a = argv[2];
+    d.b = argv[3];
+    if (!(g.v = (char **)calloc((size_t)argc, sizeof *g.v))) return 2;
+    for (int i = 4; i < argc; ++i) {
+        const char *a = argv[i];
+        const int more = i + 1 < argc;
+        int bad = 0;
+        if (!strcmp(a, "--all")) o.all = 1;
+        else if (!strcmp(a, "--common")) o.common = 1;
+        else if (!strcmp(a, "-q")) d.quiet = 1;
+        else if (!strcmp(a, "--abstol") && more) bad = diff_num_arg(a, argv[++i], &o.abstol);
+        else if (!strcmp(a, "--reltol") && more) bad = diff_num_arg(a, argv[++i], &o.reltol);
+        else if (!strcmp(a, "--ttol") && more) bad = diff_time_arg(argv[++i], &o.ttol);
+        else if (!strcmp(a, "--start") && more) {
+            bad = diff_time_arg(argv[++i], &o.start);
+            o.has_start = 1;
+        } else if (!strcmp(a, "--end") && more) {
+            bad = diff_time_arg(argv[++i], &o.end);
+            o.has_end = 1;
+        } else if (!strcmp(a, "--record") && more) record = argv[++i];
+        else if (!strcmp(a, "--map") && more) {
+            char *eq = strchr(argv[++i], '=');
+            if (!eq || eq == argv[i] || !eq[1]) {
+                fprintf(stderr, "svcd: diff: --map wants A_PREFIX=B_PREFIX, not '%s'\n", argv[i]);
+                bad = -1;
+            } else {
+                *eq = 0;
+                o.map_a = argv[i];
+                o.map_b = eq + 1;
+            }
+        }
+        else if (a[0] == '-' && a[1]) {
+            free(g.v);
+            return diff_usage();
+        } else g.v[g.n++] = argv[i];
+        if (bad) {
+            free(g.v);
+            return 2;
+        }
+    }
+    if (g.n) {
+        o.want = diff_want;
+        o.want_user = &g;
+    }
+    svcd_store *sa = open_store(d.a), *sb = sa ? open_store(d.b) : NULL;
+    if (!sa || !sb) {
+        if (sa) svcd_store_close(sa);
+        free(g.v);
+        return 2;
+    }
+    svcd_diff_stats st;
+    const int n = svcd_diff(sa, sb, &o, diff_hit, &d, &st, err, sizeof err);
+    int rc = n < 0 ? 2 : n > 0 ? 1 : 0;
+    if (n < 0) say(err);
+    else if (!d.quiet) {
+        char through[64];
+        svcd_time_format_exact(&st.through, through, sizeof through);
+        if (d.have_first)
+            printf("open: surfer %s -C 'variable_add %s; cursor_set %s'\n", d.a, d.first_path,
+                   d.first_time);
+        else if (!n)
+            printf("no difference: %llu signal%s compared to %s\n",
+                   (unsigned long long)st.compared, st.compared == 1 ? "" : "s", through);
+        if (!st.compared && g.n)
+            fprintf(stderr, "svcd: diff: no signal of both stores matches the globs given\n");
+        else if (!st.compared && st.names_a && st.names_b && !o.map_a) {
+            /* Runs of two tops: say how to pair them */
+            char ta[256], tb[256];
+            snprintf(ta, sizeof ta, "%s", st.first_a);
+            snprintf(tb, sizeof tb, "%s", st.first_b);
+            ta[strcspn(ta, ".[")] = 0;
+            tb[strcspn(tb, ".[")] = 0;
+            fprintf(stderr,
+                    "svcd: diff: no path is in both stores (A: %s..., B: %s...); "
+                    "--map %s=%s compares A's %s with B's %s\n",
+                    st.first_a, st.first_b, ta, tb, ta, tb);
+        }
+    }
+    {
+        /* A store still being written is compared as far as it is saved */
+        svcd_store *both[2] = {sa, sb};
+        for (int k = 0; k < 2 && n >= 0; ++k) {
+            svcd_time t;
+            unsigned f = 0;
+            if (svcd_nvc_reached(both[k], &t, &f, NULL, 0) == 0 && (f & SVCD_NVC_R_OPEN))
+                fprintf(stderr,
+                        "svcd: diff: %s is still being written: compared as far as it is saved\n",
+                        k ? d.b : d.a);
+        }
+    }
+    if (record && n >= 0) {
+        char kt[600], ks[600];
+        char *av[3];
+        av[0] = (char *)record;
+        if (d.have_first) {
+            snprintf(kt, sizeof kt, "diverge_time=%s", d.first_time);
+            snprintf(ks, sizeof ks, "diverge_signal=%s", d.first_path);
+        } else {
+            snprintf(kt, sizeof kt, "diverge_time=%s", n ? "end" : "none");
+            snprintf(ks, sizeof ks, "diverge_signal=");
+        }
+        av[1] = kt;
+        av[2] = ks;
+        svcd_index *ix = open_index(NULL);
+        if (!ix || cmd_set(ix, 3, av)) rc = 2;
+        if (ix) svcd_index_close(ix);
+    }
+    svcd_store_close(sa);
+    svcd_store_close(sb);
+    free(g.v);
+    return rc;
+}
+
 int main(int argc, char **argv)
 {
     if (argc >= 2 && !strcmp(argv[1], "version")) {
@@ -1640,6 +1847,7 @@ int main(int argc, char **argv)
         ctl_usage();
         return 0;
     }
+    if (argc >= 2 && !strcmp(argv[1], "diff")) return diff_main(argc, argv);
     if (argc >= 2 && is_ctl_cmd(argv[1])) return ctl_main(argc - 1, argv + 1);
     if (argc < 3) return usage();
     const char *cmd = argv[1], *dir = argv[2];

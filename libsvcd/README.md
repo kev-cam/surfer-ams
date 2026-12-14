@@ -239,6 +239,35 @@ The tool:
   such a step can be refused although the run is there.
   Stores with r1 records are refused (`svcd export-events STORE --reals`
   lists their real values at each step).
+- `svcd diff A B [GLOB...] [options]` prints where two runs first differ
+  (`include/svcd_diff.h`), for nvc-dialect stores: nvc runs, and the
+  SPICE runs of Xyce and VACASK.  Signals are paired by path; GLOBs pick
+  the ones compared (as `svcd eval`'s).  The runs are compared at every
+  change of either, and for reals at the end of each straight line too, so
+  a difference that grows along a slope is caught where it crosses the
+  tolerance (the time is then marked `~`, rounded up to A's store unit):
+
+      ~305ns  top.v  A=0.5  B=0.505
+      open: surfer A -C 'variable_add top.v; cursor_set 305ns'
+
+  `--abstol X --reltol X`: reals differ by more than `abstol + reltol *
+  max(|a|, |b|)` (default: exactly).  `--ttol TIME`: a value the other run
+  has within TIME either way is no difference -- an edge or a ramp moved by
+  up to TIME (for a real: the other run's range there, widened by the
+  tolerance).  `--start TIME`, `--end TIME`: the times compared.  Runs that
+  end more than ttol apart differ at the earlier end (`900ns  (end)  A ends
+  at 1us, B at 900ns`), unless something differed before.  A path in one
+  store only (`only in B: top.x`) or real in one and not in the other
+  (`kind: ...`) is a difference unless `--common`.  `--map A_PREFIX=B_PREFIX`
+  pairs A's paths under A_PREFIX with B's under B_PREFIX (runs of two
+  tops; with no path in both stores the message says which `--map`).
+  `--all`: the first divergence of every signal, in time order.  `-q`: no
+  output.  `--record RUN`: `diverge_time` and `diverge_signal` of RUN in
+  the index.  Exit 0: no difference, 1: differ, 2: trouble (as diff(1)).
+  The stores are replayed side by side a segment at a time, so a diff
+  holds no more than a segment's events and the time tolerance; only saved
+  segments are read (a store still being written is compared as far as it
+  is saved, and the tool says so).  A Verilator store is refused.
 - `svcd info` adds, where they apply, the exact extent of the run next to
   the store units, the segments' units when they are not all the store's,
   and what is stored how:
@@ -799,6 +828,14 @@ and on one), pause while running, a seal while paused, stop while paused
 and while running (the loop ends at `gotFinish()`), a close from another
 thread while paused, and deferred tracing (no channel).  The exports of
 controlled runs must equal an uncontrolled run's and the plain VCD.
+
+`tests/run-diff.sh` is `svcd diff`.  `tests/diff_gen.c` writes a small
+run and variants of it with known differences (a clock edge moved by 2 ns,
+a jump of 1 mV, a slope 1% steeper, an earlier end, a signal more, a signal
+of another kind, a span not recorded, another top); each pair is compared
+whole and with a segment per step both ways round, with the tolerances
+that hide each difference and those that do not, plus `--all`, globs,
+`--start`/`--end`, `--map`, the Surfer line and the refusals.
 
 `tests/run-ams.sh` is format 2 and the analog records.  It checks exact
 time, the evaluation rule and the record encoders against the hand-kept

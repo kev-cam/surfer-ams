@@ -7,7 +7,7 @@ CFLAGS ?= -O2 -g
 # the same bits
 CFLAGS += -Wall -Wextra -fPIC -Iinclude -Isrc -ffp-contract=off
 PREFIX ?= /usr/local
-SRCS = src/svcd_util.c src/svcd_cache.c src/svcd_ctl.c src/svcd_writer.c src/svcd_reader.c src/svcd_vlt.c src/svcd_nvc.c src/svcd_nvcw.c src/svcd_spice.c src/svcd_ring.c src/svcd_index.c
+SRCS = src/svcd_util.c src/svcd_cache.c src/svcd_ctl.c src/svcd_writer.c src/svcd_reader.c src/svcd_vlt.c src/svcd_nvc.c src/svcd_nvcw.c src/svcd_spice.c src/svcd_ring.c src/svcd_index.c src/svcd_diff.c
 OBJS = $(SRCS:src/%.c=build/%.o)
 
 CTL_TESTS = build/ctl_writer build/ctl_lease build/ctl_close_race
@@ -24,7 +24,7 @@ all: build/libsvcd.a build/libsvcd.so build/svcd $(SVCDFS)
 build/svcdfs: tools/svcdfs.c build/libsvcd.a include/svcd_spice.h
 	$(CC) $(CFLAGS) -pthread -I$(FUSE_INC) -I$(FUSE_CFG) -o $@ $< build/libsvcd.a $(FUSE_LIB)
 
-build/%.o: src/%.c include/svcd.h include/svcd_vlt.h include/svcd_ring.h include/svcd_nvc.h include/svcd_nvcw.h include/svcd_spice.h include/svcd_index.h src/svcd_internal.h
+build/%.o: src/%.c include/svcd.h include/svcd_vlt.h include/svcd_ring.h include/svcd_nvc.h include/svcd_nvcw.h include/svcd_spice.h include/svcd_index.h include/svcd_diff.h src/svcd_internal.h
 	@mkdir -p build
 	$(CC) $(CFLAGS) -c -o $@ $<
 
@@ -34,7 +34,7 @@ build/libsvcd.a: $(OBJS)
 build/libsvcd.so: $(OBJS)
 	$(CC) -shared -o $@ $^
 
-build/svcd: tools/svcd.c build/libsvcd.a include/svcd.h include/svcd_vlt.h include/svcd_nvc.h include/svcd_index.h include/svcd_spice.h
+build/svcd: tools/svcd.c build/libsvcd.a include/svcd.h include/svcd_vlt.h include/svcd_nvc.h include/svcd_index.h include/svcd_spice.h include/svcd_diff.h
 	$(CC) $(CFLAGS) -o $@ $< build/libsvcd.a
 
 # Control channel test helpers (tests/run-ctl.sh builds its own copies)
@@ -61,16 +61,21 @@ build/ams_gen: tests/ams_gen.c build/libsvcd.a include/svcd.h include/svcd_nvc.h
 build/spice_rt: tests/spice_rt.c build/libsvcd.a include/svcd.h include/svcd_nvc.h include/svcd_spice.h
 	$(CC) $(CFLAGS) -o $@ $< build/libsvcd.a -lm
 
+# Pairs of runs with known differences (tests/run-diff.sh)
+build/diff_gen: tests/diff_gen.c build/libsvcd.a include/svcd.h include/svcd_nvc.h include/svcd_nvcw.h
+	$(CC) $(CFLAGS) -ffp-contract=off -o $@ $< build/libsvcd.a
+
 build/store2: tests/store2.c build/libsvcd.a include/svcd.h
 	$(CC) $(CFLAGS) -o $@ $< build/libsvcd.a
 
-test: all $(CTL_TESTS) build/nvc_parts build/ams_gen build/eval_vectors build/eval_vectors_2limb build/store2 build/spice_rt
+test: all $(CTL_TESTS) build/nvc_parts build/ams_gen build/eval_vectors build/eval_vectors_2limb build/store2 build/spice_rt build/diff_gen
 	tests/run-ctl.sh
 	tests/run-vlt-ctl.sh
 	tests/run-live.sh
 	tests/run-cache.sh
 	tests/run-ams.sh
 	tests/run-spice.sh
+	tests/run-diff.sh
 	tests/run-compat.sh
 	tests/run-index.sh
 	tests/run-verilator.sh

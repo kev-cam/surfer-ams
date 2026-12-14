@@ -106,5 +106,16 @@ check "noix: not indexed" 0 "$(q exists wdb:run:t/noix)"
 check "nvc: scope" "t1" "$(q hkeys wdb:scope:types)"
 check "nvc: scope slice" "0" "$(q hget wdb:scope:types t1)"
 
+# svcd diff --record: where two runs part, on a run of the index
+if [ -x "$B/diff_gen" ]; then
+    rm -rf "${W:?}/dbase" "${W:?}/djump"
+    "$B/diff_gen" "$W/dbase" base >/dev/null && "$B/diff_gen" "$W/djump" jump >/dev/null
+    "$svcd" diff "$W/dbase" "$W/djump" -q --record t/diff; check "diff --record: exit" 1 "$?"
+    check "diff --record: time" 700ns "$(q hget wdb:run:t/diff diverge_time)"
+    check "diff --record: signal" top.v "$(q hget wdb:run:t/diff diverge_signal)"
+    "$svcd" diff "$W/dbase" "$W/dbase" -q --record t/diff; check "diff --record, no difference: exit" 0 "$?"
+    check "diff --record, no difference" none "$(q hget wdb:run:t/diff diverge_time)"
+fi
+
 echo "run-index: $pass passed, $fail failed"
 [ $fail -eq 0 ]
