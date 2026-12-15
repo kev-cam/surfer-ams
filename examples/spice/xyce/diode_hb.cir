@@ -1,0 +1,10 @@
+Diode clipper: harmonic balance
+V1 in 0 SIN(0 1 1Meg)
+R1 in out 1k
+D1 out 0 DMOD
+R2 out 0 10k
+.MODEL DMOD D (IS=1e-14 N=1)
+.HB 1Meg
+.OPTIONS HBINT NUMFREQ=9
+.PRINT HB V(out) V(in)
+.END

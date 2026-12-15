@@ -4493,3 +4493,77 @@ snapshot_ui!(spectrum_saved_and_loaded, || {
     assert_eq!(state.user.spectrum, saved);
     state
 });
+
+// Frequency tables: SPICE results in the spectrum pane, no waveform open.
+// The examples are the same circuits in Xyce and VACASK (examples/spice).
+fn spice_example(path: &str) -> String {
+    get_project_root()
+        .unwrap()
+        .join("examples/spice")
+        .join(path)
+        .to_string_lossy()
+        .to_string()
+}
+
+fn column(table: &str, column: &str) -> Message {
+    Message::SpectrumColumnAdd {
+        table: spice_example(table),
+        column: column.to_string(),
+        plot: None,
+    }
+}
+
+fn tables_only(msgs: Vec<Message>) -> SystemState {
+    let mut state = SystemState::new_default_config()
+        .unwrap()
+        .with_params(StartupParams::default());
+    state.update(Message::SetMenuVisible(false));
+    state.update(Message::SetToolbarVisible(false));
+    state.update(Message::SetSidePanelVisible(false));
+    for msg in msgs {
+        state.update(msg);
+    }
+    state.user.spectrum.scale = crate::spectrum::PowerScale::Db;
+    state
+}
+
+// The RC low-pass's AC response, Xyce's raw file and VACASK's: one curve on
+// the other, flat to 159 kHz, then 20 dB a decade
+snapshot_ui!(spectrum_tables_bode, || {
+    tables_only(vec![
+        column("xyce/rc_ac.raw", "OUT"),
+        column("vacask/ac1.raw", "out"),
+        Message::SpectrumSetLogF(true),
+    ])
+});
+
+// ... its phase, 0 to -90°, -45° at 159 kHz (Xyce's .FD.prn as well)
+snapshot_ui!(spectrum_tables_phase, || {
+    tables_only(vec![
+        column("xyce/rc_ac.cir.FD.prn", "V(OUT)"),
+        column("vacask/ac1.raw", "out"),
+        Message::SpectrumSetLogF(true),
+        Message::SpectrumSetY(crate::spectrum::YAxis::Phase),
+    ])
+});
+
+// The diode clipper's harmonic balance: the lines of its output, Xyce's
+// two-sided .HB.FD.prn folded to VACASK's one side
+snapshot_ui!(spectrum_tables_hb, || {
+    tables_only(vec![
+        column("xyce/diode_hb.cir.HB.FD.prn", "V(OUT)"),
+        column("vacask/hb1.raw", "cout"),
+    ])
+});
+
+// The 1 kΩ's noise at the output, V²/Hz in dB (4kTR = -168 dB, rolled
+// off by the capacitor)
+snapshot_ui!(spectrum_tables_noise, || {
+    let mut state = tables_only(vec![
+        column("xyce/rc_noise.cir.NOISE.prn", "ONOISE"),
+        column("vacask/noise1.raw", "onoise"),
+        Message::SpectrumSetLogF(true),
+    ]);
+    state.user.spectrum.range_db = 40.0;
+    state
+});

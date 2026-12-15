@@ -385,6 +385,32 @@ pub enum Message {
     /// Add a row with the total power of a spectrum record over time to
     /// the waveform view (its `freq`, in the view `SpectrumPower`)
     SpectrumPowerRow(ScopeRef),
+    /// Load a frequency table (a SPICE AC, noise or HB result: a raw file or
+    /// an Xyce .prn file) into the spectrum pane, opening it; read again if
+    /// it is there
+    SpectrumTableAdd(String),
+    /// Take a frequency table and its columns out of the spectrum pane
+    SpectrumTableRemove(String),
+    /// Pick a frequency table file to load
+    SpectrumTableOpenDialog,
+    /// Show a column of a frequency table at the cursor (the table loaded
+    /// first if it is not); `plot` from 0, `None`: the first plot that has
+    /// the column
+    SpectrumColumnAdd {
+        table: String,
+        column: String,
+        plot: Option<usize>,
+    },
+    /// Take a column of a frequency table out of the plot
+    SpectrumColumnRemove {
+        table: String,
+        column: String,
+        plot: Option<usize>,
+    },
+    /// At the cursor: frequency on a log axis or not
+    SpectrumSetLogF(bool),
+    /// At the cursor: power or phase
+    SpectrumSetY(crate::spectrum::YAxis),
     SetMeasureDragStart(Option<Pos2>),
     /// Set or clear focus state for a widget identified by id string.
     SetTextEditFocused(String, bool),

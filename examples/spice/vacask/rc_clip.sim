@@ -1,0 +1,30 @@
+RC low-pass (AC, noise) and a diode clipper (HB)
+
+ground 0
+
+load "resistor.osdi"
+load "capacitor.osdi"
+load "diode.osdi"
+
+model resistor resistor noisy=1
+model capacitor capacitor
+model vsource vsource
+model d diode is=1e-14 n=1
+
+v1 (in 0) vsource dc=0 mag=1
+r1 (in out) resistor r=1k
+c1 (out 0) capacitor c=1n
+
+v2 (cin 0) vsource type="sine" sinedc=0 ampl=1 freq=1M
+r2 (cin cout) resistor r=1k
+d2 (cout 0) d
+r3 (cout 0) resistor r=10k
+
+control
+  abort always
+  options rawfile="binary"
+  save default
+  analysis ac1 ac from=1k to=10M mode="dec" points=10
+  analysis noise1 noise out="out" in="v1" from=1k to=10M mode="dec" points=10
+  analysis hb1 hb freq=[1M] nharm=9
+endc

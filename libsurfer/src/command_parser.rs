@@ -90,6 +90,7 @@ pub(crate) fn get_parser(state: &SystemState) -> Command<Message> {
         ))
     }
 
+    let spectrum_tables = state.user.spectrum.tables.clone();
     let scopes = match &state.user.waves {
         Some(v) => v.inner.scope_names(),
         None => vec![],
@@ -279,6 +280,13 @@ pub(crate) fn get_parser(state: &SystemState) -> Command<Message> {
             "load_url",
             #[cfg(not(target_arch = "wasm32"))]
             "load_state",
+            "spectrum_table_add",
+            "spectrum_table_remove",
+            "spectrum_column_add",
+            "spectrum_column_remove",
+            "spectrum_log_f",
+            "spectrum_y",
+            "spectrum_close",
             "run_command_file",
             "run_command_file_from_url",
             "switch_file",
@@ -375,6 +383,13 @@ pub(crate) fn get_parser(state: &SystemState) -> Command<Message> {
             "spectrum_remove",
             "spectrum_mode",
             "spectrum_close",
+            "spectrum_power_row",
+            "spectrum_table_add",
+            "spectrum_table_remove",
+            "spectrum_column_add",
+            "spectrum_column_remove",
+            "spectrum_log_f",
+            "spectrum_y",
             "pause_simulation",
             "unpause_simulation",
             "undo",
@@ -463,6 +478,7 @@ pub(crate) fn get_parser(state: &SystemState) -> Command<Message> {
         ParamGreed::Word,
         commands.into_iter().map(std::convert::Into::into).collect(),
         Box::new(move |query, _| {
+            let spectrum_tables = spectrum_tables.clone();
             let variables_in_active_scope = variables_in_active_scope.clone();
             let markers = markers.clone();
             let scopes = scopes.clone();
@@ -1168,6 +1184,67 @@ pub(crate) fn get_parser(state: &SystemState) -> Command<Message> {
                     }),
                 ),
                 "spectrum_close" => Some(Command::Terminal(Message::SpectrumClose)),
+                "spectrum_table_add" => single_word(
+                    vec![],
+                    Box::new(|word| {
+                        let path = word.trim();
+                        (!path.is_empty())
+                            .then(|| Command::Terminal(Message::SpectrumTableAdd(path.to_string())))
+                    }),
+                ),
+                "spectrum_table_remove" => single_word(
+                    spectrum_tables.clone(),
+                    Box::new(|word| {
+                        let path = word.trim();
+                        (!path.is_empty()).then(|| {
+                            Command::Terminal(Message::SpectrumTableRemove(path.to_string()))
+                        })
+                    }),
+                ),
+                // FILE COLUMN [PLOT]: the plot from 1
+                "spectrum_column_add" | "spectrum_column_remove" => {
+                    let add = query == "spectrum_column_add";
+                    single_word(
+                        vec![],
+                        Box::new(move |rest| {
+                            let words: Vec<&str> = rest.split_whitespace().collect();
+                            let (table, column, plot) = match words.as_slice() {
+                                [t, c] => (t, c, None),
+                                [t, c, p] => (t, c, Some(p.parse::<usize>().ok()?.checked_sub(1)?)),
+                                _ => return None,
+                            };
+                            let (table, column) = (table.to_string(), column.to_string());
+                            Some(Command::Terminal(if add {
+                                Message::SpectrumColumnAdd {
+                                    table,
+                                    column,
+                                    plot,
+                                }
+                            } else {
+                                Message::SpectrumColumnRemove {
+                                    table,
+                                    column,
+                                    plot,
+                                }
+                            }))
+                        }),
+                    )
+                }
+                "spectrum_log_f" => single_word(
+                    vec!["on".to_string(), "off".to_string()],
+                    Box::new(|word| match word.trim() {
+                        "on" => Some(Command::Terminal(Message::SpectrumSetLogF(true))),
+                        "off" => Some(Command::Terminal(Message::SpectrumSetLogF(false))),
+                        _ => None,
+                    }),
+                ),
+                "spectrum_y" => single_word(
+                    vec!["power".to_string(), "phase".to_string()],
+                    Box::new(|word| {
+                        crate::spectrum::YAxis::parse(word.trim())
+                            .map(|y| Command::Terminal(Message::SpectrumSetY(y)))
+                    }),
+                ),
                 "spectrum_power_row" => single_word(
                     scopes.clone(),
                     Box::new(|word| {

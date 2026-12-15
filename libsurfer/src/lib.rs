@@ -26,6 +26,7 @@ pub mod file_dialog;
 pub mod file_history;
 pub mod file_watcher;
 pub mod frame_buffer;
+pub mod freq_table;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod fst_export;
 pub mod fzcmd;
@@ -727,6 +728,91 @@ impl SystemState {
             Message::SpectrumSetMode(mode) => {
                 self.user.spectrum.mode = mode;
                 self.user.spectrum.open = true;
+            }
+            Message::SpectrumTableAdd(path) => {
+                let path = crate::spectrum::table_path(&path);
+                match self.spectrum_view.reload(&path) {
+                    Ok(t) => info!("{path}: {}", t.describe()),
+                    Err(e) => warn!("{e}"),
+                }
+                if !self.user.spectrum.tables.contains(&path) {
+                    self.user.spectrum.tables.push(path);
+                }
+                self.user.spectrum.open = true;
+            }
+            Message::SpectrumTableRemove(path) => {
+                let path = crate::spectrum::table_path(&path);
+                self.user.spectrum.remove_table(&path);
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            Message::SpectrumTableOpenDialog => {
+                self.file_dialog_open(
+                    "Open frequency table",
+                    &crate::file_dialog::FREQ_TABLE_FILTER,
+                    |path| vec![Message::SpectrumTableAdd(path.to_string())],
+                );
+            }
+            #[cfg(target_arch = "wasm32")]
+            Message::SpectrumTableOpenDialog => {}
+            Message::SpectrumColumnAdd {
+                table,
+                column,
+                plot,
+            } => {
+                let table = crate::spectrum::table_path(&table);
+                if !self.user.spectrum.tables.contains(&table) {
+                    self.user.spectrum.tables.push(table.clone());
+                }
+                self.user.spectrum.open = true;
+                let t = match self.spectrum_view.table(&table) {
+                    Ok(t) => t,
+                    Err(e) => {
+                        warn!("{e}");
+                        return None;
+                    }
+                };
+                let Some(plot) = plot.or_else(|| {
+                    t.plots
+                        .iter()
+                        .position(|p| p.column_named(&column).is_some())
+                }) else {
+                    warn!("{table} has no column {column}");
+                    return None;
+                };
+                let Some(column) = t.plots.get(plot).and_then(|p| p.column_named(&column)) else {
+                    warn!("{table} has no column {column} in plot {}", plot + 1);
+                    return None;
+                };
+                let c = crate::spectrum::TableColumn {
+                    table,
+                    plot,
+                    column,
+                };
+                if !self.user.spectrum.columns.contains(&c) {
+                    self.user.spectrum.columns.push(c);
+                }
+            }
+            Message::SpectrumColumnRemove {
+                table,
+                column,
+                plot,
+            } => {
+                let table = crate::spectrum::table_path(&table);
+                // (X[K] for VACASK's X;K, as when it was added)
+                let sideband = column
+                    .strip_suffix(']')
+                    .and_then(|c| c.rsplit_once('['))
+                    .map(|(base, k)| format!("{base};{k}"));
+                self.user.spectrum.columns.retain(|c| {
+                    !(c.table == table
+                        && (c.column == column || Some(&c.column) == sideband.as_ref())
+                        && plot.is_none_or(|p| p == c.plot))
+                });
+            }
+            Message::SpectrumSetLogF(on) => self.user.spectrum.log_f = on,
+            Message::SpectrumSetY(y) => {
+                self.user.spectrum.y = y;
+                self.user.spectrum.mode = crate::spectrum::SpectrumMode::AtCursor;
             }
             Message::SetCursorWindowVisible(visibility) => {
                 self.user.show_cursor_window = visibility;

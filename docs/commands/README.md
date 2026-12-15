@@ -401,6 +401,50 @@ the spectra it shows, in the pane and as power rows.
   nothing is on the net; its value at the cursor is the power of the event in force.  Also
   "Show spectrum power row" in the record's right-click menu, and "⏷ row" in the pane.
 
+### Frequency tables
+
+What a SPICE simulator writes for an AC, noise or harmonic-balance (HB) analysis is shown at
+the cursor in the spectrum pane, against the same frequency axis as the spectra (with or without
+a waveform open): an AC or noise sweep as a curve, the lines of an HB result as stems.  Read are
+SPICE3 raw files (Xyce `-r`, VACASK, ngspice; binary or ASCII, real or complex, several plots, a
+sweep of sweeps as one plot per run) whose first variable is the frequency, and Xyce `.prn`
+files with a `FREQ` column (`.FD.prn`, `.NOISE.prn`, `.HB.FD.prn`; `Re(X)`/`Im(X)` and
+`VR(X)`/`VI(X)` pairs are one complex column).  An HB spectrum is one-sided with peak
+amplitudes, as VACASK writes it; Xyce's two-sided one is folded.  The power of a point is |X|²
+(dB is then 20 log₁₀|X|: dBV for a voltage), except for the columns of a noise analysis, which
+are power spectral densities (V²/Hz) already.  "log f" puts the frequency on a log axis, and
+the y axis shows the power or the phase of complex columns (degrees, a sweep unwrapped).
+Add… in the pane lists the columns of the tables loaded and opens new ones; a state file keeps
+the tables and columns shown.  examples/spice has the same small circuits run in Xyce and
+VACASK.
+
+* ``spectrum_table_add <FILE>``
+
+  Load a frequency table (read again if it is loaded), opening the pane.
+
+* ``spectrum_table_remove <FILE>``
+
+  Take a table and its columns out of the pane.
+
+* ``spectrum_column_add <FILE> <COLUMN> [PLOT]``
+
+  Show a column of a table (loaded first if it is not): of plot PLOT of the file (from 1), or
+  of the first plot that has it.  VACASK's sideband columns `X;K` (HBAC, PAC) are given as
+  `X[K]`, since `;` ends a command; they are drawn against the frequency the file has, the
+  offset from the sideband.
+
+* ``spectrum_column_remove <FILE> <COLUMN> [PLOT]``
+
+  Take a column out.
+
+* ``spectrum_log_f <on|off>``
+
+  Frequency on a log axis, or not.
+
+* ``spectrum_y <power|phase>``
+
+  The power (in the pane's scale) or the phase of complex columns.
+
 ## Viewports
 
 * ``viewport_add``

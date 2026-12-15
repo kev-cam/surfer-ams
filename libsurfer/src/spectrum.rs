@@ -39,6 +39,7 @@ use egui_plot::{
 use num::{BigInt, BigUint, ToPrimitive};
 use surfer_translation_types::VariableValue;
 
+use crate::freq_table::{Table, TableKind, unwrap_deg};
 use crate::message::Message;
 use crate::system_state::SystemState;
 use crate::time::{TimeFormatter, TimeUnit};
@@ -738,6 +739,60 @@ pub struct SpectrumPane {
     pub range_db: f32,
     /// The spectrum the waterfall is of (index into `shown`)
     pub waterfall_of: usize,
+    /// The frequency tables loaded (SPICE AC, noise and HB results:
+    /// `freq_table`), by path
+    pub tables: Vec<String>,
+    /// The columns of them shown at the cursor
+    pub columns: Vec<TableColumn>,
+    /// At the cursor: frequency on a log axis
+    pub log_f: bool,
+    /// At the cursor: power, or the phase of complex values
+    pub y: YAxis,
+}
+
+/// A column of a frequency table
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct TableColumn {
+    /// The table's path
+    pub table: String,
+    /// Which of its plots (from 0)
+    pub plot: usize,
+    pub column: String,
+}
+
+impl TableColumn {
+    /// The column's name with its file's ("OUT (rc_ac.raw)"; the plot's
+    /// number too when the file has several)
+    #[must_use]
+    pub fn label(&self, plots: usize) -> String {
+        let file = file_name(&self.table);
+        if plots > 1 {
+            format!("{} ({file}, {})", self.column, self.plot + 1)
+        } else {
+            format!("{} ({file})", self.column)
+        }
+    }
+}
+
+/// What the y axis of the plot at the cursor is
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+pub enum YAxis {
+    /// The power scale (dBm, dB, |X|)
+    #[default]
+    Power,
+    /// The phase of complex table columns, degrees (a sweep unwrapped)
+    Phase,
+}
+
+impl YAxis {
+    #[must_use]
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "power" => Some(YAxis::Power),
+            "phase" => Some(YAxis::Phase),
+            _ => None,
+        }
+    }
 }
 
 impl Default for SpectrumPane {
@@ -751,6 +806,10 @@ impl Default for SpectrumPane {
             split: false,
             range_db: 80.0,
             waterfall_of: 0,
+            tables: vec![],
+            columns: vec![],
+            log_f: false,
+            y: YAxis::default(),
         }
     }
 }
@@ -762,6 +821,47 @@ pub struct SpectrumView {
     /// The size of the waterfall's plot area when last drawn, points
     waterfall_px: Option<egui::Vec2>,
     texture: Option<(WaterfallKey, TextureHandle, (f64, f64), f64)>,
+    /// The frequency tables read, by path (or why one could not be)
+    tables: HashMap<String, Result<Arc<Table>, String>>,
+    /// The filter of the columns in the Add… menu
+    column_filter: String,
+}
+
+impl SpectrumView {
+    /// The table at `path`, read the first time it is asked for
+    pub fn table(&mut self, path: &str) -> Result<Arc<Table>, String> {
+        self.tables
+            .entry(path.to_string())
+            .or_insert_with(|| read_table(path))
+            .clone()
+    }
+
+    /// The table at `path` read again (when it is added again)
+    pub fn reload(&mut self, path: &str) -> Result<Arc<Table>, String> {
+        self.tables.remove(path);
+        self.table(path)
+    }
+}
+
+fn file_name(path: &str) -> String {
+    std::path::Path::new(path)
+        .file_name()
+        .map_or(path.to_string(), |f| f.to_string_lossy().to_string())
+}
+
+fn read_table(path: &str) -> Result<Arc<Table>, String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+    Table::parse(&bytes, path).map(Arc::new)
+}
+
+/// A table's path as it is kept: absolute, so that a state file finds it
+/// from anywhere
+#[must_use]
+pub fn table_path(path: &str) -> String {
+    std::fs::canonicalize(path)
+        .ok()
+        .and_then(|p| p.to_str().map(str::to_string))
+        .unwrap_or_else(|| path.to_string())
 }
 
 impl SpectrumPane {
@@ -770,6 +870,12 @@ impl SpectrumPane {
             self.shown.push(scope);
         }
         self.open = true;
+    }
+
+    /// A table and its columns taken out
+    pub fn remove_table(&mut self, path: &str) {
+        self.tables.retain(|t| t != path);
+        self.columns.retain(|c| c.table != path);
     }
 
     pub fn remove(&mut self, scope: &ScopeRef) {
@@ -806,28 +912,22 @@ impl SystemState {
     }
 
     fn draw_spectrum_pane(&mut self, ui: &mut Ui, msgs: &mut Vec<Message>) {
-        let Some(waves) = &self.user.waves else {
-            ui.label("No waveform loaded");
-            return;
-        };
-        let Some(wc) = waves.inner.as_waves() else {
-            ui.label("Spectra need a waveform file");
-            return;
-        };
-        let formatter = TimeFormatter::new(
-            &wc.metadata().timescale,
-            &TimeUnit::Auto,
-            &self.get_time_format(),
-        );
+        let time_format = self.get_time_format();
+        let waves = self.user.waves.as_ref();
+        let wc = waves.and_then(|w| w.inner.as_waves());
         // one tick of the time table, s
-        let timescale = wc.metadata().timescale;
-        let tick = f64::from(timescale.multiplier.unwrap_or(1))
-            * 10f64.powi(i32::from(timescale.unit.exponent()));
+        let tick = wc.map_or(1.0, |wc| {
+            let timescale = wc.metadata().timescale;
+            f64::from(timescale.multiplier.unwrap_or(1))
+                * 10f64.powi(i32::from(timescale.unit.exponent()))
+        });
         let pane = &mut self.user.spectrum;
         let view = &mut self.spectrum_view;
 
         // the controls
         let mut add = None;
+        let mut add_column = None;
+        let mut remove_table = None;
         ui.horizontal(|ui| {
             ui.strong("Spectrum");
             ui.selectable_value(&mut pane.mode, SpectrumMode::AtCursor, "At cursor");
@@ -854,11 +954,23 @@ impl SystemState {
             if pane.mode == SpectrumMode::AtCursor {
                 ui.checkbox(&mut pane.split, "each set")
                     .on_hover_text("each array of lines (polarisation) on its own");
+                ui.checkbox(&mut pane.log_f, "log f")
+                    .on_hover_text("frequency on a log axis");
+                egui::ComboBox::from_id_salt("spectrum y")
+                    .selected_text(match pane.y {
+                        YAxis::Power => "power",
+                        YAxis::Phase => "phase",
+                    })
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut pane.y, YAxis::Power, "power");
+                        ui.selectable_value(&mut pane.y, YAxis::Phase, "phase")
+                            .on_hover_text("the phase of complex table columns, degrees");
+                    });
             }
-            if pane.scale.is_log() {
+            if pane.scale.is_log() && pane.y == YAxis::Power {
                 ui.add(
                     egui::DragValue::new(&mut pane.range_db)
-                        .range(10.0..=200.0)
+                        .range(10.0..=300.0)
                         .suffix(" dB")
                         .speed(1.0),
                 )
@@ -866,31 +978,114 @@ impl SystemState {
             }
             ui.separator();
             ui.menu_button("Add…", |ui| {
-                let found = find_spectra(wc, 500);
-                if found.is_empty() {
-                    ui.label("No spectra in this design");
-                }
-                for record in found {
-                    if pane.shown.contains(&record.scope) {
-                        continue;
+                if let Some(wc) = wc {
+                    let found = find_spectra(wc, 500);
+                    if found.is_empty() {
+                        ui.label("No spectra in this design");
                     }
-                    if ui
-                        .button(record.scope.to_string())
-                        .on_hover_text(format!(
-                            "{} lines × {} ({})",
-                            record.lines(),
-                            record.sets.len(),
-                            record
-                                .sets
-                                .iter()
-                                .map(|s| s.name.as_str())
-                                .collect::<Vec<_>>()
-                                .join(", ")
-                        ))
-                        .clicked()
-                    {
-                        add = Some(record.scope.clone());
-                        ui.close();
+                    for record in found {
+                        if pane.shown.contains(&record.scope) {
+                            continue;
+                        }
+                        if ui
+                            .button(record.scope.to_string())
+                            .on_hover_text(format!(
+                                "{} lines × {} ({})",
+                                record.lines(),
+                                record.sets.len(),
+                                record
+                                    .sets
+                                    .iter()
+                                    .map(|s| s.name.as_str())
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
+                            ))
+                            .clicked()
+                        {
+                            add = Some(record.scope.clone());
+                            ui.close();
+                        }
+                    }
+                    ui.separator();
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                if ui
+                    .button("Frequency table…")
+                    .on_hover_text(
+                        "A SPICE AC, noise or harmonic-balance result: a raw file, or an Xyce .prn file",
+                    )
+                    .clicked()
+                {
+                    msgs.push(Message::SpectrumTableOpenDialog);
+                    ui.close();
+                }
+                for path in pane.tables.clone() {
+                    let file = file_name(&path);
+                    match view.table(&path) {
+                        Err(e) => {
+                            ui.label(e).on_hover_text(path.as_str());
+                        }
+                        Ok(t) => {
+                            ui.menu_button(file, |ui| {
+                                let ncols: usize = t.plots.iter().map(|p| p.columns.len()).sum();
+                                if ncols > 20 {
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut view.column_filter)
+                                            .hint_text("filter"),
+                                    );
+                                }
+                                let filter = view.column_filter.to_lowercase();
+                                egui::ScrollArea::vertical().max_height(400.0).show(ui, |ui| {
+                                    for (pi, plot) in t.plots.iter().enumerate() {
+                                        let title = if t.plots.len() > 1 {
+                                            format!("{}: {}", pi + 1, plot.title)
+                                        } else {
+                                            plot.title.clone()
+                                        };
+                                        ui.weak(title);
+                                        for col in &plot.columns {
+                                            if (ncols > 20
+                                                && !col.name.to_lowercase().contains(&filter))
+                                                || pane.columns.iter().any(|c| {
+                                                    c.table == path
+                                                        && c.plot == pi
+                                                        && c.column == col.name
+                                                })
+                                            {
+                                                continue;
+                                            }
+                                            let what = format!(
+                                                "{} column{}{}",
+                                                if col.is_complex() { "complex" } else { "real" },
+                                                col.unit
+                                                    .as_ref()
+                                                    .map_or(String::new(), |u| format!(", {u}")),
+                                                if col.power_like {
+                                                    ", a power spectral density"
+                                                } else {
+                                                    ""
+                                                }
+                                            );
+                                            if ui.button(&col.name).on_hover_text(what).clicked() {
+                                                add_column = Some(TableColumn {
+                                                    table: path.clone(),
+                                                    plot: pi,
+                                                    column: col.name.clone(),
+                                                });
+                                                ui.close();
+                                            }
+                                        }
+                                    }
+                                });
+                                ui.separator();
+                                if ui.button("Remove the table").clicked() {
+                                    remove_table = Some(path.clone());
+                                    ui.close();
+                                }
+                            })
+                            .response
+                            .on_hover_text(format!("{path}\n{}", t.describe()));
+                        }
                     }
                 }
             });
@@ -901,22 +1096,40 @@ impl SystemState {
         if let Some(scope) = add {
             pane.add(scope);
         }
+        if let Some(column) = add_column {
+            pane.columns.push(column);
+        }
+        if let Some(path) = remove_table {
+            pane.remove_table(&path);
+        }
 
         // the spectra shown
-        let records: Vec<SpectrumRecord> = pane
-            .shown
+        let records: Vec<SpectrumRecord> = match wc {
+            Some(wc) => pane
+                .shown
+                .iter()
+                .filter_map(|s| spectrum_of(wc, s))
+                .collect(),
+            None => vec![],
+        };
+        // the table columns shown, and the tables they are of
+        let columns: Vec<(TableColumn, Result<Arc<Table>, String>)> = pane
+            .columns
             .iter()
-            .filter_map(|s| spectrum_of(wc, s))
+            .map(|c| (c.clone(), view.table(&c.table)))
             .collect();
-        if records.is_empty() {
-            ui.label(
-                "No spectrum shown: add one (Add…, or right-click its record in the hierarchy)",
-            );
+        if records.is_empty() && columns.is_empty() {
+            ui.label(if wc.is_some() {
+                "Nothing shown: add a spectrum (Add…, or right-click its record in the hierarchy) or a frequency table (Add… → Frequency table…)"
+            } else {
+                "Nothing shown: add a frequency table (Add… → Frequency table…, or spectrum_table_add FILE)"
+            });
             return;
         }
         let mut to_load = vec![];
         let mut histories = vec![];
         for record in &records {
+            let Some(waves) = waves else { break };
             match history_of(waves, record) {
                 Ok(h) => histories.push(Some(h)),
                 Err(vars) => {
@@ -929,62 +1142,117 @@ impl SystemState {
             msgs.push(Message::LoadVariables(to_load));
         }
         let mut remove = None;
-        let cursor = waves.cursor.as_ref().and_then(BigInt::to_u64);
-        ui.horizontal_wrapped(|ui| {
-            for (i, (record, h)) in records.iter().zip(&histories).enumerate() {
-                let color = COLORS[i % COLORS.len()];
-                if ui.small_button("×").on_hover_text("remove").clicked() {
-                    remove = Some(record.scope.clone());
+        let cursor = waves
+            .and_then(|w| w.cursor.as_ref())
+            .and_then(BigInt::to_u64);
+        if !records.is_empty() {
+            ui.horizontal_wrapped(|ui| {
+                for (i, (record, h)) in records.iter().zip(&histories).enumerate() {
+                    let color = COLORS[i % COLORS.len()];
+                    if ui.small_button("×").on_hover_text("remove").clicked() {
+                        remove = Some(record.scope.clone());
+                    }
+                    let text = match (h, cursor) {
+                        (None, _) => "loading…".to_string(),
+                        (Some(_), None) => "place the cursor".to_string(),
+                        (Some(h), Some(t)) => match h.event_at(t) {
+                            None => "no event yet".to_string(),
+                            Some(e) if h.silent(e) => format!(
+                                "nothing on the net (event at {})",
+                                fmt_seconds(h.times[e] as f64 * tick)
+                            ),
+                            Some(e) => format!(
+                                "event at {}: carrier {}, {} lines of {}, {:.1} {}",
+                                fmt_seconds(h.times[e] as f64 * tick),
+                                fmt_hz(h.freq[e]),
+                                h.n,
+                                fmt_hz(h.df[e]),
+                                pane.scale.of(h.total_power(e)),
+                                pane.scale.unit()
+                            ),
+                        },
+                    };
+                    ui.colored_label(color, record.short_name())
+                        .on_hover_text(record.scope.to_string());
+                    ui.label(text);
+                    if ui
+                        .small_button("⏷ row")
+                        .on_hover_text("Show its power over time as a row of the waveform view")
+                        .clicked()
+                    {
+                        msgs.push(Message::SpectrumPowerRow(record.scope.clone()));
+                    }
+                    ui.add_space(12.0);
                 }
-                let text = match (h, cursor) {
-                    (None, _) => "loading…".to_string(),
-                    (Some(_), None) => "place the cursor".to_string(),
-                    (Some(h), Some(t)) => match h.event_at(t) {
-                        None => "no event yet".to_string(),
-                        Some(e) if h.silent(e) => format!(
-                            "nothing on the net (event at {})",
-                            fmt_seconds(h.times[e] as f64 * tick)
-                        ),
-                        Some(e) => format!(
-                            "event at {}: carrier {}, {} lines of {}, {:.1} {}",
-                            fmt_seconds(h.times[e] as f64 * tick),
-                            fmt_hz(h.freq[e]),
-                            h.n,
-                            fmt_hz(h.df[e]),
-                            pane.scale.of(h.total_power(e)),
-                            pane.scale.unit()
-                        ),
-                    },
-                };
-                ui.colored_label(color, record.short_name())
-                    .on_hover_text(record.scope.to_string());
-                ui.label(text);
-                if ui
-                    .small_button("⏷ row")
-                    .on_hover_text("Show its power over time as a row of the waveform view")
-                    .clicked()
-                {
-                    msgs.push(Message::SpectrumPowerRow(record.scope.clone()));
+            });
+        }
+        let mut remove_column = None;
+        if !columns.is_empty() {
+            ui.horizontal_wrapped(|ui| {
+                for (i, (c, t)) in columns.iter().enumerate() {
+                    let color = COLORS[(records.len() + i) % COLORS.len()];
+                    if ui.small_button("×").on_hover_text("remove").clicked() {
+                        remove_column = Some(c.clone());
+                    }
+                    match t {
+                        Ok(t) => {
+                            let what =
+                                t.plots.get(c.plot).map_or("no such plot".to_string(), |p| {
+                                    let complex =
+                                        p.column(&c.column).is_some_and(|c| c.is_complex());
+                                    format!(
+                                        "{}, {} points{}",
+                                        p.kind.label(),
+                                        p.freq.len(),
+                                        if complex { "" } else { ", real" }
+                                    )
+                                });
+                            ui.colored_label(color, c.label(t.plots.len()))
+                                .on_hover_text(c.table.as_str());
+                            ui.label(what);
+                        }
+                        Err(e) => {
+                            ui.colored_label(color, c.label(1));
+                            ui.label(e);
+                        }
+                    }
+                    ui.add_space(12.0);
                 }
-                ui.add_space(12.0);
-            }
-        });
+            });
+        }
         if let Some(scope) = remove {
             pane.remove(&scope);
+        }
+        if let Some(column) = remove_column {
+            pane.columns.retain(|c| *c != column);
         }
 
         match pane.mode {
             SpectrumMode::AtCursor => {
                 let floor_of = |peak: f64| {
-                    if pane.scale.is_log() {
+                    if pane.scale.is_log() && pane.y == YAxis::Power {
                         peak - f64::from(pane.range_db)
                     } else {
                         0.0
                     }
                 };
-                let mut series = vec![];
+                let log_f = pane.log_f;
+                let x_of = move |f: f64| {
+                    if !log_f {
+                        Some(f)
+                    } else if f > 0.0 {
+                        Some(f.log10())
+                    } else {
+                        None
+                    }
+                };
+                let hz_of = move |x: f64| if log_f { 10f64.powf(x) } else { x };
+                // (name, colour, points, stems)
+                let mut series: Vec<(String, Color32, Vec<[f64; 2]>, bool)> = vec![];
                 let mut peak = f64::NEG_INFINITY;
-                if let Some(t) = cursor {
+                if let Some(t) = cursor
+                    && pane.y == YAxis::Power
+                {
                     for (i, (record, h)) in records.iter().zip(&histories).enumerate() {
                         let Some(h) = h else { continue };
                         let Some(e) = h.event_at(t).filter(|&e| !h.silent(e)) else {
@@ -997,11 +1265,11 @@ impl SystemState {
                         };
                         for (j, set) in sets.into_iter().enumerate() {
                             let mut points: Vec<[f64; 2]> = (0..h.n)
-                                .map(|k| {
-                                    [
-                                        h.line_freq(e, k, pane.order),
+                                .filter_map(|k| {
+                                    Some([
+                                        x_of(h.line_freq(e, k, pane.order))?,
                                         pane.scale.of(h.line_power(e, set, k)),
-                                    ]
+                                    ])
                                 })
                                 .filter(|p| p[1].is_finite())
                                 .collect();
@@ -1012,15 +1280,61 @@ impl SystemState {
                                 None => record.short_name(),
                             };
                             let color = COLORS[(i + j * records.len()) % COLORS.len()];
-                            series.push((name, color, points));
+                            series.push((name, color, points, true));
                         }
                     }
                 }
+                for (i, (c, t)) in columns.iter().enumerate() {
+                    let Ok(t) = t else { continue };
+                    let Some(plot) = t.plots.get(c.plot) else {
+                        continue;
+                    };
+                    let Some(col) = plot.column(&c.column) else {
+                        continue;
+                    };
+                    let stems = plot.kind == TableKind::Hb;
+                    let n = plot.freq.len();
+                    let ys: Vec<f64> = match pane.y {
+                        YAxis::Power => (0..n).map(|k| pane.scale.of(col.power(k))).collect(),
+                        YAxis::Phase => {
+                            let Some(phases) = (0..n)
+                                .map(|k| col.phase_deg(k))
+                                .collect::<Option<Vec<f64>>>()
+                            else {
+                                continue;
+                            };
+                            if stems { phases } else { unwrap_deg(&phases) }
+                        }
+                    };
+                    let mut points: Vec<[f64; 2]> = plot
+                        .freq
+                        .iter()
+                        .zip(ys)
+                        .filter_map(|(&f, y)| Some([x_of(f)?, y]))
+                        .filter(|p| p[1].is_finite())
+                        .collect();
+                    if stems {
+                        points.sort_by(|a, b| a[0].total_cmp(&b[0]));
+                    }
+                    if pane.y == YAxis::Power {
+                        peak = points.iter().fold(peak, |m, p| m.max(p[1]));
+                    }
+                    let color = COLORS[(records.len() + i) % COLORS.len()];
+                    series.push((c.label(t.plots.len()), color, points, stems));
+                }
+                if series.is_empty() && pane.y == YAxis::Phase {
+                    ui.label("Phase: of the complex columns of frequency tables (none shown)");
+                }
                 let floor = floor_of(peak);
-                let unit = pane.scale.unit();
+                // (the power scale's floor; phases are drawn as they are)
+                let clamp = pane.y == YAxis::Power;
+                let unit = match pane.y {
+                    YAxis::Power => pane.scale.unit(),
+                    YAxis::Phase => "°",
+                };
                 Plot::new("spectrum at cursor")
                     .legend(Legend::default())
-                    .x_axis_formatter(|mark, _| fmt_hz(mark.value))
+                    .x_axis_formatter(move |mark, _| fmt_hz(hz_of(mark.value)))
                     .y_axis_formatter(move |mark, _| format!("{:.0} {unit}", mark.value))
                     .label_formatter(move |pos| match pos {
                         HoverPosition::NearDataPoint {
@@ -1029,33 +1343,51 @@ impl SystemState {
                             ..
                         } => Some(format!(
                             "{plot_name}\n{}\n{:.2} {unit}",
-                            fmt_hz(position.x),
+                            fmt_hz(hz_of(position.x)),
                             position.y
                         )),
-                        HoverPosition::Elsewhere { position } => Some(fmt_hz(position.x)),
+                        HoverPosition::Elsewhere { position } => Some(fmt_hz(hz_of(position.x))),
                     })
                     .include_y(if peak.is_finite() { floor } else { 0.0 })
                     .show(ui, |plot_ui| {
-                        for (name, color, points) in series {
+                        for (name, color, points, stems) in series {
                             let points: Vec<[f64; 2]> = points
                                 .into_iter()
-                                .map(|p| [p[0], p[1].max(floor)])
+                                .map(|p| [p[0], if clamp { p[1].max(floor) } else { p[1] }])
                                 .collect();
-                            plot_ui.points(
-                                Points::new(name.clone(), PlotPoints::from(points.clone()))
-                                    .color(color)
-                                    .radius(2.5)
-                                    .stems(floor as f32),
-                            );
-                            plot_ui.line(
-                                Line::new(name, PlotPoints::from(points))
-                                    .color(color.gamma_multiply(0.35))
-                                    .width(1.0),
-                            );
+                            if stems {
+                                plot_ui.points(
+                                    Points::new(name.clone(), PlotPoints::from(points.clone()))
+                                        .color(color)
+                                        .radius(2.5)
+                                        .stems(floor as f32),
+                                );
+                                plot_ui.line(
+                                    Line::new(name, PlotPoints::from(points))
+                                        .color(color.gamma_multiply(0.35))
+                                        .width(1.0),
+                                );
+                            } else {
+                                plot_ui.line(
+                                    Line::new(name, PlotPoints::from(points))
+                                        .color(color)
+                                        .width(1.5),
+                                );
+                            }
                         }
                     });
             }
             SpectrumMode::Waterfall => {
+                let (Some(waves), Some(wc)) = (waves, wc) else {
+                    ui.label("The waterfall is of a spectrum record of the waveform");
+                    return;
+                };
+                if records.is_empty() {
+                    ui.label("The waterfall is of a spectrum record; frequency tables are shown at the cursor");
+                    return;
+                }
+                let formatter =
+                    TimeFormatter::new(&wc.metadata().timescale, &TimeUnit::Auto, &time_format);
                 if pane.waterfall_of >= records.len() {
                     pane.waterfall_of = 0;
                 }
@@ -1430,4 +1762,32 @@ pub fn power_text(waves: &WaveData, variable: &VariableRef, t: u64) -> Option<St
         Some(e) if h.silent(e) => "nothing".to_string(),
         Some(e) => format!("{:.1} dBm", PowerScale::Dbm.of(h.total[e])),
     })
+}
+
+#[cfg(test)]
+mod pane_tests {
+    use super::*;
+
+    // What a state file keeps of the pane: its tables and columns too
+    #[test]
+    fn the_pane_goes_through_a_state_file() {
+        let pane = SpectrumPane {
+            open: true,
+            tables: vec!["/x/rc_ac.raw".to_string()],
+            columns: vec![TableColumn {
+                table: "/x/rc_ac.raw".to_string(),
+                plot: 0,
+                column: "OUT".to_string(),
+            }],
+            log_f: true,
+            y: YAxis::Phase,
+            ..SpectrumPane::default()
+        };
+        let text = ron::to_string(&pane).unwrap();
+        let back: SpectrumPane = ron::from_str(&text).unwrap();
+        assert_eq!(back, pane);
+        // a pane saved before tables were kept
+        let old: SpectrumPane = ron::from_str("(open: true, range_db: 60.0)").unwrap();
+        assert!(old.open && old.columns.is_empty() && old.range_db == 60.0);
+    }
 }

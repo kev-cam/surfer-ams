@@ -54,6 +54,12 @@ static WAVEFORM_FILE_FILTER: FileFilter = FileFilter {
     extensions: &["vcd", "fst", "ghw", TRANSACTIONS_FILE_EXTENSION],
 };
 
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) static FREQ_TABLE_FILTER: FileFilter = FileFilter {
+    name: "SPICE results (*.raw, *.prn)",
+    extensions: &["raw", "prn"],
+};
+
 static COMMAND_FILE_FILTER: FileFilter = FileFilter {
     name: "Command-file (*.sucl)",
     extensions: &["sucl"],
