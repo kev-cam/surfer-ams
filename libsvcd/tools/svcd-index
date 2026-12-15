@@ -1,0 +1,115 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-FileCopyrightText: 2026 D. Kevin Cameron
+#
+# svcd-index: the machine's Super-VCD index server (Valkey or Redis, RESP2),
+# on a unix socket, for writers and `svcd find` to share day to day.
+#
+#   svcd-index start [-g GROUP]   start it (GROUP: users who may use it)
+#   svcd-index ensure [-g GROUP]  start it unless it answers (for cron)
+#   svcd-index stop
+#   svcd-index status             address, keys, runs; exit 1 if down
+#   svcd-index env                the SVCD_INDEX line for a shell, if up
+#
+# Socket: $SVCD_INDEX_SOCKET, default /tmp/svcd-index/valkey.sock.  Data
+# (append-only file, log, pid): $SVCD_INDEX_DATA, default
+# ~/.local/state/svcd-index.  Server: $VALKEY_SERVER, else valkey-server or
+# redis-server on PATH, else ~/.local/valkey-*/usr/bin/valkey-server.
+# GROUP ($SVCD_INDEX_GROUP): the socket's directory is given to the group
+# (setgid, 2750) and the socket is 770, so the group's users can write runs
+# into the index; without one only the owner can.  The index is never the
+# truth (svcd reindex rebuilds it from the stores), so losing it loses
+# nothing but lookups.
+#
+# The server keeps Valkey's defaults that stop a client from writing files
+# or loading code as the server's user (protected configs, no DEBUG, no
+# MODULE); they are passed explicitly so a config file cannot turn them on.
+set -eu
+
+sock=${SVCD_INDEX_SOCKET:-/tmp/svcd-index/valkey.sock}
+data=${SVCD_INDEX_DATA:-${XDG_STATE_HOME:-$HOME/.local/state}/svcd-index}
+group=${SVCD_INDEX_GROUP:-}
+
+die() { echo "svcd-index: $*" >&2; exit 1; }
+
+find_server() {
+    srv=${VALKEY_SERVER:-}
+    if [ -z "$srv" ]; then
+        for c in valkey-server redis-server; do
+            if command -v "$c" >/dev/null 2>&1; then srv=$(command -v "$c"); break; fi
+        done
+    fi
+    if [ -z "$srv" ]; then
+        for c in "$HOME"/.local/valkey-*/usr/bin/valkey-server; do
+            [ -x "$c" ] && srv=$c
+        done
+    fi
+    [ -n "$srv" ] || die "no valkey-server or redis-server (set VALKEY_SERVER)"
+    cli=$(dirname "$srv")/valkey-cli
+    [ -x "$cli" ] || cli=$(dirname "$srv")/redis-cli
+    [ -x "$cli" ] || die "no valkey-cli or redis-cli beside $srv"
+}
+
+up() { [ -S "$sock" ] && "$cli" -s "$sock" ping 2>/dev/null | grep -q PONG; }
+
+start() {
+    if up; then die "already running on $sock"; fi
+    dir=$(dirname "$sock")
+    mkdir -p "$data"
+    if [ -e "$dir" ] && [ ! -O "$dir" ]; then
+        die "$dir belongs to another user; set SVCD_INDEX_SOCKET"
+    fi
+    mkdir -p "$dir"
+    perm=700
+    if [ -n "$group" ]; then
+        chgrp "$group" "$dir" || die "cannot give $dir to group $group"
+        chmod 2750 "$dir"
+        perm=770
+    else
+        chmod 700 "$dir"
+    fi
+    rm -f "$sock"
+    "$srv" --port 0 --unixsocket "$sock" --unixsocketperm "$perm" \
+           --dir "$data" --appendonly yes --appendfsync everysec --save '' \
+           --enable-protected-configs no --enable-debug-command no --enable-module-command no \
+           --daemonize yes --pidfile "$data/valkey.pid" --logfile "$data/valkey.log"
+    n=0
+    while ! up; do
+        n=$((n+1)); [ $n -lt 50 ] || die "server did not answer on $sock (see $data/valkey.log)"
+        sleep 0.1
+    done
+    echo "svcd-index: running on $sock (data $data${group:+, group $group})"
+}
+
+stop() {
+    up || { echo "svcd-index: not running on $sock"; return 0; }
+    "$cli" -s "$sock" shutdown >/dev/null 2>&1 || :
+    n=0
+    while up; do n=$((n+1)); [ $n -lt 50 ] || die "server on $sock did not stop"; sleep 0.1; done
+    echo "svcd-index: stopped"
+}
+
+status() {
+    if ! up; then echo "svcd-index: not running on $sock"; exit 1; fi
+    keys=$("$cli" -s "$sock" dbsize)
+    runs=$("$cli" -s "$sock" zcard wdb:runs)
+    echo "svcd-index: running on $sock: $keys keys, $runs runs (SVCD_INDEX=unix:$sock)"
+}
+
+cmd=${1:-status}
+[ $# -gt 0 ] && shift
+while [ $# -gt 0 ]; do
+    case $1 in
+        -g) [ $# -ge 2 ] || die "-g needs a group"; group=$2; shift 2 ;;
+        *) die "unknown argument $1 (svcd-index start|ensure|stop|status|env [-g GROUP])" ;;
+    esac
+done
+find_server
+case $cmd in
+    start) start ;;
+    ensure) up || start >/dev/null ;;
+    stop) stop ;;
+    status) status ;;
+    env) up && echo "export SVCD_INDEX=unix:$sock" ;;
+    *) die "unknown command $cmd (svcd-index start|ensure|stop|status|env [-g GROUP])" ;;
+esac

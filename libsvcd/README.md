@@ -452,6 +452,25 @@ No server is needed to build or use libsvcd.  For the tests,
 `valkey-server` from Debian's package runs as any user (unpacked with
 `dpkg-deb -x` under `~/.local`).
 
+For day-to-day use, `tools/svcd-index` runs one server per machine on a
+unix socket (default `/tmp/svcd-index/valkey.sock`), keeping its data in
+`~/.local/state/svcd-index` (append-only file) so the index survives a
+restart:
+
+    svcd-index start -g users     # the group's users may write runs into it
+    svcd-index ensure -g users    # start it unless it answers (cron: @reboot, */10)
+    svcd-index status             # address, keys, runs
+    eval "$(svcd-index env)"      # SVCD_INDEX for this shell, when it is up
+    svcd-index stop
+
+The server keeps Valkey's defaults that stop a client from writing files
+or loading code as the server's user (protected configs such as `dir`, no
+`DEBUG`, no `MODULE`), passed explicitly.  A shell profile can set
+`SVCD_INDEX` only when the socket is there, so that writers on a machine
+without the server stay quiet:
+
+    [ -S /tmp/svcd-index/valkey.sock ] && export SVCD_INDEX=unix:/tmp/svcd-index/valkey.sock
+
 ## Surfer
 
 Surfer opens a store like a file: `surfer x.svcd` (any directory with a
