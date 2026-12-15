@@ -43,8 +43,9 @@ static int fail(char *err, size_t errlen, const char *fmt, ...)
  */
 struct svcd_spice {
     svcd_nvcw *w;
-    size_t n, axis;
-    int *var;            /* the nvcw variable of each raw variable */
+    size_t n, axis;      /* the store's variables (a complex raw variable
+                            is two), and which one is the axis */
+    int *var;            /* the nvcw variable of each of them */
     double *prev;        /* the point given last, not written yet */
     double *level;       /* the last event written per variable */
     double *slope;
@@ -82,9 +83,19 @@ static int declare(svcd_spice *s, const svcd_spice_opts *o)
     char *scope = clean_name(o->scope ? o->scope : "spice");
     int r = scope && svcd_nvcw_scope(s->w, "module", scope) >= 0 ? 0 : -1;
     free(scope);
+    const size_t parts = o->complex ? 2 : 1;
     for (size_t i = 0; r == 0 && i < s->n; ++i) {
-        char *name = clean_name(o->names[i]);
-        const char *unit = o->units ? o->units[i] : NULL;
+        const size_t rv = i / parts; /* the raw variable */
+        char *name = clean_name(o->names[rv]);
+        if (name && parts == 2) {
+            /* re(NAME), im(NAME): Xyce's names for the parts */
+            size_t len = strlen(name) + 5;
+            char *part = (char *)malloc(len);
+            if (part) snprintf(part, len, "%s(%s)", i % 2 ? "im" : "re", name);
+            free(name);
+            name = part;
+        }
+        const char *unit = o->units ? o->units[rv] : NULL;
         s->var[i] = name ? svcd_nvcw_real(s->w, name, 0, unit && *unit ? unit : NULL) : -1;
         free(name);
         r = s->var[i] < 0 ? -1 : 0;
@@ -107,8 +118,11 @@ svcd_spice *svcd_spice_open(const char *dir, const svcd_spice_opts *o, char *err
         fail(err, errlen, "svcd_spice_open: the header has no %s", SVCD_SPICE_POINTS);
         return NULL;
     }
-    /* The finest unit the run fits, with room: 2^62 units */
+    /* The finest unit the run fits, with room: 2^62 units.  Not given: 1 fs
+     * (4600 s), or for an axis in Hz 1 uHz (4.6 THz) */
     int32_t exp = -15;
+    const char *axis_unit = o->units ? o->units[o->axis] : NULL;
+    if (o->t_stop <= 0 && axis_unit && !strcmp(axis_unit, "Hz")) exp = -6;
     if (o->t_stop > 0) {
         static const int32_t exps[] = {-18, -15, -12, -9, -6, -3, 0};
         for (size_t i = 0; i < sizeof exps / sizeof exps[0]; ++i) {
@@ -126,8 +140,8 @@ svcd_spice *svcd_spice_open(const char *dir, const svcd_spice_opts *o, char *err
         return NULL;
     }
     snprintf(info, infolen, "%s%s", SVCD_SPICE_INFO, o->header);
-    s->n = o->nvars;
-    s->axis = o->axis;
+    s->n = o->complex ? 2 * o->nvars : o->nvars;
+    s->axis = o->complex ? 2 * o->axis : o->axis;
     s->exp = exp;
     s->var = (int *)calloc(s->n, sizeof *s->var);
     s->prev = (double *)calloc(s->n, sizeof *s->prev);
@@ -195,7 +209,7 @@ static int write_point(svcd_spice *s, const double *p, const double *next)
     const size_t ax = s->axis;
     point_time(s, p[ax], &t);
     if (svcd_nvcw_time(s->w, &t) < 0) return -1;
-    /* the axis: its exact time, every point (the point is a step of the
+    /* the axis: its exact value, every point (the point is a step of the
      * store even where nothing else changes) */
     if (svcd_nvcw_level(s->w, s->var[ax], p[ax]) < 0) return -1;
     const double dt = next ? next[ax] - p[ax] : 0.0;

@@ -3,11 +3,14 @@
  *
  * A SPICE run as a store, and the SPICE3 raw file of it made again.
  *
- * What an analog simulator (Xyce, VACASK) writes instead of the binary raw
- * file of a transient run: an nvc-dialect store (svcd_nvcw) of its real
- * variables as events, each accepted point a level with the slope to the
- * next accepted point, so the store is the straight lines between the
- * points -- what a raw file's reader draws.  An event is written when the
+ * What an analog simulator (Xyce, VACASK) writes instead of a binary raw
+ * file: an nvc-dialect store (svcd_nvcw) of its variables as events, each
+ * point a level with the slope to the next point, so the store is the
+ * straight lines between the points -- what a raw file's reader draws.
+ * The axis is the store's time: a transient's time, or the frequency of an
+ * AC, noise or harmonic-balance run (Hz counted as s), or a sweep's
+ * parameter.  Complex data (svcd_spice_opts.complex) is two real variables
+ * per raw variable, "re(NAME)" and "im(NAME)", in the raw file's order.  An event is written when the
  * next point is given (the slope is known then, exactly); the last point
  * is a level.  The points' exact double times are kept (the axis is a
  * variable, as in the raw file), and so is the raw file's header text:
@@ -18,7 +21,7 @@
  *   s = svcd_spice_open(dir, &o, err, sizeof err);   (o: header, variables,
  *                                                     raw: "tran1.raw")
  *   for each accepted point:
- *       svcd_spice_point(s, values);   (values[o.axis]: time in s)
+ *       svcd_spice_point(s, values);   (values[o.axis]: the axis, e.g. time in s)
  *   svcd_spice_close(s, err, sizeof err);
  *
  * The raw file appears where the simulator would have written it,
@@ -57,28 +60,36 @@ typedef struct svcd_spice svcd_spice;
 typedef struct svcd_spice_opts {
     /* The raw file's header as the simulator writes it, from "Title:" to
      * "Binary:\n" included, with SVCD_SPICE_POINTS where the number of
-     * points goes.  Real data only, one double per variable per point. */
+     * points goes.  One double per variable per point, two (real,
+     * imaginary) with complex. */
     const char *header;
     size_t nvars;             /* variables, as in the raw file */
     const char *const *names; /* as in the header ("time", "v(out)") */
     const char *const *units; /* physical units ("s", "V", "A"), NULL or
                                  entries NULL: none */
     const char *scope;        /* the scope the variables are in ("tran1") */
-    double t_stop;            /* the run's end, s: picks the store unit (the
-                                 finest of as .. s it fits); 0: 1 fs */
-    size_t axis;              /* which variable is time (0 unless a sweep's
-                                 parameters come first) */
+    double t_stop;            /* the axis's last value (s, Hz): picks the
+                                 store unit (the finest of as .. s it fits);
+                                 0: 1 fs, or 1 uHz for an axis whose unit
+                                 is "Hz" (up to 4.6 THz) */
+    size_t axis;              /* which variable is the axis: time, frequency
+                                 (0 unless a sweep's parameters come first) */
     const char *raw;          /* the raw file, where the simulator would have
                                  written it (NULL: none): made at the open as
                                  svcd_spice_link_raw() makes it, so a link
                                  shows the run as it goes (and as far as it
                                  got if the run is killed); a file is written
                                  at the close */
+    int complex;              /* complex data ("Flags: complex"): each point
+                                 is 2 * nvars doubles, real and imaginary
+                                 parts, as in the raw file; the axis is the
+                                 real part of its variable */
 } svcd_spice_opts;
 
 svcd_spice *svcd_spice_open(const char *dir, const svcd_spice_opts *o, char *err,
                             size_t errlen);
-/* One accepted point: the variables' values, values[axis] the time in s.
+/* One point: the variables' values (2 * nvars with complex), the axis's
+ * value at values[axis] (values[2 * axis] with complex), the time in s.
  * The store's time goes on: a point no later than the one before is
  * written one store unit after it, and a point earlier than it (the next
  * run of a sweep, from 0 again) starts a stretch of store time after it;

@@ -86,7 +86,7 @@ static void empty(const char *dir)
 {
     char store[4096], err[512] = "";
     snprintf(store, sizeof store, "%s/empty.svcd", dir);
-    svcd_spice_opts o = {header, NV, names, units, "tran1", 3e-6, 0, NULL};
+    svcd_spice_opts o = {header, NV, names, units, "tran1", 3e-6, 0, NULL, 0};
     svcd_spice *s = svcd_spice_open(store, &o, err, sizeof err);
     if (!s) die(err);
     if (svcd_spice_close(s, err, sizeof err)) die(err);
@@ -102,10 +102,11 @@ static void empty(const char *dir)
 
 static svcd_nvc_event vout;
 static int found;
+static uint32_t want_var = 1; /* the variable on_event keeps */
 static void on_event(void *user, const svcd_nvc_event *ev)
 {
     (void)user;
-    if (ev->var == 1) {
+    if (ev->var == want_var) {
         vout = *ev;
         found = 1;
     }
@@ -129,7 +130,7 @@ static void sweep(const char *dir)
     static const char *const sn[3] = {"scale", "time", "1"};
     char store[4096], err[512] = "";
     snprintf(store, sizeof store, "%s/sweep.svcd", dir);
-    svcd_spice_opts o = {sh, 3, sn, NULL, "tran1", 0, 1, NULL};
+    svcd_spice_opts o = {sh, 3, sn, NULL, "tran1", 0, 1, NULL, 0};
     svcd_spice *s = svcd_spice_open(store, &o, err, sizeof err);
     if (!s) die(err);
     char *raw;
@@ -157,13 +158,111 @@ static void sweep(const char *dir)
     if (svcd_spice_open(store, &o, err, sizeof err)) die("an axis past the variables opened");
 }
 
+static char *names_seen;
+static void note_name(void *user, const char *path, uint32_t var, uint32_t handle)
+{
+    (void)user;
+    (void)handle;
+    size_t len = names_seen ? strlen(names_seen) : 0;
+    names_seen = (char *)realloc(names_seen, len + strlen(path) + 16);
+    sprintf(names_seen + len, "%u:%s ", var, path);
+}
+
+/* An AC run as VACASK and Xyce write it: complex, the frequency the axis
+ * (its imaginary part 0), a log sweep, and a second run of a sweep (the
+ * frequency from the start again) */
+static void ac(const char *dir)
+{
+    static const char ah[] = "Title: ac\n"
+                             "Date: x\n"
+                             "Plotname: AC Analysis\n"
+                             "Flags: complex\n"
+                             "No. Variables: 3\n"
+                             "No. Points: " SVCD_SPICE_POINTS "        \n"
+                             "Variables:\n"
+                             "\t0\tfrequency\tfrequency\n"
+                             "\t1\tv(out)\tvoltage\n"
+                             "\t2\ti(vin)\tcurrent\n"
+                             "Binary:\n";
+    static const char *const an[3] = {"frequency", "v(out)", "i(vin)"};
+    static const char *const au[3] = {"Hz", "V", "A"};
+    enum { PER = 61 };
+    char store[4096], err[512] = "";
+    snprintf(store, sizeof store, "%s/ac.svcd", dir);
+    /* (no end given: the unit for an axis in Hz, 1 uHz) */
+    svcd_spice_opts o = {ah, 3, an, au, "ac1", 0, 0, NULL, 1};
+    svcd_spice *s = svcd_spice_open(store, &o, err, sizeof err);
+    if (!s) die(err);
+    char *raw;
+    size_t rawlen;
+    FILE *want = open_memstream(&raw, &rawlen);
+    const char *m = strstr(ah, SVCD_SPICE_POINTS);
+    fprintf(want, "%.*s%-16d%s", (int)(m - ah), ah, 2 * PER, m + strlen(SVCD_SPICE_POINTS) + 8);
+    double first[6] = {0}, second[6] = {0};
+    for (int run = 0; run < 2; ++run)
+        for (int k = 0; k < PER; ++k) {
+            /* 1 Hz .. 1 GHz, 10 points a decade; an RC low-pass at 1 kHz */
+            const double f = pow(10.0, k / 10.0 + (run ? 0.05 : 0.0));
+            const double x = f / 1e3 * (run ? 2.0 : 1.0);
+            const double d = 1 + x * x;
+            double v[6] = {f, 0.0, 1 / d, -x / d, -x * x / d * 1e-3, x / d * 1e-3};
+            if (run == 0 && k == 20) memcpy(first, v, sizeof v);
+            if (run == 0 && k == 21) memcpy(second, v, sizeof v);
+            fwrite(v, sizeof(double), 6, want);
+            if (svcd_spice_point(s, v)) die("svcd_spice_point (ac)");
+        }
+    fclose(want);
+    if (svcd_spice_close(s, err, sizeof err)) die(err);
+    char *got;
+    size_t gotlen;
+    if (svcd_spice_raw_mem(store, &got, &gotlen, NULL, err, sizeof err)) die(err);
+    if (gotlen != rawlen || memcmp(got, raw, rawlen)) die("the AC run's raw file differs");
+    printf("ac: %zu bytes, complex, identical\n", gotlen);
+    /* the store's variables: the parts, in the raw file's order */
+    svcd_store *st = svcd_store_open(store, err, sizeof err);
+    if (!st) die(err);
+    free(names_seen);
+    names_seen = NULL;
+    if (svcd_nvc_names(st, note_name, NULL, err, sizeof err) < 0) die(err);
+    if (!names_seen || !strstr(names_seen, "0:ac1.re(frequency) ") ||
+        !strstr(names_seen, "1:ac1.im(frequency) ") || !strstr(names_seen, "2:ac1.re(v(out)) ") ||
+        !strstr(names_seen, "3:ac1.im(v(out)) ") || !strstr(names_seen, "5:ac1.im(i(vin)) ")) {
+        fprintf(stderr, "spice_rt: ac: variables %s\n", names_seen ? names_seen : "(none)");
+        die("the AC run's variables");
+    }
+    /* between two points (100 Hz .. 126 Hz): re(v(out)) on the straight line */
+    {
+        uint64_t ta = (uint64_t)(first[0] * 1e6 + 0.5), tb = (uint64_t)(second[0] * 1e6 + 0.5);
+        uint64_t tm = ta + (tb - ta) / 2;
+        svcd_time t;
+        svcd_time_set(&t, tm, 0, -6);
+        found = 0;
+        want_var = 2; /* re(v(out)) */
+        if (svcd_nvc_reals_at(st, &t, NULL, 0, on_event, NULL, err, sizeof err) < 0) die(err);
+        want_var = 1;
+        if (!found) die("ac: no re(v(out)) between points");
+        const double f = (double)(tm - ta) / (double)(tb - ta);
+        const double line = first[2] + (second[2] - first[2]) * f;
+        const double at = svcd_analog_eval(vout.level, vout.slope,
+                                           (vout.flags & SVCD_NVC_EV_SLOPE) != 0, &t, &vout.t_event);
+        if (fabs(at - line) > 1e-9 * fabs(line)) {
+            fprintf(stderr, "spice_rt: ac: re(v(out)) between points %.17g, the line %.17g\n", at, line);
+            exit(1);
+        }
+        printf("ac: between points on the line\n");
+    }
+    svcd_store_close(st);
+    free(raw);
+    free(got);
+}
+
 static int killed(const char *dir, const char *rawpath)
 {
     char store[4096], err[512] = "";
     snprintf(store, sizeof store, "%s/killed.svcd", dir);
     pid_t pid = fork();
     if (pid == 0) {
-        svcd_spice_opts o = {header, NV, names, units, "tran1", 3e-6, 0, rawpath};
+        svcd_spice_opts o = {header, NV, names, units, "tran1", 3e-6, 0, rawpath, 0};
         svcd_spice *s = svcd_spice_open(store, &o, err, sizeof err);
         if (!s) {
             fprintf(stderr, "spice_rt: %s\n", err);
@@ -204,7 +303,7 @@ int main(int argc, char **argv)
     char store[4096], err[512] = "";
     snprintf(store, sizeof store, "%s/run.svcd", argv[1]);
 
-    svcd_spice_opts o = {header, NV, names, units, "tran1", 3e-6, 0, NULL};
+    svcd_spice_opts o = {header, NV, names, units, "tran1", 3e-6, 0, NULL, 0};
     svcd_spice *s = svcd_spice_open(store, &o, err, sizeof err);
     if (!s) die(err);
 
@@ -277,6 +376,7 @@ int main(int argc, char **argv)
     }
 
     sweep(argv[1]);
+    ac(argv[1]);
     empty(argv[1]);
 
     if (argc >= 4 && !strcmp(argv[2], "link")) {
