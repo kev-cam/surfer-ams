@@ -32,6 +32,9 @@ group=${SVCD_INDEX_GROUP:-}
 
 die() { echo "svcd-index: $*" >&2; exit 1; }
 
+# The server and its client: needed to start and stop it.  status and env
+# make do with `svcd find` when this user has neither (the server is often
+# another user's).
 find_server() {
     srv=${VALKEY_SERVER:-}
     if [ -z "$srv" ]; then
@@ -44,13 +47,21 @@ find_server() {
             [ -x "$c" ] && srv=$c
         done
     fi
-    [ -n "$srv" ] || die "no valkey-server or redis-server (set VALKEY_SERVER)"
+    if [ -z "$srv" ]; then why="no valkey-server or redis-server (set VALKEY_SERVER)"; return 1; fi
     cli=$(dirname "$srv")/valkey-cli
     [ -x "$cli" ] || cli=$(dirname "$srv")/redis-cli
-    [ -x "$cli" ] || die "no valkey-cli or redis-cli beside $srv"
+    if [ ! -x "$cli" ]; then why="no valkey-cli or redis-cli beside $srv"; cli=; return 1; fi
 }
 
-up() { [ -S "$sock" ] && "$cli" -s "$sock" ping 2>/dev/null | grep -q PONG; }
+cli=
+up() {
+    [ -S "$sock" ] || return 1
+    if [ -n "$cli" ]; then
+        "$cli" -s "$sock" ping 2>/dev/null | grep -q PONG
+    else
+        svcd -x "unix:$sock" find -n 1 >/dev/null 2>&1
+    fi
+}
 
 start() {
     if up; then die "already running on $sock"; fi
@@ -91,9 +102,13 @@ stop() {
 
 status() {
     if ! up; then echo "svcd-index: not running on $sock"; exit 1; fi
-    keys=$("$cli" -s "$sock" dbsize)
-    runs=$("$cli" -s "$sock" zcard wdb:runs)
-    echo "svcd-index: running on $sock: $keys keys, $runs runs (SVCD_INDEX=unix:$sock)"
+    if [ -n "$cli" ]; then
+        keys=$("$cli" -s "$sock" dbsize)
+        runs=$("$cli" -s "$sock" zcard wdb:runs)
+        echo "svcd-index: running on $sock: $keys keys, $runs runs (SVCD_INDEX=unix:$sock)"
+    else
+        echo "svcd-index: running on $sock (SVCD_INDEX=unix:$sock)"
+    fi
 }
 
 cmd=${1:-status}
@@ -104,7 +119,10 @@ while [ $# -gt 0 ]; do
         *) die "unknown argument $1 (svcd-index start|ensure|stop|status|env [-g GROUP])" ;;
     esac
 done
-find_server
+case $cmd in
+    start|ensure|stop) find_server || die "$why" ;;
+    status|env) find_server || : ;;
+esac
 case $cmd in
     start) start ;;
     ensure) up || start >/dev/null ;;
