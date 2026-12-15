@@ -322,7 +322,7 @@ impl SystemState {
             .add_closing_menu(msgs, ui);
             b(
                 "Toggle spectrum pane",
-                if self.spectrum.open {
+                if self.user.spectrum.open {
                     Message::SpectrumClose
                 } else {
                     Message::SpectrumAdd(None)

@@ -682,12 +682,12 @@ impl SystemState {
                     {
                         self.load_variables(cmd);
                     }
-                    self.spectrum.add(scope);
+                    self.user.spectrum.add(scope);
                 }
-                self.spectrum.open = true;
+                self.user.spectrum.open = true;
             }
-            Message::SpectrumRemove(scope) => self.spectrum.remove(&scope),
-            Message::SpectrumClose => self.spectrum.open = false,
+            Message::SpectrumRemove(scope) => self.user.spectrum.remove(&scope),
+            Message::SpectrumClose => self.user.spectrum.open = false,
             Message::SpectrumPowerRow(scope) => {
                 let waves = self.user.waves.as_ref()?;
                 let Some(record) = crate::spectrum::spectrum_of(waves.inner.as_waves()?, &scope)
@@ -725,8 +725,8 @@ impl SystemState {
                 self.invalidate_draw_commands();
             }
             Message::SpectrumSetMode(mode) => {
-                self.spectrum.mode = mode;
-                self.spectrum.open = true;
+                self.user.spectrum.mode = mode;
+                self.user.spectrum.open = true;
             }
             Message::SetCursorWindowVisible(visibility) => {
                 self.user.show_cursor_window = visibility;

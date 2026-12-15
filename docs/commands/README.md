@@ -374,7 +374,9 @@ The spectrum pane at the bottom of the window shows the spectrum in force at the
 (each line a stem, in dBm with the amplitudes taken as √W, or dB or magnitude; lines in FFT or
 natural order) or a waterfall of the visible time range (frequency across, time down; a click
 moves the cursor to the event there).  A record's right-click menu in the hierarchy has
-"Show spectrum", and View has "Toggle spectrum pane".
+"Show spectrum", and View has "Toggle spectrum pane".  A state file keeps the pane (open or
+closed, the spectra in it, the mode, scale, order and range); loading one loads the lines of
+the spectra it shows, in the pane and as power rows.
 
 * ``spectrum_add <SCOPE_NAME>``
 

@@ -85,6 +85,10 @@ pub struct UserState {
     #[serde(default)]
     pub(crate) live_session_restore: Option<AutoLoad>,
 
+    /// The spectrum pane: whether it is open, the spectra it shows and how
+    #[serde(default)]
+    pub(crate) spectrum: crate::spectrum::SpectrumPane,
+
     pub(crate) waves: Option<WaveData>,
     pub(crate) drag_started: bool,
     pub(crate) drag_source_idx: Option<VisibleItemIndex>,
@@ -186,6 +190,7 @@ impl Default for UserState {
     fn default() -> Self {
         Self {
             config: SurferConfig::default(),
+            spectrum: crate::spectrum::SpectrumPane::default(),
             show_hierarchy: None,
             show_menu: None,
             show_ticks: None,
@@ -692,6 +697,13 @@ impl SystemState {
         };
         if let Some(load_commands) = load_commands {
             self.load_variables(load_commands);
+        }
+        // the spectra the state shows draw from every line of their records
+        if let Some(waves) = &self.user.waves {
+            let vars = crate::spectrum::shown_variables(waves, &self.user.spectrum);
+            if !vars.is_empty() {
+                self.update(Message::LoadVariables(vars));
+            }
         }
 
         // reset drag to avoid confusion

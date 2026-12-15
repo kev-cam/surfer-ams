@@ -4411,7 +4411,7 @@ snapshot_ui_with_file_and_msgs! {spectrum_at_cursor, "examples/spectrum.vcd", [
 
 // ... each set on its own
 snapshot_ui_with_file_and_msgs! {spectrum_at_cursor_each_set, "examples/spectrum.vcd",
-    (|state: &mut SystemState| state.spectrum.split = true), [
+    (|state: &mut SystemState| state.user.spectrum.split = true), [
     Message::SpectrumAdd(Some(ScopeRef::from_strs(&["top", "pin"]))),
     Message::CursorSet(BigInt::from(41)),
 ]}
@@ -4433,3 +4433,63 @@ snapshot_ui_with_file_and_msgs! {spectrum_power_row, "examples/spectrum.vcd", [
     Message::SpectrumPowerRow(ScopeRef::from_strs(&["top", "pin"])),
     Message::CursorSet(BigInt::from(44)),
 ]}
+
+// The spectrum pane is kept in the state file: a waterfall with its range
+// and a power row, saved and loaded into a Surfer that has just opened the
+// file, come back as they were
+snapshot_ui!(spectrum_saved_and_loaded, || {
+    let save_file = Utf8PathBuf::from_path_buf(
+        env::temp_dir().join(format!("spectrum_saved_and_loaded.{STATE_FILE_EXTENSION}")),
+    )
+    .unwrap();
+    let open = || {
+        let mut state = SystemState::new_default_config()
+            .unwrap()
+            .with_params(StartupParams {
+                waves: Some(WaveSource::File(
+                    get_project_root()
+                        .unwrap()
+                        .join("examples/spectrum.vcd")
+                        .try_into()
+                        .unwrap(),
+                )),
+                ..Default::default()
+            });
+        wait_for_waves_fully_loaded(&mut state, 10);
+        state
+    };
+    let pin = ScopeRef::from_strs(&["top", "pin"]);
+
+    let mut state = open();
+    for msg in [
+        Message::SetMenuVisible(false),
+        Message::SetSidePanelVisible(false),
+        Message::SetToolbarVisible(false),
+        Message::SetOverviewVisible(false),
+        Message::SpectrumPowerRow(pin.clone()),
+        Message::SpectrumAdd(Some(pin.clone())),
+        Message::SpectrumSetMode(crate::spectrum::SpectrumMode::Waterfall),
+        Message::CursorSet(BigInt::from(44)),
+    ] {
+        state.update(msg);
+    }
+    state.user.spectrum.range_db = 40.0;
+    state.user.spectrum.scale = crate::spectrum::PowerScale::Db;
+    wait_for_waves_fully_loaded(&mut state, 10);
+    let saved = state.user.spectrum.clone();
+    state.update(Message::SaveStateFile(Some(save_file.clone())));
+
+    let mut state = open();
+    assert!(!state.user.spectrum.open);
+    state.update(Message::LoadStateFile(Some(save_file.clone())));
+    handle_messages_until(
+        &mut state,
+        |msg| matches!(&msg, Message::SignalsLoaded(..)),
+        10,
+    );
+    wait_for_waves_fully_loaded(&mut state, 10);
+    std::fs::remove_file(save_file).unwrap();
+
+    assert_eq!(state.user.spectrum, saved);
+    state
+});

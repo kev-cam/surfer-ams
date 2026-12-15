@@ -197,7 +197,7 @@ pub fn find_spectra(waves: &WaveContainer, limit: usize) -> Vec<SpectrumRecord> 
 }
 
 /// Where line `k` of `n` sits, in lines from the carrier
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub enum LineOrder {
     /// `k` for the lower half, `k - n` for the upper (stat-sim's)
     #[default]
@@ -218,7 +218,7 @@ impl LineOrder {
 }
 
 /// How the power of a line is shown
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub enum PowerScale {
     /// 10 log10(P / 1 mW), the amplitudes taken as √W
     #[default]
@@ -720,8 +720,10 @@ struct WaterfallKey {
     range: u32,
 }
 
-/// The spectrum pane
-#[derive(Default)]
+/// The spectrum pane: what it shows and how, kept in the state file
+/// (`UserState::spectrum`)
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct SpectrumPane {
     pub open: bool,
     /// The spectra shown, in the order they were added
@@ -736,20 +738,33 @@ pub struct SpectrumPane {
     pub range_db: f32,
     /// The spectrum the waterfall is of (index into `shown`)
     pub waterfall_of: usize,
+}
+
+impl Default for SpectrumPane {
+    fn default() -> Self {
+        SpectrumPane {
+            open: false,
+            shown: vec![],
+            mode: SpectrumMode::default(),
+            scale: PowerScale::default(),
+            order: LineOrder::default(),
+            split: false,
+            range_db: 80.0,
+            waterfall_of: 0,
+        }
+    }
+}
+
+/// What the spectrum pane keeps from one frame to the next, not saved
+/// (`SystemState::spectrum_view`)
+#[derive(Default)]
+pub struct SpectrumView {
     /// The size of the waterfall's plot area when last drawn, points
     waterfall_px: Option<egui::Vec2>,
     texture: Option<(WaterfallKey, TextureHandle, (f64, f64), f64)>,
 }
 
 impl SpectrumPane {
-    #[must_use]
-    pub fn new() -> Self {
-        SpectrumPane {
-            range_db: 80.0,
-            ..Default::default()
-        }
-    }
-
     pub fn add(&mut self, scope: ScopeRef) {
         if !self.shown.contains(&scope) {
             self.shown.push(scope);
@@ -777,7 +792,7 @@ const COLORS: [Color32; 6] = [
 impl SystemState {
     /// The spectrum pane, at the bottom of the window
     pub(crate) fn add_spectrum_panel(&mut self, ui: &mut Ui, msgs: &mut Vec<Message>) {
-        if !self.spectrum.open {
+        if !self.user.spectrum.open {
             return;
         }
         egui::Panel::bottom("spectrum")
@@ -808,7 +823,8 @@ impl SystemState {
         let timescale = wc.metadata().timescale;
         let tick = f64::from(timescale.multiplier.unwrap_or(1))
             * 10f64.powi(i32::from(timescale.unit.exponent()));
-        let pane = &mut self.spectrum;
+        let pane = &mut self.user.spectrum;
+        let view = &mut self.spectrum_view;
 
         // the controls
         let mut add = None;
@@ -1064,7 +1080,7 @@ impl SystemState {
                 // texture is never scaled down (which would drop rows, short bursts with them)
                 // (the plot's area of the frame before: the image fills it)
                 let px =
-                    pane.waterfall_px.unwrap_or(ui.available_size()) * ui.ctx().pixels_per_point();
+                    view.waterfall_px.unwrap_or(ui.available_size()) * ui.ctx().pixels_per_point();
                 let rows = (px.y as usize).clamp(16, 4096);
                 let max_cols = (px.x as usize).clamp(16, 4096);
                 let key = WaterfallKey {
@@ -1078,8 +1094,8 @@ impl SystemState {
                     scale: pane.scale,
                     range: pane.range_db as u32,
                 };
-                if pane.texture.as_ref().is_none_or(|(k, ..)| *k != key) {
-                    pane.texture = waterfall_image(
+                if view.texture.as_ref().is_none_or(|(k, ..)| *k != key) {
+                    view.texture = waterfall_image(
                         &h,
                         (t0, t1),
                         rows,
@@ -1100,7 +1116,7 @@ impl SystemState {
                         (key.clone(), texture, span, peak)
                     });
                 }
-                let Some((_, texture, (f0, f1), peak)) = &pane.texture else {
+                let Some((_, texture, (f0, f1), peak)) = &view.texture else {
                     ui.label("No signal in the visible time range");
                     return;
                 };
@@ -1132,7 +1148,7 @@ impl SystemState {
                         }
                         plot_ui.pointer_coordinate()
                     });
-                pane.waterfall_px = Some(response.transform.frame().size());
+                view.waterfall_px = Some(response.transform.frame().size());
                 if response.response.clicked()
                     && let Some(p) = response.inner
                     && let Some(e) = h.event_at((-p.y).max(0.0) as u64)
@@ -1154,6 +1170,38 @@ impl SystemState {
 #[must_use]
 pub fn record_of_field(waves: &WaveContainer, variable: &VariableRef) -> Option<SpectrumRecord> {
     spectrum_of(waves, &variable.path)
+}
+
+/// The variables of the spectra `waves` shows, in the pane (`pane`) and as
+/// power rows: what a state file needs loaded once it is loaded
+#[must_use]
+pub fn shown_variables(waves: &WaveData, pane: &SpectrumPane) -> Vec<VariableRef> {
+    let Some(wc) = waves.inner.as_waves() else {
+        return vec![];
+    };
+    let rows = waves
+        .displayed_items
+        .values()
+        .filter_map(|item| match item {
+            crate::displayed_item::DisplayedItem::Variable(var)
+                if var.analog.as_ref().is_some_and(|a| {
+                    a.settings.view == crate::displayed_item::AnalogView::SpectrumPower
+                }) =>
+            {
+                record_of_field(wc, &var.variable_ref)
+            }
+            _ => None,
+        });
+    let in_pane = pane.shown.iter().filter_map(|s| spectrum_of(wc, s));
+    let mut vars: Vec<VariableRef> = vec![];
+    for record in in_pane.chain(rows) {
+        for v in record.variables() {
+            if !vars.contains(&v) {
+                vars.push(v);
+            }
+        }
+    }
+    vars
 }
 
 /// One pixel of a power row
