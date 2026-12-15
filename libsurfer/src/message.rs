@@ -411,6 +411,8 @@ pub enum Message {
     SpectrumSetLogF(bool),
     /// At the cursor: power or phase
     SpectrumSetY(crate::spectrum::YAxis),
+    /// At the cursor: mark A (0) or B (1) set, or removed
+    SpectrumSetMark(usize, Option<crate::spectrum::SpectrumMark>),
     SetMeasureDragStart(Option<Pos2>),
     /// Set or clear focus state for a widget identified by id string.
     SetTextEditFocused(String, bool),

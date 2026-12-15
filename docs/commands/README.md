@@ -445,6 +445,16 @@ VACASK.
 
   The power (in the pane's scale) or the phase of complex columns.
 
+* ``spectrum_mark <A|B> <FREQ> [SERIES]``, ``spectrum_mark <A|B> off``
+
+  Sets or removes a mark on the plot at the cursor (a click sets A, a
+  shift-click or a right-click B).  ``FREQ``: ``2.402GHz``, ``159k``, ``1e6``.
+  ``SERIES``: the legend's name of the series it reads (default: the one
+  with a value nearest the mark).  A mark on a spectrum takes its nearest
+  line, on a sweep the value between points; with both set the pane reads out
+  Δf and the difference in dB (in dB a decade on a log axis), the ratio of
+  magnitudes, or the difference of phases in degrees.
+
 ## Viewports
 
 * ``viewport_add``

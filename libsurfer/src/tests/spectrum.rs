@@ -12,8 +12,9 @@ use wellen::{
 };
 
 use crate::spectrum::{
-    LineOrder, PowerColumn, PowerScale, SpectrumHistory, find_spectra, fmt_hz, fmt_seconds, heat,
-    power_columns, power_scale, record_of_field, spectrum_of, waterfall_image,
+    LineOrder, MarkSeries, PowerColumn, PowerScale, SpectrumHistory, SpectrumMark, YAxis,
+    find_spectra, fmt_hz, fmt_seconds, heat, mark_delta, mark_on, parse_hz, power_columns,
+    power_scale, record_of_field, resolve_mark, series_at, spectrum_of, waterfall_image,
 };
 use crate::wave_container::{ScopeRef, ScopeRefExt, VariableRef, VariableRefExt, WaveContainer};
 use crate::wellen::{BodyResult, LoadSignalPayload, LoadSignalsResult, WellenContainer};
@@ -402,4 +403,79 @@ fn scales_orders_and_labels() {
     assert_eq!(fmt_seconds(1.5), "1.5 s");
     assert_eq!(heat(0.0), Color32::from_rgb(68, 1, 84));
     assert_eq!(heat(1.0), Color32::from_rgb(253, 231, 37));
+}
+
+#[test]
+fn frequencies_parse() {
+    assert_eq!(parse_hz("2.402GHz"), Some(2.402e9));
+    assert_eq!(parse_hz("159k"), Some(159e3));
+    assert_eq!(parse_hz("1e6"), Some(1e6));
+    assert_eq!(parse_hz("10 MHz"), Some(10e6));
+    assert_eq!(parse_hz("5µHz"), Some(5e-6));
+    assert_eq!(parse_hz("0"), Some(0.0));
+    assert_eq!(parse_hz("GHz"), None);
+    assert_eq!(parse_hz("fast"), None);
+    assert_eq!(parse_hz(""), None);
+}
+
+#[test]
+fn marks_take_the_nearest_line_or_the_value_on_a_curve() {
+    let lines = [[1.0, -50.0], [2.0, -80.0], [3.0, -65.0]];
+    let curve = [[1.0, 0.0], [3.0, -20.0]];
+    let s = [
+        MarkSeries {
+            name: "lines",
+            points: &lines,
+            stems: true,
+        },
+        MarkSeries {
+            name: "curve",
+            points: &curve,
+            stems: false,
+        },
+    ];
+    // a spectrum's lines: the nearest (half way: the lower)
+    assert_eq!(mark_on(&s[0], 2.4), Some([2.0, -80.0]));
+    assert_eq!(mark_on(&s[0], 1.5), Some([1.0, -50.0]));
+    assert_eq!(mark_on(&s[0], 9.0), Some([3.0, -65.0]));
+    // a curve: between its points, none off its ends
+    assert_eq!(mark_on(&s[1], 2.0), Some([2.0, -10.0]));
+    assert_eq!(mark_on(&s[1], 1.0), Some([1.0, 0.0]));
+    assert_eq!(mark_on(&s[1], 3.5), None);
+    // the series named, else the nearest point in x, then the highest
+    assert_eq!(resolve_mark(&s, 2.4, Some("lines")), Some(("lines", [2.0, -80.0])));
+    assert_eq!(resolve_mark(&s, 2.4, None), Some(("curve", [2.4, -14.0])));
+    assert_eq!(resolve_mark(&s, 1.0, None), Some(("curve", [1.0, 0.0])));
+    assert_eq!(resolve_mark(&s, 1.0, Some("gone")), Some(("curve", [1.0, 0.0])));
+    // a click: the series whose value there is nearest
+    assert_eq!(series_at(&s, 2.0, -70.0).as_deref(), Some("lines"));
+    assert_eq!(series_at(&s, 2.0, -5.0).as_deref(), Some("curve"));
+}
+
+#[test]
+fn the_readout_between_the_marks() {
+    let (db, power) = (PowerScale::Db, YAxis::Power);
+    assert_eq!(
+        mark_delta((2.4015e9, -50.0), (2.4025e9, -80.0), PowerScale::Dbm, power, false),
+        "Δf 1 MHz  Δ -30.00 dB"
+    );
+    assert_eq!(
+        mark_delta((1e6, -3.0), (10e6, -23.0), db, power, true),
+        "Δf 9 MHz  ×10.0000  Δ -20.00 dB  -20.00 dB/dec"
+    );
+    assert_eq!(
+        mark_delta((2e6, 1.0), (1e6, 0.5), PowerScale::Magnitude, power, false),
+        "Δf -1 MHz  Δ -0.5000  B/A 0.5000"
+    );
+    assert_eq!(
+        mark_delta((1e3, -10.0), (1e5, -80.0), db, YAxis::Phase, true),
+        "Δf 99 kHz  ×100.0000  Δ -70.00°"
+    );
+    // kept in the state file
+    let m = SpectrumMark {
+        hz: 2.402e9,
+        series: Some("top.pin".into()),
+    };
+    let back: SpectrumMark = ron::from_str(&ron::to_string(&m).unwrap()).unwrap();
+    assert_eq!(back, m);
 }

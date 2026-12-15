@@ -34,7 +34,7 @@ use std::sync::Arc;
 use ecolor::Color32;
 use egui::{ColorImage, TextureHandle, TextureOptions, Ui};
 use egui_plot::{
-    HLine, HoverPosition, Legend, Line, Plot, PlotImage, PlotPoint, PlotPoints, Points,
+    HLine, HoverPosition, Legend, Line, Plot, PlotImage, PlotPoint, PlotPoints, Points, Text, VLine,
 };
 use num::{BigInt, BigUint, ToPrimitive};
 use surfer_translation_types::VariableValue;
@@ -748,6 +748,148 @@ pub struct SpectrumPane {
     pub log_f: bool,
     /// At the cursor: power, or the phase of complex values
     pub y: YAxis,
+    /// At the cursor: the marks A and B (a click, and a shift- or
+    /// right-click, on the plot), read out with what lies between them
+    pub marks: [Option<SpectrumMark>; 2],
+}
+
+/// A mark on the plot at the cursor: a frequency, and the series it reads
+/// (a spectrum's lines: the line nearest it; a sweep: its value there).  Its
+/// value is read again on every frame, so it follows the cursor.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct SpectrumMark {
+    pub hz: f64,
+    /// The series' name as in the legend; None (or one not shown): the
+    /// series with a value nearest the mark
+    pub series: Option<String>,
+}
+
+/// A frequency: a number, an SI prefix (T, G, M, k, m, u, µ, n, p) and "Hz"
+/// if wanted ("2.402GHz", "159k", "1e6")
+#[must_use]
+pub fn parse_hz(s: &str) -> Option<f64> {
+    let s = s.trim();
+    let s = s
+        .strip_suffix("Hz")
+        .or_else(|| s.strip_suffix("hz"))
+        .unwrap_or(s)
+        .trim_end();
+    let (num, mul) = match s.chars().last()? {
+        'T' => (&s[..s.len() - 1], 1e12),
+        'G' => (&s[..s.len() - 1], 1e9),
+        'M' => (&s[..s.len() - 1], 1e6),
+        'k' | 'K' => (&s[..s.len() - 1], 1e3),
+        // (negative powers: divided, so "5u" is the double nearest 5e-6)
+        'm' => (&s[..s.len() - 1], -1e3),
+        'u' => (&s[..s.len() - 1], -1e6),
+        'µ' => (&s[..s.len() - 'µ'.len_utf8()], -1e6),
+        'n' => (&s[..s.len() - 1], -1e9),
+        'p' => (&s[..s.len() - 1], -1e12),
+        _ => (s, 1.0),
+    };
+    let n = num.trim().parse::<f64>().ok()?;
+    let v = if mul < 0.0 { n / -mul } else { n * mul };
+    v.is_finite().then_some(v)
+}
+
+/// A series of the plot at the cursor, as the marks see it: plot x (Hz, or
+/// log10 Hz), y, sorted by x; stems are lines of a spectrum (a mark takes
+/// the nearest), the rest a curve (a mark takes the value between points)
+pub struct MarkSeries<'a> {
+    pub name: &'a str,
+    pub points: &'a [[f64; 2]],
+    pub stems: bool,
+}
+
+/// Where a mark is on a series: (x, y) of the point it reads
+#[must_use]
+pub fn mark_on(series: &MarkSeries, x: f64) -> Option<[f64; 2]> {
+    let p = series.points;
+    if p.is_empty() {
+        return None;
+    }
+    let i = p.partition_point(|q| q[0] < x);
+    if series.stems {
+        let before = i.checked_sub(1).map(|j| p[j]);
+        let after = p.get(i).copied();
+        return match (before, after) {
+            (Some(b), Some(a)) => Some(if x - b[0] <= a[0] - x { b } else { a }),
+            (b, a) => b.or(a),
+        };
+    }
+    if i < p.len() && p[i][0] == x {
+        return Some(p[i]);
+    }
+    if i == 0 || i >= p.len() {
+        return None; // (off the sweep)
+    }
+    let (a, b) = (p[i - 1], p[i]);
+    let f = (x - a[0]) / (b[0] - a[0]);
+    Some([x, a[1] + f * (b[1] - a[1])])
+}
+
+/// The series a mark reads and its point: the one it names if shown, else
+/// the one whose point is nearest in x (then the highest)
+#[must_use]
+pub fn resolve_mark<'a>(
+    series: &'a [MarkSeries<'a>],
+    x: f64,
+    name: Option<&str>,
+) -> Option<(&'a str, [f64; 2])> {
+    if let Some(n) = name
+        && let Some(s) = series.iter().find(|s| s.name == n)
+    {
+        return mark_on(s, x).map(|p| (s.name, p));
+    }
+    series
+        .iter()
+        .filter_map(|s| mark_on(s, x).map(|p| (s.name, p)))
+        .min_by(|a, b| {
+            (a.1[0] - x)
+                .abs()
+                .total_cmp(&(b.1[0] - x).abs())
+                .then(b.1[1].total_cmp(&a.1[1]))
+        })
+}
+
+/// The series nearest a click at (x, y) in plot units: of those with a value
+/// at x, the one whose value is nearest y (ys: a plot unit's worth of y in
+/// x's, so that a click is judged as it looks)
+#[must_use]
+pub fn series_at(series: &[MarkSeries], x: f64, y: f64) -> Option<String> {
+    series
+        .iter()
+        .filter_map(|s| mark_on(s, x).map(|p| (s.name, (p[1] - y).abs())))
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(n, _)| n.to_string())
+}
+
+/// What lies between marks A and B (each: Hz, y): the readout's last part.
+/// dB scales: the difference in dB (and on a log frequency axis the slope
+/// per decade); |X|: the ratio; phase: degrees
+#[must_use]
+pub fn mark_delta(a: (f64, f64), b: (f64, f64), scale: PowerScale, y: YAxis, log_f: bool) -> String {
+    let mut out = format!("Δf {}", fmt_hz(b.0 - a.0));
+    if a.0 > 0.0 && b.0 > 0.0 && log_f {
+        out += &format!("  ×{:.4}", b.0 / a.0);
+    }
+    let dy = b.1 - a.1;
+    match (y, scale) {
+        (YAxis::Phase, _) => out += &format!("  Δ {dy:+.2}°"),
+        (YAxis::Power, PowerScale::Magnitude) => {
+            out += &format!("  Δ {dy:+.4}");
+            if a.1 != 0.0 {
+                out += &format!("  B/A {:.4}", b.1 / a.1);
+            }
+        }
+        (YAxis::Power, _) => {
+            out += &format!("  Δ {dy:+.2} dB");
+            if log_f && a.0 > 0.0 && b.0 > 0.0 && a.0 != b.0 {
+                out += &format!("  {:+.2} dB/dec", dy / (b.0 / a.0).log10());
+            }
+        }
+    }
+    out
 }
 
 /// A column of a frequency table
@@ -810,6 +952,7 @@ impl Default for SpectrumPane {
             columns: vec![],
             log_f: false,
             y: YAxis::default(),
+            marks: [None, None],
         }
     }
 }
@@ -924,6 +1067,12 @@ impl SpectrumPane {
     }
 }
 
+/// The marks A and B (not among the series' colours)
+const MARK_COLORS: [Color32; 2] = [
+    Color32::from_rgb(0xff, 0x6e, 0xc7),
+    Color32::from_rgb(0x00, 0xbc, 0xd4),
+];
+
 const COLORS: [Color32; 6] = [
     Color32::from_rgb(0x4e, 0x9a, 0xe6),
     Color32::from_rgb(0xe6, 0x7e, 0x22),
@@ -968,7 +1117,8 @@ impl SystemState {
         let mut remove_table = None;
         ui.horizontal(|ui| {
             ui.strong("Spectrum");
-            ui.selectable_value(&mut pane.mode, SpectrumMode::AtCursor, "At cursor");
+            ui.selectable_value(&mut pane.mode, SpectrumMode::AtCursor, "At cursor")
+                .on_hover_text("click the plot: mark A; shift-click or right-click: mark B");
             ui.selectable_value(&mut pane.mode, SpectrumMode::Waterfall, "Waterfall");
             ui.separator();
             egui::ComboBox::from_id_salt("spectrum scale")
@@ -1370,7 +1520,79 @@ impl SystemState {
                     YAxis::Power => pane.scale.unit(),
                     YAxis::Phase => "°",
                 };
-                Plot::new("spectrum at cursor")
+                // The marks: on the series as drawn (the floor's clamp too)
+                let drawn: Vec<Vec<[f64; 2]>> = series
+                    .iter()
+                    .map(|(_, _, points, stems)| {
+                        let mut v: Vec<[f64; 2]> = points
+                            .iter()
+                            .map(|p| [p[0], if clamp { p[1].max(floor) } else { p[1] }])
+                            .collect();
+                        if !stems {
+                            v.sort_by(|a, b| a[0].total_cmp(&b[0]));
+                        }
+                        v
+                    })
+                    .collect();
+                let mark_series: Vec<MarkSeries> = series
+                    .iter()
+                    .zip(&drawn)
+                    .map(|((name, _, _, stems), points)| MarkSeries {
+                        name: name.as_str(),
+                        points,
+                        stems: *stems,
+                    })
+                    .collect();
+                // (each mark: its series and point, x in plot units)
+                let resolved: Vec<Option<(String, [f64; 2])>> = pane
+                    .marks
+                    .iter()
+                    .map(|m| {
+                        let m = m.as_ref()?;
+                        let x = x_of(m.hz)?;
+                        resolve_mark(&mark_series, x, m.series.as_deref())
+                            .map(|(n, p)| (n.to_string(), p))
+                    })
+                    .collect();
+                if pane.marks.iter().any(Option::is_some) {
+                    let mut clear = false;
+                    ui.horizontal_wrapped(|ui| {
+                        for (k, (m, r)) in pane.marks.iter().zip(&resolved).enumerate() {
+                            let Some(m) = m else { continue };
+                            let name = ["A", "B"][k];
+                            ui.colored_label(MARK_COLORS[k], name);
+                            match r {
+                                Some((series, p)) => ui.label(format!(
+                                    "{}  {:.2} {unit}  ({series})",
+                                    fmt_hz(hz_of(p[0])),
+                                    p[1]
+                                )),
+                                None => ui.label(format!("{}: no value there", fmt_hz(m.hz))),
+                            };
+                            ui.add_space(12.0);
+                        }
+                        if let (Some((_, a)), Some((_, b))) = (&resolved[0], &resolved[1]) {
+                            ui.strong(mark_delta(
+                                (hz_of(a[0]), a[1]),
+                                (hz_of(b[0]), b[1]),
+                                pane.scale,
+                                pane.y,
+                                log_f,
+                            ));
+                        }
+                        if ui
+                            .small_button("× marks")
+                            .on_hover_text("remove the marks A and B")
+                            .clicked()
+                        {
+                            clear = true;
+                        }
+                    });
+                    if clear {
+                        pane.marks = [None, None];
+                    }
+                }
+                let response = Plot::new("spectrum at cursor")
                     .legend(Legend::default())
                     .x_axis_formatter(move |mark, _| fmt_hz(hz_of(mark.value)))
                     .y_axis_formatter(move |mark, _| format!("{:.0} {unit}", mark.value))
@@ -1388,11 +1610,8 @@ impl SystemState {
                     })
                     .include_y(if peak.is_finite() { floor } else { 0.0 })
                     .show(ui, |plot_ui| {
-                        for (name, color, points, stems) in series {
-                            let points: Vec<[f64; 2]> = points
-                                .into_iter()
-                                .map(|p| [p[0], if clamp { p[1].max(floor) } else { p[1] }])
-                                .collect();
+                        for ((name, color, _, stems), points) in series.iter().zip(drawn.clone()) {
+                            let (name, color, stems) = (name.clone(), *color, *stems);
                             if stems {
                                 plot_ui.points(
                                     Points::new(name.clone(), PlotPoints::from(points.clone()))
@@ -1413,7 +1632,43 @@ impl SystemState {
                                 );
                             }
                         }
+                        for (k, r) in resolved.iter().enumerate() {
+                            let Some((_, p)) = r else { continue };
+                            let c = MARK_COLORS[k];
+                            plot_ui.vline(VLine::new("", p[0]).color(c.gamma_multiply(0.6)).width(1.0));
+                            plot_ui.points(Points::new("", PlotPoints::from(vec![*p])).color(c).radius(4.0));
+                            plot_ui.text(
+                                Text::new(
+                                    "",
+                                    PlotPoint::new(p[0], p[1]),
+                                    egui::RichText::new(format!(" {}", ["A", "B"][k]))
+                                        .size(14.0)
+                                        .strong(),
+                                )
+                                .color(c)
+                                .anchor(egui::Align2::LEFT_CENTER),
+                            );
+                        }
                     });
+                // A click marks A; a shift-click or a right-click, B
+                let r = &response.response;
+                let which = if r.secondary_clicked() {
+                    Some(1)
+                } else if r.clicked() {
+                    Some(usize::from(ui.input(|i| i.modifiers.shift)))
+                } else {
+                    None
+                };
+                if let Some(k) = which
+                    && let Some(pos) = r.interact_pointer_pos()
+                {
+                    let at = response.transform.value_from_position(pos);
+                    let hz = hz_of(at.x);
+                    if hz.is_finite() {
+                        let s = series_at(&mark_series, at.x, at.y);
+                        pane.marks[k] = Some(SpectrumMark { hz, series: s });
+                    }
+                }
             }
             SpectrumMode::Waterfall => {
                 let (Some(waves), Some(wc)) = (waves, wc) else {

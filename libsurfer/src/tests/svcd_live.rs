@@ -423,6 +423,32 @@ fn parse(state: &SystemState, cmd: &str) -> Option<Message> {
 }
 
 #[test]
+fn spectrum_mark_commands_parse() {
+    use crate::spectrum::SpectrumMark;
+    let _rt = runtime();
+    let f = fixture(&paused(0, 0, Cause::Start));
+    let state = load(&f.store);
+    match parse(&state, "spectrum_mark A 2.402GHz") {
+        Some(Message::SpectrumSetMark(0, Some(SpectrumMark { hz, series: None }))) => {
+            assert_eq!(hz, 2.402e9);
+        }
+        m => panic!("{m:?}"),
+    }
+    match parse(&state, "spectrum_mark B 1MHz OUT (rc_ac.raw)") {
+        Some(Message::SpectrumSetMark(1, Some(SpectrumMark { hz, series: Some(s) }))) => {
+            assert_eq!((hz, s.as_str()), (1e6, "OUT (rc_ac.raw)"));
+        }
+        m => panic!("{m:?}"),
+    }
+    assert!(matches!(
+        parse(&state, "spectrum_mark b off"),
+        Some(Message::SpectrumSetMark(1, None))
+    ));
+    assert!(parse(&state, "spectrum_mark C 1MHz").is_none());
+    assert!(parse(&state, "spectrum_mark A fast").is_none());
+}
+
+#[test]
 fn simulation_commands_parse() {
     let _rt = runtime();
     let f = fixture(&paused(0, 0, Cause::Start));

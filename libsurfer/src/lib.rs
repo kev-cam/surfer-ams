@@ -814,6 +814,12 @@ impl SystemState {
                 self.user.spectrum.y = y;
                 self.user.spectrum.mode = crate::spectrum::SpectrumMode::AtCursor;
             }
+            Message::SpectrumSetMark(k, mark) => {
+                if let Some(slot) = self.user.spectrum.marks.get_mut(k) {
+                    *slot = mark;
+                    self.user.spectrum.mode = crate::spectrum::SpectrumMode::AtCursor;
+                }
+            }
             Message::SetCursorWindowVisible(visibility) => {
                 self.user.show_cursor_window = visibility;
             }

@@ -4409,6 +4409,16 @@ snapshot_ui_with_file_and_msgs! {spectrum_at_cursor, "examples/spectrum.vcd", [
     Message::CursorSet(BigInt::from(13)),
 ]}
 
+// ... with marks: A on the peak line, B near the line 1 MHz above it (it
+// takes that line), and what lies between them: 1 MHz, -30 dB
+snapshot_ui_with_file_and_msgs! {spectrum_marks, "examples/spectrum.vcd", [
+    Message::AddVariables(vec![VariableRef::from_hierarchy_string("top.pin.freq")]),
+    Message::SpectrumAdd(Some(ScopeRef::from_strs(&["top", "pin"]))),
+    Message::CursorSet(BigInt::from(13)),
+    Message::SpectrumSetMark(0, Some(crate::spectrum::SpectrumMark { hz: 2.4015e9, series: None })),
+    Message::SpectrumSetMark(1, Some(crate::spectrum::SpectrumMark { hz: 2.4026e9, series: None })),
+]}
+
 // ... each set on its own
 snapshot_ui_with_file_and_msgs! {spectrum_at_cursor_each_set, "examples/spectrum.vcd",
     (|state: &mut SystemState| state.user.spectrum.split = true), [
@@ -4534,6 +4544,17 @@ snapshot_ui!(spectrum_tables_bode, || {
         column("xyce/rc_ac.raw", "OUT"),
         column("vacask/ac1.raw", "out"),
         Message::SpectrumSetLogF(true),
+    ])
+});
+
+// ... marked a decade apart above the corner: close to -20 dB a decade
+// (B on the sweep's last point)
+snapshot_ui!(spectrum_tables_bode_marks, || {
+    tables_only(vec![
+        column("xyce/rc_ac.raw", "OUT"),
+        Message::SpectrumSetLogF(true),
+        Message::SpectrumSetMark(0, Some(crate::spectrum::SpectrumMark { hz: 1e6, series: None })),
+        Message::SpectrumSetMark(1, Some(crate::spectrum::SpectrumMark { hz: 10e6, series: None })),
     ])
 });
 

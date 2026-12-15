@@ -286,6 +286,7 @@ pub(crate) fn get_parser(state: &SystemState) -> Command<Message> {
             "spectrum_column_remove",
             "spectrum_log_f",
             "spectrum_y",
+            "spectrum_mark",
             "spectrum_close",
             "run_command_file",
             "run_command_file_from_url",
@@ -390,6 +391,7 @@ pub(crate) fn get_parser(state: &SystemState) -> Command<Message> {
             "spectrum_column_remove",
             "spectrum_log_f",
             "spectrum_y",
+            "spectrum_mark",
             "pause_simulation",
             "unpause_simulation",
             "undo",
@@ -1243,6 +1245,32 @@ pub(crate) fn get_parser(state: &SystemState) -> Command<Message> {
                     Box::new(|word| {
                         crate::spectrum::YAxis::parse(word.trim())
                             .map(|y| Command::Terminal(Message::SpectrumSetY(y)))
+                    }),
+                ),
+                // A|B FREQ [SERIES], or A|B off
+                "spectrum_mark" => single_word(
+                    vec![],
+                    Box::new(|rest| {
+                        let rest = rest.trim();
+                        let (which, rest) = rest.split_once(char::is_whitespace)?;
+                        let k = match which {
+                            "A" | "a" => 0,
+                            "B" | "b" => 1,
+                            _ => return None,
+                        };
+                        let rest = rest.trim();
+                        if rest == "off" {
+                            return Some(Command::Terminal(Message::SpectrumSetMark(k, None)));
+                        }
+                        let (freq, series) = match rest.split_once(char::is_whitespace) {
+                            Some((f, s)) => (f, Some(s.trim().to_string())),
+                            None => (rest, None),
+                        };
+                        let hz = crate::spectrum::parse_hz(freq)?;
+                        Some(Command::Terminal(Message::SpectrumSetMark(
+                            k,
+                            Some(crate::spectrum::SpectrumMark { hz, series }),
+                        )))
                     }),
                 ),
                 "spectrum_power_row" => single_word(
