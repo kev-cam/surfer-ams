@@ -261,7 +261,13 @@ The tool:
   (`kind: ...`) is a difference unless `--common`.  `--map A_PREFIX=B_PREFIX`
   pairs A's paths under A_PREFIX with B's under B_PREFIX (runs of two
   tops; with no path in both stores the message says which `--map`).
-  `--all`: the first divergence of every signal, in time order.  `-q`: no
+  `--all`: the first divergence of every signal, in time order.
+  `--min-span TIME`: a divergence counts once it lasts TIME (or to the
+  end), so a single-point spike of a solver step is not one; the line
+  says where it began.  `--floor-dbc DB` for spectra (paths
+  `NAME[k].re`/`.im`, `.i`/`.q` or `.real`/`.imag`): a line more than -DB dB
+  under the spectrum's peak in both runs is noise and not compared there
+  (`--floor-dbc -80`).  `-q`: no
   output.  `--record RUN`: `diverge_time` and `diverge_signal` of RUN in
   the index.  Exit 0: no difference, 1: differ, 2: trouble (as diff(1)).
   The stores are replayed side by side a segment at a time, so a diff
@@ -929,9 +935,11 @@ controlled runs must equal an uncontrolled run's and the plain VCD.
 `tests/run-diff.sh` is `svcd diff`.  `tests/diff_gen.c` writes a small
 run and variants of it with known differences (a clock edge moved by 2 ns,
 a jump of 1 mV, a slope 1% steeper, an earlier end, a signal more, a signal
-of another kind, a span not recorded, another top); each pair is compared
+of another kind, a span not recorded, another top, a 10 ns spike, and with
+`--spectrum` a line at -120 dBc or -60 dBc that moves); each pair is compared
 whole and with a segment per step both ways round, with the tolerances
-that hide each difference and those that do not, plus `--all`, globs,
+that hide each difference and those that do not (`--min-span`,
+`--floor-dbc` too), plus `--all`, globs,
 `--start`/`--end`, `--map`, the Surfer line and the refusals.
 
 `tests/run-ams.sh` is format 2 and the analog records.  It checks exact

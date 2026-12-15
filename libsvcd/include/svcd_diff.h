@@ -50,6 +50,17 @@ typedef struct svcd_diff_opts {
     const char *map_a, *map_b;
     int all;    /* the first divergence of every signal, not only the first one */
     int common; /* a path in one store only is not a difference */
+    /* A divergence counts once it lasts this long (every time checked
+     * from its start to start + min_span diverges, or the runs end
+     * first); a shorter one is a spike.  Zero: every divergence counts.
+     * The hit is where it began. */
+    svcd_time min_span;
+    /* Spectra (paths NAME[k].re/.im, .i/.q, .real/.imag of one NAME): a
+     * line whose power (re^2 + im^2) is more than -floor_dbc dB under the
+     * spectrum's peak in both runs is not compared there (noise).  Used
+     * with has_floor; floor_dbc <= 0, e.g. -80. */
+    double floor_dbc;
+    int has_floor;
 } svcd_diff_opts;
 
 void svcd_diff_opts_default(svcd_diff_opts *o);

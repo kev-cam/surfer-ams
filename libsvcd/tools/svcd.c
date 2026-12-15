@@ -13,6 +13,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fnmatch.h>
+#include <signal.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -1894,13 +1895,16 @@ static int diff_usage(void)
     fprintf(stderr,
             "usage: svcd diff A B [GLOB...] [--abstol X] [--reltol X] [--ttol TIME]\n"
             "                 [--start TIME] [--end TIME] [--map A_PREFIX=B_PREFIX] [--all]\n"
-            "                 [--common] [-q] [--record RUN]\n"
+            "                 [--common] [--min-span TIME] [--floor-dbc DB] [-q] [--record RUN]\n"
             "  The first time the runs in stores A and B differ: a signal's value (a real by\n"
             "  more than abstol + reltol*|value|; ttol: an edge or a ramp moved by up to TIME is\n"
             "  no difference), or where they end.  GLOBs: the signals compared (default: all).\n"
             "  --all: the first divergence of every signal.  --common: paths in one store only\n"
             "  are not a difference.  --map: A's paths under A_PREFIX are B's under B_PREFIX\n"
-            "  (runs of two tops).  -q: no output.  --record RUN: diverge_time and\n"
+            "  (runs of two tops).  --min-span: a divergence counts once it lasts TIME (spikes\n"
+            "  are not differences; said where it began).  --floor-dbc: in spectra (NAME[k].re/.im,\n"
+            "  .i/.q), a line more than -DB dB under the spectrum's peak in both runs is noise\n"
+            "  and not compared (e.g. -80).  -q: no output.  --record RUN: diverge_time and\n"
             "  diverge_signal of RUN in the index.  Exit 0: no difference, 1: differ, 2: trouble.\n");
     return 2;
 }
@@ -1931,7 +1935,7 @@ static int diff_main(int argc, char **argv)
     svcd_diff_opts o;
     diff_globs g = {NULL, 0};
     diff_out d;
-    const char *record = NULL, *ttol = NULL, *start = NULL, *end = NULL;
+    const char *record = NULL, *ttol = NULL, *start = NULL, *end = NULL, *span = NULL;
     char err[512] = "";
     svcd_diff_opts_default(&o);
     memset(&d, 0, sizeof d);
@@ -1951,6 +1955,17 @@ static int diff_main(int argc, char **argv)
         else if (!strcmp(a, "--ttol") && more) ttol = argv[++i];
         else if (!strcmp(a, "--start") && more) start = argv[++i];
         else if (!strcmp(a, "--end") && more) end = argv[++i];
+        else if (!strcmp(a, "--min-span") && more) span = argv[++i];
+        else if (!strcmp(a, "--floor-dbc") && more) {
+            char *e;
+            o.floor_dbc = strtod(argv[++i], &e);
+            if (e == argv[i] || *e || !(o.floor_dbc <= 0) || o.floor_dbc < -400) {
+                fprintf(stderr, "svcd: diff: --floor-dbc wants dB below the peak (0 to -400), not '%s'\n",
+                        argv[i]);
+                bad = -1;
+            }
+            o.has_floor = 1;
+        }
         else if (!strcmp(a, "--record") && more) record = argv[++i];
         else if (!strcmp(a, "--map") && more) {
             char *eq = strchr(argv[++i], '=');
@@ -1985,7 +2000,8 @@ static int diff_main(int argc, char **argv)
     /* times in the unit of A's axis (svcd_diff says if B's is another) */
     d.axu = store_axis(sa, NULL);
     if ((ttol && diff_time_arg(ttol, d.axu, &o.ttol)) || (start && diff_time_arg(start, d.axu, &o.start))
-        || (end && diff_time_arg(end, d.axu, &o.end))) {
+        || (end && diff_time_arg(end, d.axu, &o.end))
+        || (span && diff_time_arg(span, d.axu, &o.min_span))) {
         svcd_store_close(sa);
         svcd_store_close(sb);
         free(g.v);
@@ -2231,9 +2247,17 @@ int main(int argc, char **argv)
             }
         }
         svcd_ident id;
-        if (svcd_ident_read(dir, &id) == 0)
+        if (svcd_ident_read(dir, &id) == 0) {
+            /* a writer that never finished and whose process is gone (on
+             * this host): dead, as the index says */
+            char host[256] = "";
+            gethostname(host, sizeof host - 1);
+            if (!strcmp(id.state, "running") && !strcmp(host, id.host) && id.pid > 0
+                && kill((pid_t)id.pid, 0) != 0 && errno == ESRCH)
+                snprintf(id.state, sizeof id.state, "dead");
             printf("run       %s, slice %s (%s, pid %lld on %s)\n", id.run, id.slice, id.state,
                    id.pid, id.host);
+        }
         printf("segments  %zu\n", n);
         {
             /* Segment files after a number that has none are not segments

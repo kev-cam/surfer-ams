@@ -26,9 +26,10 @@ bad() { echo "FAIL $1"; fails=$((fails + 1)); }
 done_() { [ -n "$own" ] && rm -rf "${W:?}"; }
 trap done_ EXIT
 
-for v in base edge jump drift drift2 short extra kind off; do
+for v in base edge jump drift drift2 short extra kind off spike spikejump s:base s:noise s:tone; do
+    case $v in s:*) v=s${v#s:} sp=--spectrum ;; *) sp= ;; esac
     rm -rf "${W:?}/$v" "${W:?}/$v.1"
-    "$gen" "$W/$v" "$v" >/dev/null && "$gen" "$W/$v.1" "$v" --seal-steps 1 >/dev/null ||
+    "$gen" "$W/$v" "${v#${sp:+s}}" $sp >/dev/null && "$gen" "$W/$v.1" "${v#${sp:+s}}" $sp --seal-steps 1 >/dev/null ||
         { echo "run-diff: diff_gen $v failed" >&2; exit 1; }
 done
 
@@ -74,6 +75,16 @@ expect "a signal in one run only" 1 "only in B: top.x" -- base extra
 expect "  ... --common" 0 "no difference: 4 signals compared to 1us" -- base extra --common
 expect "a signal of another kind" 1 "kind: top.w is real in A, other in B" -- base kind
 expect "a span not recorded" 1 "610ns  top.w  A=0.61  B=(not recorded)" -- base off
+expect "a 10 ns spike" 1 "400ns  top.w  A=0.4  B=0.5" -- base spike
+expect "  ... no difference with --min-span 20ns" 0 "no difference: 4 signals compared to 1us" -- base spike --min-span 20ns
+expect "  ... one with --min-span 10ns (it lasts 10 ns)" 1 "400ns  top.w  A=0.4  B=0.5" -- base spike --min-span 10ns
+expect "  ... a later jump that lasts is the first" 1 "700ns  top.v  A=0  B=0.001" -- base spikejump --min-span 20ns
+expect "  ... said where it began, longer spans too" 1 "700ns  top.v  A=0  B=0.001" -- base jump --min-span 250ns
+expect "  ... it lasts to the end: longer than the run" 1 "700ns  top.v  A=0  B=0.001" -- base jump --min-span 1ms
+expect "a spectrum line at -120 dBc moves" 1 "500ns  top.spec.sp[3].re  A=1e-06  B=3e-06" -- sbase snoise
+expect "  ... under --floor-dbc -80: noise" 0 "no difference: 12 signals compared to 1us" -- sbase snoise --floor-dbc -80
+expect "  ... not under --floor-dbc -130" 1 "500ns  top.spec.sp[3].re  A=1e-06  B=3e-06" -- sbase snoise --floor-dbc -130
+expect "  ... a line at -60 dBc is above -80" 1 "500ns  top.spec.sp[2].re  A=0.001  B=0.002" -- sbase stone --floor-dbc -80
 expect "globs: the signals compared" 0 "no difference: 2 signals compared to 1us" -- base jump top.clk 'cn*'
 expect "  ... the last name alone" 1 "700ns  top.v  A=0  B=0.001" -- base jump v
 expect "--start after a difference" 1 "710ns  top.v  A=1  B=1.001" -- base jump --start 710ns
@@ -97,6 +108,12 @@ if [ "$out" = "$(printf '%s\n' '~300.001ns  top.v  A=0.0001  B=0.000101' '307ns 
 else
     bad "--all: $out"
 fi
+
+# --all with --min-span: the spike is not one of them
+out=$(cd "$W" && "$svcd" diff base.1 spikejump.1 --all --min-span 20ns 2>&1 | grep -v '^open:')
+[ "$out" = "700ns  top.v  A=0  B=0.001" ] && ok "--all --min-span: the jump alone" || bad "--all --min-span: $out"
+(cd "$W" && "$svcd" diff sbase snoise --floor-dbc 3 >/dev/null 2>&1); [ $? = 2 ] && ok "--floor-dbc above 0: exit 2" ||
+    bad "--floor-dbc 3"
 
 # Surfer is told where to look
 out=$(cd "$W" && "$svcd" diff base edge 2>&1 | tail -n 1)

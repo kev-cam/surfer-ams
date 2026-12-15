@@ -361,7 +361,23 @@ typedef struct pair {
     int done;
     int have_last; /* the last time checked, and that it agreed there */
     zt last;
+    int grp, line;  /* a line of a spectrum (floor_dbc): its group, or -1 */
+    int pend, conf; /* min_span: diverging since ph.t; confirmed */
+    zt pend_t;
+    int pend_est;
+    svcd_diff_hit ph; /* the values where it began */
 } pair;
+
+/* The lines NAME[k].re/.im (or .i/.q, .real/.imag) of one spectrum: the
+ * pairs of each line's two parts (-1: none); the peak power of the last
+ * instant asked */
+typedef struct group {
+    long (*lines)[2];
+    size_t n;
+    int cached, cache_strict;
+    zt cache_t;
+    double peak;
+} group;
 
 typedef struct ctx {
     const svcd_diff_opts *o;
@@ -371,6 +387,12 @@ typedef struct ctx {
     int32_t uexp;
     int has_unit;
     uint64_t candidates;
+    zt span; /* min_span, zero: none */
+    int has_span;
+    double floor_ratio; /* floor_dbc as a power ratio, 0: none */
+    pair *pairs;
+    group *grp;
+    size_t ngrp;
 } ctx;
 
 static void fmt_val(char *buf, size_t n, const val *v, const val *other)
@@ -434,6 +456,52 @@ static void make_hit(const ctx *c, const pair *p, zt t, int estimated, svcd_diff
     fmt_val(h->b, sizeof h->b, &vb, &va);
 }
 
+/* A part's value in one run at t (the line into t: strict); 0 if none */
+static double part_at(const side *sd, uint32_t h, zt t, int strict)
+{
+    val v = val_of(track_at(&sd->tr[h], t, strict), t);
+    return v.kind == V_REAL && !isnan_(v.d) ? v.d : 0.0;
+}
+
+/* The power of line l of group g in run a or b */
+static double line_power(const ctx *c, const group *g, size_t l, int b, zt t, int strict)
+{
+    double pw = 0;
+    for (int part = 0; part < 2; ++part) {
+        const long k = g->lines[l][part];
+        if (k < 0) continue;
+        const pair *p = &c->pairs[k];
+        const double x = b ? part_at(&c->b, p->hb, t, strict) : part_at(&c->a, p->ha, t, strict);
+        pw += x * x;
+    }
+    return pw;
+}
+
+/* floor_dbc: the pair is a line of a spectrum whose power in both runs is
+ * below the floor under the spectrum's peak (in either run) at t, where a
+ * difference is noise */
+static int below_floor(ctx *c, const pair *p, zt t, int strict)
+{
+    if (!(c->floor_ratio > 0) || p->grp < 0) return 0;
+    group *g = &c->grp[p->grp];
+    if (!g->cached || g->cache_strict != strict || zt_cmp(g->cache_t, t)) {
+        double peak = 0;
+        for (size_t l = 0; l < g->n; ++l)
+            for (int b = 0; b < 2; ++b) {
+                const double pw = line_power(c, g, l, b, t, strict);
+                if (pw > peak) peak = pw;
+            }
+        g->peak = peak;
+        g->cached = 1;
+        g->cache_strict = strict;
+        g->cache_t = t;
+    }
+    if (!(g->peak > 0)) return 0;
+    const double lim = g->peak * c->floor_ratio;
+    return line_power(c, g, (size_t)p->line, 0, t, strict) < lim
+           && line_power(c, g, (size_t)p->line, 1, t, strict) < lim;
+}
+
 /* Whether the pair diverges at t; *at: where (t, or where the lines
  * crossed the tolerance before t: *estimated) */
 static int check_at(ctx *c, pair *p, zt t, int first, int left_only, zt *at, int *estimated)
@@ -452,6 +520,7 @@ static int check_at(ctx *c, pair *p, zt t, int first, int left_only, zt *at, int
         int bad;
         if (!tt) bad = !val_eq(o, &la, &lb);
         else bad = !val_within(o, &la, tb, wlo, whi) || !val_within(o, &lb, ta, wlo, whi);
+        if (bad && below_floor(c, p, t, 1)) bad = 0;
         if (bad) {
             /* where the difference crossed the tolerance: both straight
              * from the last time checked (which agreed) to t */
@@ -486,8 +555,41 @@ static int check_at(ctx *c, pair *p, zt t, int first, int left_only, zt *at, int
         }
     }
     if (left_only) return 0;
-    if (!tt) return !val_eq(o, &va, &vb);
-    return !val_within(o, &va, tb, wlo, whi) || !val_within(o, &vb, ta, wlo, whi);
+    int bad;
+    if (!tt) bad = !val_eq(o, &va, &vb);
+    else bad = !val_within(o, &va, tb, wlo, whi) || !val_within(o, &vb, ta, wlo, whi);
+    return bad && !below_floor(c, p, t, 0);
+}
+
+/* min_span: a divergence counts once it has lasted that long (every time
+ * checked from its start to start + min_span diverged); one that ends
+ * sooner is a spike.  d: the pair diverges at t (from x, est).  Without
+ * min_span: d itself. */
+static int span_step(ctx *c, pair *p, zt t, int d, zt x, int est, zt *at, int *estimated)
+{
+    if (!c->has_span) {
+        if (d) {
+            *at = x;
+            *estimated = est;
+        }
+        return d;
+    }
+    if (!d) {
+        p->pend = 0;
+        return 0;
+    }
+    if (!p->pend) {
+        p->pend = 1;
+        p->pend_t = x;
+        p->pend_est = est;
+        make_hit(c, p, x, est, &p->ph); /* (the values there: trimmed later) */
+    }
+    if (zt_cmp(t, zt_add(p->pend_t, c->span)) >= 0) {
+        *at = p->pend_t;
+        *estimated = p->pend_est;
+        return 1;
+    }
+    return 0;
 }
 
 /* The pair's first divergence in [lo, hi), with lo itself checked when
@@ -513,14 +615,24 @@ static int check_window(ctx *c, pair *p, zt lo, zt hi, int first, const zt *extr
         if (pending_extra && !zt_cmp(t, *extra)) pending_extra = 0;
         while (i < ta->n && !zt_cmp(ta->v[i].t, t)) ++i;
         while (j < tb->n && !zt_cmp(tb->v[j].t, t)) ++j;
-        if (check_at(c, p, t, is_first && !p->have_last, lonly, at, estimated)) return 1;
-        p->last = t;
-        p->have_last = 1;
+        zt x;
+        int est;
+        const int d = check_at(c, p, t, is_first && !p->have_last, lonly, &x, &est);
+        if (span_step(c, p, t, d, x, est, at, estimated)) return 1;
+        if (!d) {
+            p->last = t;
+            p->have_last = 1;
+        }
     }
     /* A real's lines can part between two changes: their ends at hi too,
      * so no later window holds an earlier divergence of this pair (not in
      * the last window: hi is past the end) */
-    if (p->real && p->have_last && !extra) return check_at(c, p, hi, 0, 1, at, estimated);
+    if (p->real && p->have_last && !extra) {
+        zt x;
+        int est;
+        const int d = check_at(c, p, hi, 0, 1, &x, &est);
+        return span_step(c, p, hi, d, x, est, at, estimated);
+    }
     return 0;
 }
 
@@ -711,6 +823,69 @@ static int found_cmp(const void *x, const void *y)
     return a->pair < b->pair ? -1 : a->pair > b->pair;
 }
 
+/* floor_dbc: the pairs that are lines of a spectrum, NAME[k].PART with
+ * PART re/i/real or im/q/imag, grouped by NAME */
+static int spectra(ctx *c, size_t np, char *err, size_t errlen)
+{
+    {
+        /* 10^(dB/10) without libm: tenths by repeated multiplication */
+        double r = 1, db = c->o->floor_dbc;
+        if (db > 0) db = -db;
+        int tenths = (int)(-db * 10 + 0.5);
+        static const double t10 = 0.7943282347242815; /* 10^(-1/10) */
+        static const double t100 = 0.9772372209558107; /* 10^(-1/100) */
+        for (int i = 0; i < tenths / 10; ++i) r *= t10;
+        for (int i = 0; i < tenths % 10; ++i) r *= t100;
+        c->floor_ratio = r;
+    }
+    for (size_t k = 0; k < np; ++k) {
+        pair *p = &c->pairs[k];
+        if (!p->real) continue;
+        const char *path = p->path, *dot = strrchr(path, '.');
+        if (!dot || dot == path || dot[-1] != ']') continue;
+        const char *part = dot + 1;
+        int which;
+        if (!strcmp(part, "re") || !strcmp(part, "i") || !strcmp(part, "real")) which = 0;
+        else if (!strcmp(part, "im") || !strcmp(part, "q") || !strcmp(part, "imag")) which = 1;
+        else continue;
+        const char *lb = dot - 1;
+        while (lb > path && *lb != '[') --lb;
+        if (*lb != '[' || lb + 1 >= dot - 1) continue;
+        char *end;
+        const unsigned long line = strtoul(lb + 1, &end, 10);
+        if (end != dot - 1 || line > 1u << 20) continue;
+        const size_t plen = (size_t)(lb - path);
+        /* its group: the one of an earlier pair with the same NAME */
+        long g = -1;
+        for (size_t j = 0; j < k && g < 0; ++j) {
+            const pair *q = &c->pairs[j];
+            if (q->grp >= 0 && !strncmp(q->path, path, plen) && q->path[plen] == '[') g = q->grp;
+        }
+        if (g < 0) {
+            group *ng = (group *)realloc(c->grp, (c->ngrp + 1) * sizeof *ng);
+            if (!ng) goto oom;
+            c->grp = ng;
+            memset(&c->grp[c->ngrp], 0, sizeof *ng);
+            g = (long)c->ngrp++;
+        }
+        group *gr = &c->grp[g];
+        if (line >= gr->n) {
+            long(*nl)[2] = (long(*)[2])realloc(gr->lines, (line + 1) * sizeof *nl);
+            if (!nl) goto oom;
+            for (size_t l = gr->n; l <= line; ++l) nl[l][0] = nl[l][1] = -1;
+            gr->lines = nl;
+            gr->n = line + 1;
+        }
+        gr->lines[line][which] = (long)k;
+        p->grp = (int)g;
+        p->line = (int)line;
+    }
+    return 0;
+oom:
+    svcd_seterr(err, errlen, "diff: out of memory");
+    return -1;
+}
+
 int svcd_diff(svcd_store *sa, svcd_store *sb, const svcd_diff_opts *o,
               void (*hit)(void *user, const svcd_diff_hit *h), void *user,
               svcd_diff_stats *stats, char *err, size_t errlen)
@@ -786,6 +961,7 @@ int svcd_diff(svcd_store *sa, svcd_store *sb, const svcd_diff_opts *o,
                 p->ha = ha;
                 p->hb = hb;
                 p->real = ra;
+                p->grp = -1;
                 c.a.want[ha] = 1;
                 c.b.want[hb] = 1;
             }
@@ -797,6 +973,15 @@ int svcd_diff(svcd_store *sa, svcd_store *sb, const svcd_diff_opts *o,
         svcd_seterr(err, errlen, "diff: out of memory");
         goto out;
     }
+    c.pairs = pairs;
+    if (o->min_span.lo || o->min_span.hi) {
+        if (zt_of(&o->min_span, &c.span)) {
+            svcd_seterr(err, errlen, "diff: --min-span is out of range");
+            goto out;
+        }
+        c.has_span = 1;
+    }
+    if (o->has_floor && spectra(&c, np, err, errlen)) goto out;
 
     /* The times compared: [start, E], E the earlier end (or --end) */
     zt start = {0, 0}, E = zt_min(c.a.end, c.b.end);
@@ -833,28 +1018,56 @@ int svcd_diff(svcd_store *sa, svcd_store *sb, const svcd_diff_opts *o,
         if (zt_cmp(hi, lo) <= 0 && !zt_inf(H)) continue;
         if (zt_cmp(hi, lo) < 0) hi = lo;
         const int last_window = zt_cmp(hi, E) > 0;
-        nf = 0;
+        if (!c.has_span) nf = 0; /* (with min_span: confirmed, not yet said) */
         for (size_t k = 0; k < np; ++k) {
             pair *p = &pairs[k];
             zt at;
             int est;
-            if (p->done) continue;
+            if (p->done || p->conf) continue;
             if (check_window(&c, p, lo, hi, first, last_window ? &E : NULL, end_lonly, &at, &est)) {
                 fv[nf].pair = k;
                 fv[nf].t = at;
                 fv[nf].estimated = est;
                 ++nf;
+                p->conf = 1;
+            }
+        }
+        if (c.has_span && last_window) {
+            /* diverging at the end: it lasted as long as the runs did */
+            for (size_t k = 0; k < np; ++k) {
+                pair *p = &pairs[k];
+                if (p->done || p->conf || !p->pend) continue;
+                fv[nf].pair = k;
+                fv[nf].t = p->pend_t;
+                fv[nf].estimated = p->pend_est;
+                ++nf;
+                p->conf = 1;
             }
         }
         if (nf) {
             qsort(fv, nf, sizeof *fv, found_cmp);
-            for (size_t k = 0; k < (o->all ? nf : 1); ++k) {
-                make_hit(&c, &pairs[fv[k].pair], fv[k].t, fv[k].estimated, &h);
+            /* With min_span a divergence is said once no earlier one can
+             * still be confirmed (one pending since before it) */
+            zt pend_min = ZT_INF;
+            if (c.has_span)
+                for (size_t k = 0; k < np; ++k)
+                    if (!pairs[k].done && !pairs[k].conf && pairs[k].pend)
+                        pend_min = zt_min(pend_min, pairs[k].pend_t);
+            size_t said = 0;
+            while (said < nf && (o->all || said == 0) && zt_cmp(fv[said].t, pend_min) <= 0) {
+                pair *p = &pairs[fv[said].pair];
+                if (c.has_span) h = p->ph;
+                else make_hit(&c, p, fv[said].t, fv[said].estimated, &h);
                 hit(user, &h);
                 ++nhits;
-                pairs[fv[k].pair].done = 1;
+                p->done = 1;
+                ++said;
             }
-            if (!o->all) stop = 1;
+            if (said) {
+                memmove(fv, fv + said, (nf - said) * sizeof *fv);
+                nf -= said;
+                if (!o->all) stop = 1;
+            }
         }
         first = 0;
         lo = hi;
@@ -896,6 +1109,8 @@ int svcd_diff(svcd_store *sa, svcd_store *sb, const svcd_diff_opts *o,
     }
     rc = nhits;
 out:
+    for (size_t g = 0; g < c.ngrp; ++g) free(c.grp[g].lines);
+    free(c.grp);
     free(fv);
     free(pairs);
     side_free(&c.a);
