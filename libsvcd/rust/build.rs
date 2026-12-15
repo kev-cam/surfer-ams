@@ -8,12 +8,14 @@ fn main() {
         "src/svcd_ctl.c",
         "src/svcd_reader.c",
         "src/svcd_nvc.c",
+        "src/svcd_spice_raw.c",
     ] {
         println!("cargo:rerun-if-changed={c}/{f}");
     }
     for f in [
         "include/svcd.h",
         "include/svcd_nvc.h",
+        "include/svcd_spice.h",
         "src/svcd_internal.h",
     ] {
         println!("cargo:rerun-if-changed={c}/{f}");
@@ -26,6 +28,7 @@ fn main() {
                 "src/svcd_ctl.c",
                 "src/svcd_reader.c",
                 "src/svcd_nvc.c",
+                "src/svcd_spice_raw.c",
             ]
             .map(|f| format!("{c}/{f}")),
         )

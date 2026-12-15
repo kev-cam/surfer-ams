@@ -14,5 +14,6 @@
 #include "svcd_nvc.c"
 #include "svcd_nvcw.c"
 #include "svcd_spice.c"
+#include "svcd_spice_raw.c"
 #include "svcd_ring.c"
 #include "svcd_index.c"

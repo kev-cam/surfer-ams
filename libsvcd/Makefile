@@ -7,7 +7,7 @@ CFLAGS ?= -O2 -g
 # the same bits
 CFLAGS += -Wall -Wextra -fPIC -Iinclude -Isrc -ffp-contract=off
 PREFIX ?= /usr/local
-SRCS = src/svcd_util.c src/svcd_cache.c src/svcd_ctl.c src/svcd_writer.c src/svcd_reader.c src/svcd_vlt.c src/svcd_nvc.c src/svcd_nvcw.c src/svcd_spice.c src/svcd_ring.c src/svcd_index.c src/svcd_diff.c
+SRCS = src/svcd_util.c src/svcd_cache.c src/svcd_ctl.c src/svcd_writer.c src/svcd_reader.c src/svcd_vlt.c src/svcd_nvc.c src/svcd_nvcw.c src/svcd_spice.c src/svcd_spice_raw.c src/svcd_ring.c src/svcd_index.c src/svcd_diff.c
 OBJS = $(SRCS:src/%.c=build/%.o)
 
 CTL_TESTS = build/ctl_writer build/ctl_lease build/ctl_close_race

@@ -149,6 +149,15 @@ struct RawSink {
 }
 
 unsafe extern "C" {
+    fn svcd_spice_raw_mem(
+        dir: *const c_char,
+        buf: *mut *mut c_char,
+        len: *mut usize,
+        live: *mut c_int,
+        err: *mut c_char,
+        errlen: usize,
+    ) -> c_int;
+    fn svcd_spice_is_run(dir: *const c_char) -> c_int;
     fn svcd_store_open(dir: *const c_char, err: *mut c_char, errlen: usize) -> *mut RawStore;
     fn svcd_store_close(s: *mut RawStore);
     fn svcd_store_format(s: *const RawStore) -> c_int;
@@ -1023,6 +1032,53 @@ impl Store {
             )))
         }
     }
+}
+
+fn c_path(path: &Path) -> Result<CString> {
+    CString::new(path.as_os_str().as_encoded_bytes())
+        .map_err(|_| Error("path contains a NUL byte".into()))
+}
+
+/// True if the store at `path` is a SPICE run's (a raw file kept as a
+/// store by Xyce, VACASK or `svcd import-raw`): [`spice_raw`] gives its
+/// raw file
+pub fn is_spice_run(path: impl AsRef<Path>) -> bool {
+    let p = path.as_ref();
+    is_store(p) && c_path(p).is_ok_and(|c| unsafe { svcd_spice_is_run(c.as_ptr()) } == 1)
+}
+
+/// The SPICE3 raw file of a SPICE run's store, byte for byte the one the
+/// simulator would have written (the points saved; on the writer's host
+/// also those of a run going on).  An error for any other store.
+pub fn spice_raw(path: impl AsRef<Path>) -> Result<Vec<u8>> {
+    let c = c_path(path.as_ref())?;
+    let mut buf: *mut c_char = std::ptr::null_mut();
+    let mut len = 0usize;
+    let mut err = [0u8; 512];
+    let rc = unsafe {
+        svcd_spice_raw_mem(
+            c.as_ptr(),
+            &raw mut buf,
+            &raw mut len,
+            std::ptr::null_mut(),
+            err.as_mut_ptr().cast(),
+            err.len(),
+        )
+    };
+    if rc != 0 {
+        if !buf.is_null() {
+            unsafe { libc::free(buf.cast()) };
+        }
+        return Err(Error(err_string(&err)));
+    }
+    let bytes = if buf.is_null() {
+        Vec::new()
+    } else {
+        let v = unsafe { std::slice::from_raw_parts(buf.cast::<u8>(), len) }.to_vec();
+        unsafe { libc::free(buf.cast()) };
+        v
+    };
+    Ok(bytes)
 }
 
 /// True if `path` looks like a store: a directory with a schema and a

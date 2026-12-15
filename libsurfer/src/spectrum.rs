@@ -849,17 +849,55 @@ fn file_name(path: &str) -> String {
         .map_or(path.to_string(), |f| f.to_string_lossy().to_string())
 }
 
+/// A table's bytes: a raw file's, or, for the store of a SPICE run
+/// (`NAME.svcd`, Xyce's or VACASK's), the raw file it keeps.  A raw file
+/// that is a link into svcdfs, which is not mounted now, is read from its
+/// store (`NAME.raw` beside `NAME.svcd`).
 fn read_table(path: &str) -> Result<Arc<Table>, String> {
-    let bytes = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+    let p = std::path::Path::new(path);
+    let bytes = if svcd::is_store(p) {
+        svcd::spice_raw(p).map_err(|e| format!("{path}: {e}"))?
+    } else {
+        match std::fs::read(p) {
+            Ok(b) => b,
+            Err(e) => match raw_store(p) {
+                Some(store) => svcd::spice_raw(&store).map_err(|e| format!("{path}: {e}"))?,
+                None => return Err(format!("{path}: {e}")),
+            },
+        }
+    };
     Table::parse(&bytes, path).map(Arc::new)
 }
 
+/// The store beside a raw file that is a link (`NAME.raw` -> svcdfs,
+/// `NAME.svcd` the store), if there is one
+fn raw_store(raw: &std::path::Path) -> Option<std::path::PathBuf> {
+    if !raw.is_symlink() || raw.extension()? != "raw" {
+        return None;
+    }
+    let store = raw.with_extension("svcd");
+    svcd::is_spice_run(&store).then_some(store)
+}
+
 /// A table's path as it is kept: absolute, so that a state file finds it
-/// from anywhere
+/// from anywhere.  Its directory is made canonical, not the file: a raw
+/// file that is a link into svcdfs keeps its own name (svcdfs's path is
+/// good only while it is mounted).
 #[must_use]
 pub fn table_path(path: &str) -> String {
-    std::fs::canonicalize(path)
-        .ok()
+    let p = std::path::Path::new(path);
+    let canonical = match (p.parent(), p.file_name()) {
+        (Some(dir), Some(name)) => {
+            let dir = if dir.as_os_str().is_empty() {
+                std::path::Path::new(".")
+            } else {
+                dir
+            };
+            std::fs::canonicalize(dir).ok().map(|d| d.join(name))
+        }
+        _ => std::fs::canonicalize(p).ok(),
+    };
+    canonical
         .and_then(|p| p.to_str().map(str::to_string))
         .unwrap_or_else(|| path.to_string())
 }
@@ -1789,5 +1827,51 @@ mod pane_tests {
         // a pane saved before tables were kept
         let old: SpectrumPane = ron::from_str("(open: true, range_db: 60.0)").unwrap();
         assert!(old.open && old.columns.is_empty() && old.range_db == 60.0);
+    }
+
+    fn ac_store() -> std::path::PathBuf {
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../libsvcd/rust/tests/data/xyce-ac.svcd")
+    }
+
+    fn copy_store(to: &std::path::Path) {
+        std::fs::create_dir(to).unwrap();
+        for f in std::fs::read_dir(ac_store()).unwrap() {
+            let f = f.unwrap();
+            std::fs::copy(f.path(), to.join(f.file_name())).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_spice_runs_store_is_a_table() {
+        let t = read_table(ac_store().to_str().unwrap()).unwrap();
+        assert_eq!(t.plots.len(), 1);
+        assert_eq!(t.plots[0].kind, TableKind::Ac);
+        assert_eq!(t.plots[0].freq.len(), 41);
+        assert!(t.plots[0].freq[0] == 1e3, "{}", t.plots[0].freq[0]);
+    }
+
+    #[test]
+    fn a_raw_link_into_svcdfs_unmounted_is_read_from_its_store() {
+        let dir = tempfile::tempdir().unwrap();
+        copy_store(&dir.path().join("rc_ac.svcd"));
+        let raw = dir.path().join("rc_ac.raw");
+        std::os::unix::fs::symlink("/nonexistent-svcdfs/rc_ac.raw", &raw).unwrap();
+        let t = read_table(raw.to_str().unwrap()).unwrap();
+        assert_eq!(t.plots[0].freq.len(), 41);
+        // and a raw file that is missing, with no store: the error
+        let lone = dir.path().join("lone.raw");
+        std::os::unix::fs::symlink("/nonexistent-svcdfs/lone.raw", &lone).unwrap();
+        assert!(read_table(lone.to_str().unwrap()).is_err());
+    }
+
+    #[test]
+    fn a_tables_path_keeps_a_links_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let raw = dir.path().join("x.raw");
+        std::os::unix::fs::symlink("/nonexistent-svcdfs/x.raw", &raw).unwrap();
+        let kept = table_path(raw.to_str().unwrap());
+        let want = std::fs::canonicalize(dir.path()).unwrap().join("x.raw");
+        assert_eq!(kept, want.to_str().unwrap());
     }
 }
