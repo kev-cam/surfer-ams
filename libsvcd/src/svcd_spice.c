@@ -147,7 +147,12 @@ svcd_spice *svcd_spice_open(const char *dir, const svcd_spice_opts *o, char *err
     s->prev = (double *)calloc(s->n, sizeof *s->prev);
     s->level = (double *)calloc(s->n, sizeof *s->level);
     s->slope = (double *)calloc(s->n, sizeof *s->slope);
-    svcd_nvcw_opts no = {NULL, exp, info, 0};
+    svcd_nvcw_opts no = {NULL, exp, info, 0, NULL, NULL};
+    if (axis_unit && *axis_unit && strcmp(axis_unit, "s") && o->names && o->names[o->axis]) {
+        /* not time: a frequency sweep (its times are Hz) */
+        no.axis_name = o->names[o->axis];
+        no.axis_unit = axis_unit;
+    }
     if (s->var && s->prev && s->level && s->slope) s->w = svcd_nvcw_open(dir, &no, err, errlen);
     free(info);
     if (!s->w) goto bad;

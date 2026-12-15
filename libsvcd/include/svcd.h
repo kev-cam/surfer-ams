@@ -70,6 +70,13 @@ int svcd_time_parse_exact(const char *s, svcd_time *out);
  * least 1 and has at most 3 decimals ("1.5us", "4000.001us", "6ms");
  * zero is "0s" */
 void svcd_time_format_exact(const svcd_time *t, char *buf, size_t n);
+/* The same for an axis in another unit (a store of a frequency sweep: its
+ * times are Hz, svcd_nvc_axis): unit NULL, "" or "s" is the two above;
+ * else unit with the SI prefixes T .. z ("1kHz", "2.5MHz", "100mHz";
+ * zero is "0Hz").  A unit of more than 16 bytes or with white space:
+ * parse fails, format falls back to seconds. */
+int svcd_axis_parse(const char *s, const char *unit, svcd_time *out);
+void svcd_axis_format(const svcd_time *t, const char *unit, char *buf, size_t n);
 
 /* The value of a real signal's event at t (>= t_event), bit-exact on every
  * reader: the level if the event has no slope or t == t_event (also for

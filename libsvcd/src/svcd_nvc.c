@@ -2701,3 +2701,77 @@ done:
     free(sc.vars);
     return rc;
 }
+
+/*----------------------------------------------------------------------
+ * The axis
+ */
+
+/* "svcd-spice-raw 1\n" + a SPICE raw header (svcd_spice.h; not included
+ * here, the nvc reader does not need the SPICE code) */
+#define NVC_SPICE_INFO "svcd-spice-raw 1\n"
+
+/* The first variable of a raw header: "Variables:\n\t0\tfrequency\t..." */
+static int nvc_spice_frequency(const char *t, size_t n)
+{
+    static const char key[] = "\nVariables:\n";
+    const size_t kl = sizeof key - 1;
+    for (size_t i = 0; i + kl <= n; ++i) {
+        if (memcmp(t + i, key, kl)) continue;
+        const char *p = t + i + kl, *e = t + n;
+        while (p < e && (*p == ' ' || *p == '\t')) ++p;
+        while (p < e && *p >= '0' && *p <= '9') ++p; /* the index */
+        while (p < e && (*p == ' ' || *p == '\t')) ++p;
+        const char *nm = p;
+        while (p < e && *p != ' ' && *p != '\t' && *p != '\n') ++p;
+        const size_t nl = (size_t)(p - nm);
+        while (p < e && (*p == ' ' || *p == '\t')) ++p;
+        const char *ty = p;
+        while (p < e && *p != ' ' && *p != '\t' && *p != '\n') ++p;
+        const size_t tl = (size_t)(p - ty);
+        /* Xyce: "frequency frequency", VACASK: "frequency notype" */
+        return (nl == 9 && !memcmp(nm, "frequency", 9)) || (tl == 9 && !memcmp(ty, "frequency", 9));
+    }
+    return 0;
+}
+
+int svcd_nvc_axis(svcd_store *s, const char **name, const char **unit)
+{
+    const char *an = "time", *au = "s";
+    int r = 0;
+    size_t len = 0;
+    const uint8_t *b = (const uint8_t *)svcd_store_schema(s, &len);
+    if (!b || strcmp(svcd_store_dialect(s), SVCD_NVC_DIALECT)) return -1;
+    int spice = 0;
+    for (size_t at = 0; at + 16 <= len;) {
+        uint32_t type;
+        uint64_t n;
+        memcpy(&type, b + at, 4);
+        memcpy(&n, b + at + 8, 8);
+        if (n > len - at - 16) break;
+        const char *p = (const char *)b + at + 16;
+        if (type == SVCD_NVC_S_AXIS) {
+            /* name\0unit\0 */
+            const char *z1 = (const char *)memchr(p, 0, (size_t)n);
+            const char *z2 = z1 ? (const char *)memchr(z1 + 1, 0, (size_t)n - (size_t)(z1 + 1 - p)) : NULL;
+            if (z2 && z1 > p && z2 > z1 + 1) {
+                an = p;
+                au = z1 + 1;
+                r = 1;
+                spice = 0;
+                break;
+            }
+        } else if (type == SVCD_NVC_S_INFO && n > sizeof NVC_SPICE_INFO - 1
+                   && !memcmp(p, NVC_SPICE_INFO, sizeof NVC_SPICE_INFO - 1)) {
+            spice = nvc_spice_frequency(p, (size_t)n);
+        }
+        at += 16 + (size_t)n;
+    }
+    if (spice) {
+        an = "frequency";
+        au = "Hz";
+        r = 1;
+    }
+    if (name) *name = an;
+    if (unit) *unit = au;
+    return r;
+}

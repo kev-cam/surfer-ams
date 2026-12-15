@@ -115,10 +115,16 @@ enum {
     SVCD_NVC_S_HEADER = 1,
     SVCD_NVC_S_VARS = 2,
     SVCD_NVC_S_INFO = 3,
-    SVCD_NVC_S_FORMAT = 4 /* u32 records (the layout of log and keyframe:
+    SVCD_NVC_S_FORMAT = 4, /* u32 records (the layout of log and keyframe:
                              1 or 2), u32 flags (0).  Absent: 1.  Not the
                              store format (svcd_store_format): a format 2
                              store may hold records 1. */
+    SVCD_NVC_S_AXIS = 5   /* what the store's times are when not time: the
+                             axis name and unit, each NUL terminated
+                             ("frequency\0Hz\0"); a time is then that many
+                             units (1 s of the store = 1 Hz).  Absent: time,
+                             in seconds.  Readers that do not know it skip
+                             it (and print the axis as seconds). */
 };
 
 /* How a variable's bytes become its VCD values, as nvc's fst_fmt_* do. */
@@ -597,6 +603,13 @@ int svcd_nvc_reals_at(svcd_store *s, const svcd_time *t, const uint8_t *want, si
  * saved, nothing committed: *t is zero).  0 or -1. */
 enum { SVCD_NVC_R_OPEN = 1, SVCD_NVC_R_NONE = 2 };
 int svcd_nvc_reached(svcd_store *s, svcd_time *t, unsigned *flags, char *err, size_t errlen);
+
+/* The store's axis: 1 and its name and unit ("frequency", "Hz") when the
+ * times are not time (SVCD_NVC_S_AXIS; for a SPICE run written before
+ * that section, its raw header's axis), 0 for time (name "time", unit
+ * "s"), -1 not an nvc store.  The strings live as long as the store is
+ * open.  Print and parse its times with svcd_axis_format/svcd_axis_parse. */
+int svcd_nvc_axis(svcd_store *s, const char **name, const char **unit);
 /* The same of a look the caller has taken (segs, n of
  * svcd_store_unsaved, the store not listed again since: else -1), for
  * what shows several things of one look. */

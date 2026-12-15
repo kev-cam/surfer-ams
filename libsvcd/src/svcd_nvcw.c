@@ -39,6 +39,8 @@ struct svcd_nvcw {
     int32_t unit_exp;
     uint32_t seal_steps;
     char *info;
+    char *axis; /* name\0unit\0, or NULL */
+    size_t axis_len;
     nvcw_buf hdr; /* the scopes and $var lines */
     int depth;
     nvcw_var *vars;
@@ -146,6 +148,7 @@ static void nvcw_free(svcd_nvcw *w)
     free(w->state);
     free(w->kf);
     free(w->info);
+    free(w->axis);
     free(w);
 }
 
@@ -165,6 +168,25 @@ svcd_nvcw *svcd_nvcw_open(const char *dir, const svcd_nvcw_opts *o, char *err, s
         return NULL;
     }
     strcpy(w->info, info);
+    if (o && (o->axis_name || o->axis_unit)) {
+        const char *an = o->axis_name, *au = o->axis_unit;
+        /* a unit svcd_axis_format can print: a word of up to 16 bytes */
+        if (!an || !*an || !au || !*au || strlen(au) > 16 || strpbrk(au, " \t\n")
+            || !strcmp(au, "s")) {
+            nvcw_free(w);
+            if (err && errlen)
+                snprintf(err, errlen, "nvcw: an axis needs a name and a unit (a word, not \"s\")");
+            return NULL;
+        }
+        w->axis_len = strlen(an) + 1 + strlen(au) + 1;
+        if (!(w->axis = (char *)malloc(w->axis_len))) {
+            nvcw_free(w);
+            if (err && errlen) snprintf(err, errlen, "out of memory");
+            return NULL;
+        }
+        memcpy(w->axis, an, strlen(an) + 1);
+        memcpy(w->axis + strlen(an) + 1, au, strlen(au) + 1);
+    }
     w->unit_exp = unit_exp;
     w->seal_steps = o ? o->seal_steps : 0;
     w->w = svcd_writer_open(dir, o ? o->store : NULL, err, errlen);
@@ -304,6 +326,7 @@ int svcd_nvcw_begin(svcd_nvcw *w)
         const uint32_t fmt[2] = {2, 0}; /* records r2 */
         nvcw_section(&blob, SVCD_NVC_S_FORMAT, fmt, sizeof fmt);
     }
+    if (w->axis) nvcw_section(&blob, SVCD_NVC_S_AXIS, w->axis, w->axis_len);
     w->state = (uint8_t *)calloc(w->state_bytes + 1, 1);
     w->kf = (char *)calloc(SVCD_NVC_KF_HEAD2 + w->state_bytes + 4 * (((size_t)w->nvars + 31) / 32) + 1, 1);
     if (w->hdr.oom || head.oom || vars.oom || blob.oom || !w->state || !w->kf) goto done;

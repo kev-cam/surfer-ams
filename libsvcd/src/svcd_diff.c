@@ -731,6 +731,18 @@ int svcd_diff(svcd_store *sa, svcd_store *sb, const svcd_diff_opts *o,
         svcd_seterr(err, errlen, "diff: the time tolerance is out of range");
         return -1;
     }
+    /* Times on one axis (a frequency sweep against a transient is no
+     * comparison) */
+    const char *axn_a = "time", *axu_a = "s", *axn_b = "time", *axu_b = "s";
+    (void)svcd_nvc_axis(sa, &axn_a, &axu_a);
+    (void)svcd_nvc_axis(sb, &axn_b, &axu_b);
+    if (strcmp(axu_a, axu_b)) {
+        char m[256];
+        snprintf(m, sizeof m, "diff: A runs over %s (%s), B over %s (%s): not comparable", axn_a,
+                 axu_a, axn_b, axu_b);
+        svcd_seterr(err, errlen, "%s", m);
+        return -1;
+    }
     c.has_unit = svcd_store_unit(sa, &c.mul, &c.uexp) == 0;
     if (side_open(&c.a, sa, o, &na, 1, err, errlen) || side_open(&c.b, sb, o, &nb, 0, err, errlen))
         goto out;
@@ -866,8 +878,8 @@ int svcd_diff(svcd_store *sa, svcd_store *sb, const svcd_diff_opts *o,
             zt_time(zt_min(c.a.end, c.b.end), &h.t);
             zt_time(c.a.end, &ta);
             zt_time(c.b.end, &tb);
-            svcd_time_format_exact(&ta, h.a, sizeof h.a);
-            svcd_time_format_exact(&tb, h.b, sizeof h.b);
+            svcd_axis_format(&ta, axu_a, h.a, sizeof h.a);
+            svcd_axis_format(&tb, axu_a, h.b, sizeof h.b);
             hit(user, &h);
             ++nhits;
         }

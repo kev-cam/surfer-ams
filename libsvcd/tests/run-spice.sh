@@ -40,6 +40,26 @@ if SVCD_RAW=file "$rt" "$W/file" link "$W/file/run.raw" >"$W/file.out" 2>&1 &&
 else
     bad "round trip, raw file written as a file; a sweep (time second); no points"; cat "$W/file.out"
 fi
+# an AC run's times are Hz: svcd prints and reads them so
+if grep -q '^ac: axis frequency (Hz)$' "$W/file.out" && grep -q '^axis: units ok$' "$W/file.out" &&
+   "$svcd" info "$W/file/ac.svcd" >"$W/ac-info.out" 2>&1 &&
+   grep -q '^axis      frequency (Hz)$' "$W/ac-info.out" && grep -q '^unit      1 uHz$' "$W/ac-info.out" &&
+   grep -q '^frequency 1000000 \.\. .*(1Hz \.\. ' "$W/ac-info.out" &&
+   "$svcd" eval "$W/file/ac.svcd" 1kHz 'ac1.re(v(out))' >"$W/ac-eval.out" 2>&1 &&
+   grep -q '^ac1.re(v(out)) 3fe0000000000000 0.5 ' "$W/ac-eval.out" &&
+   ! "$svcd" eval "$W/file/ac.svcd" 1ms >/dev/null 2>&1 &&
+   "$svcd" diff "$W/file/ac.svcd" "$W/file/ac.svcd" --end 1MHz >"$W/ac-diff.out" 2>&1 &&
+   grep -q 'compared to 1MHz$' "$W/ac-diff.out"; then
+    ok "an AC store's axis is frequency: svcd info, eval and diff in Hz"
+else
+    bad "an AC store's axis is frequency: svcd info, eval and diff in Hz"; cat "$W/ac-info.out" "$W/ac-eval.out" "$W/ac-diff.out" 2>/dev/null
+fi
+"$svcd" diff "$W/file/ac.svcd" "$W/file/run.svcd" >"$W/ac-tran.out" 2>&1
+if [ $? -eq 2 ] && grep -q 'not comparable' "$W/ac-tran.out"; then
+    ok "svcd diff of a frequency sweep and a transient: not comparable"
+else
+    bad "svcd diff of a frequency sweep and a transient: not comparable"; cat "$W/ac-tran.out"
+fi
 if "$svcd" export-raw "$W/file/run.svcd" -o "$W/file/export.raw" && cmp -s "$W/file/export.raw" "$W/file/run.raw"; then
     ok "svcd export-raw"
 else

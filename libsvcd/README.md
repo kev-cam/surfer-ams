@@ -268,6 +268,25 @@ The tool:
   holds no more than a segment's events and the time tolerance; only saved
   segments are read (a store still being written is compared as far as it
   is saved, and the tool says so).  A Verilator store is refused.
+- A store whose times are not time -- a SPICE AC, noise or HB run, whose
+  axis is frequency -- says so in its schema (`SVCD_NVC_S_AXIS`: the axis
+  name and unit; for SPICE stores written before it, the raw header's
+  first variable).  `svcd info`, `eval` and `diff` print and read its
+  times in that unit with the SI prefixes (`include/svcd.h`
+  `svcd_axis_format`/`svcd_axis_parse`, the same exact rule as times):
+
+      axis      frequency (Hz)
+      unit      1 uHz
+      frequency 1000000000 .. 10000000000000  (1kHz .. 10MHz)
+
+      $ svcd diff a/ac.svcd b/ac.svcd --end 1MHz
+      1kHz  ac.im(OUT)  A=-0.006282937267  B=-0.006911173699
+      open: surfer a/ac.svcd -C 'spectrum_table_add a/ac.svcd; spectrum_column_add a/ac.svcd OUT'
+
+  Surfer's cursor is a time, so the hint opens the sweep's curves in the
+  spectrum pane instead.  A frequency sweep and a transient are not
+  compared (exit 2).  Readers older than the section skip it and print the
+  frequencies as seconds (1 s = 1 Hz).
 - `svcd info` adds, where they apply, the exact extent of the run next to
   the store units, the segments' units when they are not all the store's,
   and what is stored how:

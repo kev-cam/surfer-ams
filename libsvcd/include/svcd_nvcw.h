@@ -43,6 +43,8 @@ typedef struct svcd_nvcw_opts {
     int32_t unit_exp;              /* store unit 1 x 10^unit_exp s, -21..0; also the header's $timescale */
     const char *info;              /* INFO section; NULL: "libsvcd nvcw" */
     uint32_t seal_steps;           /* also seal every this many steps; 0: by size/interval only */
+    const char *axis_name;         /* times that are not time (SVCD_NVC_S_AXIS): */
+    const char *axis_unit;         /*   "frequency", "Hz"; NULL: time in seconds */
 } svcd_nvcw_opts;
 
 /* o NULL: a store unit of 1 fs and the rest as above */

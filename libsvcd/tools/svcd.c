@@ -1231,8 +1231,28 @@ static void print_live(const live_look *l)
  * segment units, in order (after the saved ones' those of the segments
  * that are not saved yet, when they have one); nothing if every segment
  * has the store's unit (or none) */
+/* The unit of the store's times: "s", or for a store whose times are not
+ * time (a frequency sweep) its axis unit ("Hz"); *name (may be NULL):
+ * "time" or the axis name */
+static const char *store_axis(svcd_store *s, const char **name)
+{
+    const char *n = "time", *u = "s";
+    if (!strcmp(svcd_store_dialect(s), SVCD_NVC_DIALECT)) (void)svcd_nvc_axis(s, &n, &u);
+    if (name) *name = n;
+    return u;
+}
+
+/* The units an axis is written in, for messages */
+static const char *axis_units_hint(const char *unit, char *buf, size_t n)
+{
+    if (!strcmp(unit, "s")) return "s ms us ns ps fs as zs";
+    snprintf(buf, n, "T%s G%s M%s k%s %s m%s u%s ...", unit, unit, unit, unit, unit, unit, unit);
+    return buf;
+}
+
 static void info_units(svcd_store *s, const live_look *l)
 {
+    const char *axu = store_axis(s, NULL);
     const size_t nsaved = svcd_store_nsegs(s);
     size_t n = nsaved;
     uint32_t umul = 0;
@@ -1267,7 +1287,7 @@ static void info_units(svcd_store *s, const live_look *l)
             svcd_time one;
             char unit[64];
             svcd_time_set(&one, 1, 0, e);
-            svcd_time_format_exact(&one, unit, sizeof unit);
+            svcd_axis_format(&one, axu, unit, sizeof unit);
             size_t nd = strspn(unit, "0123456789.");
             printf("%.*s %s", (int)nd, unit, unit + nd);
         }
@@ -1396,8 +1416,16 @@ static int eval_has_exponent(const char *s)
 
 /* Why TIME is not a time, for the message: a number without a unit is
  * the usual slip, one with an exponent the next */
-static void eval_bad_time(const char *when)
+static void eval_bad_time(const char *when, const char *axn, const char *axu)
 {
+    if (strcmp(axu, "s")) {
+        char hint[96];
+        fprintf(stderr,
+                "svcd: eval: '%s' is not a %s: a decimal number with a unit (%s), e.g. 1k%s, "
+                "2.5M%s; 0 needs none\n",
+                when, axn, axis_units_hint(axu, hint, sizeof hint), axu, axu);
+        return;
+    }
     const size_t num = strspn(when, "0123456789.");
     /* "15" could be "15ns": said only if that is a time ("." and "1.2.3"
      * are no better with a unit) */
@@ -1459,8 +1487,9 @@ static int eval_main(svcd_store *s, const char *dir, int argc, char **argv)
                 dir);
         return 1;
     }
-    if (svcd_time_parse_exact(when, &c.t)) {
-        eval_bad_time(when);
+    const char *axn, *axu = store_axis(s, &axn);
+    if (svcd_axis_parse(when, axu, &c.t)) {
+        eval_bad_time(when, axn, axu);
         return 1;
     }
     c.n = (size_t)maxh + 1;
@@ -1536,8 +1565,8 @@ static int eval_main(svcd_store *s, const char *dir, int argc, char **argv)
         const size_t after = svcd_store_gap(s, &missing);
         const int open = (rf & SVCD_NVC_R_OPEN) != 0;
         const int unfinished = !open && svcd_ident_read(dir, &id) == 0 && !strcmp(id.state, "running");
-        svcd_time_format_exact(&c.t, at, sizeof at);
-        svcd_time_format_exact(&reached, got, sizeof got);
+        svcd_axis_format(&c.t, axu, at, sizeof at);
+        svcd_axis_format(&reached, axu, got, sizeof got);
         if ((open || after || unfinished) && (rf & SVCD_NVC_R_NONE)) {
             if (open)
                 fprintf(stderr, "svcd: eval: nothing is recorded yet (the run is at its start)\n");
@@ -1625,6 +1654,7 @@ done:
  */
 typedef struct diff_out {
     const char *a, *b;
+    const char *axu; /* the unit of the stores' times ("s", "Hz") */
     int quiet;
     char first_path[512], first_time[64];
     int have_first;
@@ -1635,7 +1665,7 @@ static void diff_hit(void *user, const svcd_diff_hit *h)
     diff_out *d = (diff_out *)user;
     char t[64];
     if (h->what == SVCD_DIFF_VALUE && !d->have_first) {
-        svcd_time_format_exact(&h->t, d->first_time, sizeof d->first_time);
+        svcd_axis_format(&h->t, d->axu, d->first_time, sizeof d->first_time);
         snprintf(d->first_path, sizeof d->first_path, "%s", h->path);
         d->have_first = 1;
     }
@@ -1647,11 +1677,11 @@ static void diff_hit(void *user, const svcd_diff_hit *h)
         printf("kind: %s is %s in A, %s in B\n", h->path, h->a, h->b);
         break;
     case SVCD_DIFF_END:
-        svcd_time_format_exact(&h->t, t, sizeof t);
+        svcd_axis_format(&h->t, d->axu, t, sizeof t);
         printf("%s  (end)  A ends at %s, B at %s\n", t, h->a, h->b);
         break;
     default:
-        svcd_time_format_exact(&h->t, t, sizeof t);
+        svcd_axis_format(&h->t, d->axu, t, sizeof t);
         printf("%s%s  %s  A=%s  B=%s\n", h->estimated ? "~" : "", t, h->path, h->a, h->b);
     }
 }
@@ -1685,10 +1715,15 @@ static int diff_usage(void)
     return 2;
 }
 
-static int diff_time_arg(const char *s, svcd_time *t)
+static int diff_time_arg(const char *s, const char *axu, svcd_time *t)
 {
-    if (svcd_time_parse_exact(s, t) == 0) return 0;
-    fprintf(stderr, "svcd: diff: '%s' is not a time (a number and a unit: 10ns, 1.5us, 0)\n", s);
+    if (svcd_axis_parse(s, axu, t) == 0) return 0;
+    if (strcmp(axu, "s"))
+        fprintf(stderr, "svcd: diff: '%s' is not a %s value (a number and a unit: 1k%s, 2.5M%s, 0)\n",
+                s, axu, axu, axu);
+    else
+        fprintf(stderr, "svcd: diff: '%s' is not a time (a number and a unit: 10ns, 1.5us, 0)\n",
+                s);
     return -1;
 }
 
@@ -1706,7 +1741,7 @@ static int diff_main(int argc, char **argv)
     svcd_diff_opts o;
     diff_globs g = {NULL, 0};
     diff_out d;
-    const char *record = NULL;
+    const char *record = NULL, *ttol = NULL, *start = NULL, *end = NULL;
     char err[512] = "";
     svcd_diff_opts_default(&o);
     memset(&d, 0, sizeof d);
@@ -1723,14 +1758,10 @@ static int diff_main(int argc, char **argv)
         else if (!strcmp(a, "-q")) d.quiet = 1;
         else if (!strcmp(a, "--abstol") && more) bad = diff_num_arg(a, argv[++i], &o.abstol);
         else if (!strcmp(a, "--reltol") && more) bad = diff_num_arg(a, argv[++i], &o.reltol);
-        else if (!strcmp(a, "--ttol") && more) bad = diff_time_arg(argv[++i], &o.ttol);
-        else if (!strcmp(a, "--start") && more) {
-            bad = diff_time_arg(argv[++i], &o.start);
-            o.has_start = 1;
-        } else if (!strcmp(a, "--end") && more) {
-            bad = diff_time_arg(argv[++i], &o.end);
-            o.has_end = 1;
-        } else if (!strcmp(a, "--record") && more) record = argv[++i];
+        else if (!strcmp(a, "--ttol") && more) ttol = argv[++i];
+        else if (!strcmp(a, "--start") && more) start = argv[++i];
+        else if (!strcmp(a, "--end") && more) end = argv[++i];
+        else if (!strcmp(a, "--record") && more) record = argv[++i];
         else if (!strcmp(a, "--map") && more) {
             char *eq = strchr(argv[++i], '=');
             if (!eq || eq == argv[i] || !eq[1]) {
@@ -1761,14 +1792,38 @@ static int diff_main(int argc, char **argv)
         free(g.v);
         return 2;
     }
+    /* times in the unit of A's axis (svcd_diff says if B's is another) */
+    d.axu = store_axis(sa, NULL);
+    if ((ttol && diff_time_arg(ttol, d.axu, &o.ttol)) || (start && diff_time_arg(start, d.axu, &o.start))
+        || (end && diff_time_arg(end, d.axu, &o.end))) {
+        svcd_store_close(sa);
+        svcd_store_close(sb);
+        free(g.v);
+        return 2;
+    }
+    o.has_start = start != NULL;
+    o.has_end = end != NULL;
     svcd_diff_stats st;
     const int n = svcd_diff(sa, sb, &o, diff_hit, &d, &st, err, sizeof err);
     int rc = n < 0 ? 2 : n > 0 ? 1 : 0;
     if (n < 0) say(err);
     else if (!d.quiet) {
         char through[64];
-        svcd_time_format_exact(&st.through, through, sizeof through);
-        if (d.have_first)
+        svcd_axis_format(&st.through, d.axu, through, sizeof through);
+        if (d.have_first && strcmp(d.axu, "s")) {
+            /* A sweep: its curves in the spectrum pane (Surfer's cursor
+             * is a time); the column is the raw variable, without the
+             * scope and re()/im() */
+            const char *v = strrchr(d.first_path, '.');
+            v = v ? v + 1 : d.first_path;
+            size_t vl = strlen(v);
+            if (vl > 4 && (!strncmp(v, "re(", 3) || !strncmp(v, "im(", 3)) && v[vl - 1] == ')') {
+                v += 3;
+                vl -= 4;
+            }
+            printf("open: surfer %s -C 'spectrum_table_add %s; spectrum_column_add %s %.*s'\n",
+                   d.a, d.a, d.a, (int)vl, v);
+        } else if (d.have_first)
             printf("open: surfer %s -C 'variable_add %s; cursor_set %s'\n", d.a, d.first_path,
                    d.first_time);
         else if (!n)
@@ -1885,12 +1940,15 @@ int main(int argc, char **argv)
                 printf("format    %d, records r%u\n", svcd_store_format(s), records);
             else
                 printf("format    %d\n", svcd_store_format(s));
+            const char *axn, *axu = store_axis(s, &axn);
+            if (strcmp(axu, "s")) printf("axis      %s (%s)\n", axn, axu);
             if (svcd_store_unit(s, &umul, &uexp) == 0) {
-                /* "1 ns", "10 ps", "250 as": exact, down to zs */
+                /* "1 ns", "10 ps", "250 as": exact, down to zs ("1 uHz" on
+                 * a frequency axis) */
                 svcd_time one;
                 char unit[64];
                 svcd_time_from_units(&one, 1, umul, uexp);
-                svcd_time_format_exact(&one, unit, sizeof unit);
+                svcd_axis_format(&one, axu, unit, sizeof unit);
                 size_t nd = strspn(unit, "0123456789.");
                 printf("unit      %.*s %s\n", (int)nd, unit, unit + nd);
             }
@@ -1952,12 +2010,13 @@ int main(int argc, char **argv)
                      * time, so a look can have a step's bytes and not yet
                      * its time) */
                     if (exact && unit) last = svcd_time_to_units(&t1, umul, uexp, NULL);
-                    printf("time      %llu .. %llu", (unsigned long long)first,
+                    const char *axn, *axu = store_axis(s, &axn);
+                    printf("%-9.9s %llu .. %llu", axn, (unsigned long long)first,
                            (unsigned long long)last);
                     if (exact) {
                         char a[64], b[64];
-                        svcd_time_format_exact(&t0, a, sizeof a);
-                        svcd_time_format_exact(&t1, b, sizeof b);
+                        svcd_axis_format(&t0, axu, a, sizeof a);
+                        svcd_axis_format(&t1, axu, b, sizeof b);
                         printf("  (%s .. %s)", a, b);
                     }
                     printf("\n");

@@ -17,6 +17,7 @@
 #include "svcd.h"
 #include "svcd_nvc.h"
 #include "svcd_spice.h"
+#include "svcd_nvcw.h"
 
 #include <math.h>
 #include <sys/wait.h>
@@ -221,6 +222,13 @@ static void ac(const char *dir)
     /* the store's variables: the parts, in the raw file's order */
     svcd_store *st = svcd_store_open(store, err, sizeof err);
     if (!st) die(err);
+    {
+        /* its times are Hz (SVCD_NVC_S_AXIS) */
+        const char *an_ = NULL, *au_ = NULL;
+        if (svcd_nvc_axis(st, &an_, &au_) != 1 || strcmp(an_, "frequency") || strcmp(au_, "Hz"))
+            die("ac: the axis is not frequency (Hz)");
+        printf("ac: axis %s (%s)\n", an_, au_);
+    }
     free(names_seen);
     names_seen = NULL;
     if (svcd_nvc_names(st, note_name, NULL, err, sizeof err) < 0) die(err);
@@ -254,6 +262,97 @@ static void ac(const char *dir)
     svcd_store_close(st);
     free(raw);
     free(got);
+}
+
+/* Times on an axis that is not time: printed and read in its unit */
+static void axis_one(const char *text, const char *unit, const char *back)
+{
+    svcd_time t;
+    char buf[96];
+    if (svcd_axis_parse(text, unit, &t)) {
+        fprintf(stderr, "spice_rt: axis: '%s' (%s) not read\n", text, unit ? unit : "NULL");
+        exit(1);
+    }
+    svcd_axis_format(&t, unit, buf, sizeof buf);
+    if (strcmp(buf, back)) {
+        fprintf(stderr, "spice_rt: axis: '%s' (%s) printed as '%s', not '%s'\n", text,
+                unit ? unit : "NULL", buf, back);
+        exit(1);
+    }
+}
+
+static void axis_units(const char *dir)
+{
+    axis_one("1000Hz", "Hz", "1kHz");
+    axis_one("1kHz", "Hz", "1kHz");
+    axis_one("1.5kHz", "Hz", "1.5kHz");
+    axis_one("2.45GHz", "Hz", "2.45GHz");
+    axis_one("1500.25Hz", "Hz", "1500.25Hz"); /* 1.50025kHz: more than 3 decimals */
+    axis_one("1234Hz", "Hz", "1.234kHz");
+    axis_one("10MHz", "Hz", "10MHz");
+    axis_one("100mHz", "Hz", "100mHz");
+    axis_one("1uHz", "Hz", "1uHz");
+    axis_one("0", "Hz", "0Hz");
+    axis_one("1000THz", "Hz", "1000THz");
+    /* seconds as svcd_time_format_exact, whichever way asked */
+    axis_one("1000s", NULL, "1000s");
+    axis_one("1.5us", "s", "1.5us");
+    axis_one("1ms", "", "1ms");
+    svcd_time t;
+    if (!svcd_axis_parse("1ms", "Hz", &t) || !svcd_axis_parse("1kHz", "s", &t)
+        || !svcd_axis_parse("1kHz", NULL, &t) || !svcd_axis_parse("1k", "Hz", &t)
+        || !svcd_axis_parse("1.5kHz", "a unit far too long", &t))
+        die("axis: a value in another unit was read");
+    {
+        /* a unit that cannot be one: printed as seconds */
+        char buf[64];
+        svcd_time_set(&t, 1, 0, 0);
+        svcd_axis_format(&t, "far too long a unit, with spaces", buf, sizeof buf);
+        if (strcmp(buf, "1s")) die("axis: a bad unit is not printed as seconds");
+    }
+
+    /* A SPICE store written before the axis section: the raw header's
+     * first variable says (VACASK: "frequency notype") */
+    char store[4096], err[512] = "";
+    snprintf(store, sizeof store, "%s/old-ac.svcd", dir);
+    svcd_nvcw_opts no;
+    memset(&no, 0, sizeof no);
+    no.unit_exp = -6;
+    no.info = SVCD_SPICE_INFO "Title: x\nPlotname: AC Analysis\nFlags: complex\nNo. Variables: 1\n"
+              "No. Points: 1\nVariables:\n\t0\tfrequency\tnotype\nBinary:\n";
+    svcd_nvcw *w = svcd_nvcw_open(store, &no, err, sizeof err);
+    if (!w) die(err);
+    if (svcd_nvcw_scope(w, "module", "ac") < 0 || svcd_nvcw_real(w, "x", 0, NULL) < 0
+        || svcd_nvcw_upscope(w) < 0 || svcd_nvcw_begin(w) < 0)
+        die("axis: the old store");
+    svcd_time_set(&t, 0, 0, 0);
+    if (svcd_nvcw_close(w, &t, err, sizeof err)) die(err);
+    svcd_store *st = svcd_store_open(store, err, sizeof err);
+    if (!st) die(err);
+    const char *an = NULL, *au = NULL;
+    if (svcd_nvc_axis(st, &an, &au) != 1 || strcmp(an, "frequency") || strcmp(au, "Hz"))
+        die("axis: an old SPICE AC store is not frequency (Hz)");
+    svcd_store_close(st);
+
+    /* a transient: time, and no section */
+    snprintf(store, sizeof store, "%s/run.svcd", dir);
+    if (!(st = svcd_store_open(store, err, sizeof err))) die(err);
+    if (svcd_nvc_axis(st, &an, &au) != 0 || strcmp(an, "time") || strcmp(au, "s"))
+        die("axis: a transient is not time (s)");
+    svcd_store_close(st);
+
+    /* an axis needs a name and a word for a unit */
+    snprintf(store, sizeof store, "%s/bad-axis.svcd", dir);
+    no.info = NULL;
+    no.axis_name = "frequency";
+    no.axis_unit = "H z";
+    if ((w = svcd_nvcw_open(store, &no, err, sizeof err))) die("axis: a unit with a space taken");
+    no.axis_unit = "s";
+    if ((w = svcd_nvcw_open(store, &no, err, sizeof err))) die("axis: \"s\" taken as an axis unit");
+    no.axis_name = NULL;
+    no.axis_unit = "Hz";
+    if ((w = svcd_nvcw_open(store, &no, err, sizeof err))) die("axis: a unit without a name taken");
+    printf("axis: units ok\n");
 }
 
 static int killed(const char *dir, const char *rawpath)
@@ -377,6 +476,7 @@ int main(int argc, char **argv)
 
     sweep(argv[1]);
     ac(argv[1]);
+    axis_units(argv[1]);
     empty(argv[1]);
 
     if (argc >= 4 && !strcmp(argv[2], "link")) {

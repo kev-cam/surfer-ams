@@ -405,7 +405,44 @@ static const struct {
                      {"ps", -12}, {"fs", -15}, {"as", -18}, {"zs", -21}};
 enum { SVCD_TM_NUNITS = 8 };
 
-int svcd_time_parse_exact(const char *s, svcd_time *out)
+/* The units of an axis: seconds as above (no ks), anything else with the
+ * SI prefixes T .. z ("THz" .. "zHz") */
+static const struct {
+    const char *prefix;
+    int exp;
+} svcd_tm_prefixes[] = {{"T", 12},  {"G", 9},    {"M", 6},    {"k", 3},
+                        {"", 0},    {"m", -3},   {"u", -6},   {"n", -9},
+                        {"p", -12}, {"f", -15},  {"a", -18},  {"z", -21}};
+enum { SVCD_TM_NPREFIXES = 12, SVCD_TM_UNIT_MAX = 16 };
+
+typedef struct tm_units {
+    int n;
+    char name[SVCD_TM_NPREFIXES][SVCD_TM_UNIT_MAX + 2];
+    int exp[SVCD_TM_NPREFIXES];
+} tm_units;
+
+/* unit NULL, "" or "s": the time units; else unit with the prefixes.
+ * -1: a unit too long or with white space */
+static int tm_units_of(const char *unit, tm_units *u)
+{
+    if (!unit || !*unit || !strcmp(unit, "s")) {
+        u->n = SVCD_TM_NUNITS;
+        for (int i = 0; i < SVCD_TM_NUNITS; ++i) {
+            snprintf(u->name[i], sizeof u->name[i], "%s", svcd_tm_units[i].name);
+            u->exp[i] = svcd_tm_units[i].exp;
+        }
+        return 0;
+    }
+    if (strlen(unit) > SVCD_TM_UNIT_MAX || strpbrk(unit, " \t\n")) return -1;
+    u->n = SVCD_TM_NPREFIXES;
+    for (int i = 0; i < SVCD_TM_NPREFIXES; ++i) {
+        snprintf(u->name[i], sizeof u->name[i], "%s%s", svcd_tm_prefixes[i].prefix, unit);
+        u->exp[i] = svcd_tm_prefixes[i].exp;
+    }
+    return 0;
+}
+
+static int tm_parse(const char *s, const tm_units *units, svcd_time *out)
 {
     svcd_w128 c = {0, 0};
     int digits = 0, frac = 0, dot = 0;
@@ -434,14 +471,20 @@ int svcd_time_parse_exact(const char *s, svcd_time *out)
         if (!svcd_w_zero(&c)) return -1;
     } else {
         int u;
-        for (u = 0; u < SVCD_TM_NUNITS; ++u)
-            if (strlen(svcd_tm_units[u].name) == ul && !memcmp(p, svcd_tm_units[u].name, ul)) break;
-        if (u == SVCD_TM_NUNITS) return -1;
-        e = svcd_tm_units[u].exp - frac;
+        for (u = 0; u < units->n; ++u)
+            if (strlen(units->name[u]) == ul && !memcmp(p, units->name[u], ul)) break;
+        if (u == units->n) return -1;
+        e = units->exp[u] - frac;
     }
     if (svcd_w_zero(&c)) {
         svcd_time_set(out, 0, 0, 0);
         return 0;
+    }
+    /* a unit above the store's coarsest (1kHz: 1 x 10^3): the count
+     * takes the zeros, as svcd_time_canon keeps it */
+    while (e > SVCD_EXP_MAX) {
+        if (svcd_w_mul64(&c, 10)) return -1;
+        --e;
     }
     /* canonical: trailing zeros go into the exponent (1.50us is 15 x 10^-7) */
     while (e < 0) {
@@ -455,6 +498,20 @@ int svcd_time_parse_exact(const char *s, svcd_time *out)
     return 0;
 }
 
+int svcd_time_parse_exact(const char *s, svcd_time *out)
+{
+    tm_units u;
+    (void)tm_units_of(NULL, &u);
+    return tm_parse(s, &u, out);
+}
+
+int svcd_axis_parse(const char *s, const char *unit, svcd_time *out)
+{
+    tm_units u;
+    if (tm_units_of(unit, &u) < 0) return -1;
+    return tm_parse(s, &u, out);
+}
+
 /* Decimal digits of c at the END of buf[0..n): returns the first one */
 static char *svcd_tm_digits(svcd_w128 c, char *buf, size_t n)
 {
@@ -465,13 +522,14 @@ static char *svcd_tm_digits(svcd_w128 c, char *buf, size_t n)
     return p;
 }
 
-void svcd_time_format_exact(const svcd_time *t, char *buf, size_t n)
+static void tm_format(const svcd_time *t, const tm_units *units, const char *base, char *buf,
+                      size_t n)
 {
     svcd_time v = *t;
     svcd_time_canon(&v);
     svcd_w128 c = {v.lo, v.hi};
     if (svcd_w_zero(&c)) {
-        snprintf(buf, n, "0s");
+        snprintf(buf, n, "0%s", base);
         return;
     }
     char dig[48];
@@ -480,26 +538,51 @@ void svcd_time_format_exact(const svcd_time *t, char *buf, size_t n)
     int nd = (int)(dig + sizeof dig - 1 - d);
     if (v.exp > 0 || v.exp < SVCD_EXP_MIN) {
         /* not a time of a store */
-        snprintf(buf, n, "%se%ds", d, (int)v.exp);
+        snprintf(buf, n, "%se%d%s", d, (int)v.exp, base);
         return;
+    }
+    /* Trailing zeros into the exponent, past 0 too (canonical stops at 0:
+     * 1000s is 1000 x 10^0, here 1 x 10^3, so 1000Hz can be 1kHz) */
+    int e = (int)v.exp;
+    while (nd > 1 && d[nd - 1] == '0') {
+        d[--nd] = 0;
+        ++e;
     }
     /* The largest unit in which the value is at least 1 and has at most 3
      * decimals.  With k = unit exponent - v.exp: k <= 0 is a whole number
      * (k zeros follow the count), k = 1..3 puts the point k digits from
      * the end, which needs more than k digits for a value of 1 or more. */
     int u, k = 0;
-    for (u = 0; u < SVCD_TM_NUNITS; ++u) {
-        k = svcd_tm_units[u].exp - v.exp;
+    for (u = 0; u < units->n; ++u) {
+        k = units->exp[u] - e;
         if (k <= 0 || (k <= 3 && nd > k)) break;
     }
-    if (u == SVCD_TM_NUNITS) { /* not reached: zs has k <= 0 */
-        u = SVCD_TM_NUNITS - 1;
+    if (u == units->n) { /* not reached: the last unit (z) has k <= 0 */
+        u = units->n - 1;
         k = 0;
     }
-    if (k <= 0)
-        snprintf(buf, n, "%s%.*s%s", d, -k, "000", svcd_tm_units[u].name);
-    else
-        snprintf(buf, n, "%.*s.%s%s", nd - k, d, d + nd - k, svcd_tm_units[u].name);
+    if (k <= 0) {
+        /* -k zeros: the count's exponent is at or above the unit's */
+        snprintf(buf, n, "%s%.*s%s", d, -k, "000000000000000000000", units->name[u]);
+    } else
+        snprintf(buf, n, "%.*s.%s%s", nd - k, d, d + nd - k, units->name[u]);
+}
+
+void svcd_time_format_exact(const svcd_time *t, char *buf, size_t n)
+{
+    tm_units u;
+    (void)tm_units_of(NULL, &u);
+    tm_format(t, &u, "s", buf, n);
+}
+
+void svcd_axis_format(const svcd_time *t, const char *unit, char *buf, size_t n)
+{
+    tm_units u;
+    if (tm_units_of(unit, &u) < 0) {
+        (void)tm_units_of(NULL, &u);
+        unit = NULL;
+    }
+    tm_format(t, &u, unit && *unit ? unit : "s", buf, n);
 }
 
 /* Evaluation rule -------------------------------------------------- */

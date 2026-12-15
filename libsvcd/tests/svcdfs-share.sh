@@ -54,7 +54,7 @@ if [ "$(readlink "$M/pub/abs")" = "$T/mnt$T/priv" ] && [ "$(readlink "$M/pub/rel
 else
     bad "links shown as links: $(readlink "$M/pub/abs") $(readlink "$M/pub/rel")"
 fi
-if as_other ls "$M/pub" 2>/dev/null | tr '\n' ' ' | grep -q '^abs ac.raw closed.raw empty.raw rel run.raw sweep.raw $'; then
+if as_other ls "$M/pub" 2>/dev/null | tr '\n' ' ' | grep -q '^abs ac.raw closed.raw empty.raw old-ac.raw rel run.raw sweep.raw $'; then
     ok "another user lists a directory it may list"
 else
     bad "another user lists a directory it may list: $(as_other ls "$M/pub" 2>&1 | tr '\n' ' ')"
