@@ -78,6 +78,21 @@ void svcd_time_format_exact(const svcd_time *t, char *buf, size_t n);
 int svcd_axis_parse(const char *s, const char *unit, svcd_time *out);
 void svcd_axis_format(const svcd_time *t, const char *unit, char *buf, size_t n);
 
+/* After a run: the saved segments of the store in dir rewritten with zstd
+ * at level (0: 19) and a long window (svcd repack).  The same data -- every
+ * block's raw bytes, checked against its hash -- in smaller files; each
+ * segment is renamed over the old one, so readers see one or the other,
+ * and the manifest gets the new sizes.  A block whose old frame is smaller
+ * keeps it.  A store whose writer is running (its ident says so and the
+ * process is there, or it is on another host) is refused.  0, or -1 (err;
+ * the segments done before it stay done). */
+typedef struct svcd_repack_stats {
+    uint64_t segments, blocks; /* rewritten */
+    uint64_t before, after;    /* their bytes */
+} svcd_repack_stats;
+int svcd_store_repack(const char *dir, int level, svcd_repack_stats *st, char *err,
+                      size_t errlen);
+
 /* The value of a real signal's event at t (>= t_event), bit-exact on every
  * reader: the level if the event has no slope or t == t_event (also for
  * t < t_event), else level + slope * dt with dt = svcd_dt_seconds(), as

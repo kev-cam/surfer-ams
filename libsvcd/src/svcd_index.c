@@ -668,13 +668,45 @@ int svcd_index_finish(svcd_index *ix, const svcd_ident *id, char *err, size_t er
     return rc;
 }
 
+/* The ident's path: where the store was written (svcd_ident_read gives
+ * where it is now) */
+static void ident_written_path(const char *dir, char *out, size_t cap)
+{
+    char p[4200], line[4200];
+    out[0] = 0;
+    snprintf(p, sizeof p, "%s/ident", dir);
+    FILE *f = fopen(p, "r");
+    if (!f) return;
+    while (fgets(line, sizeof line, f))
+        if (!strncmp(line, "path ", 5)) {
+            line[strcspn(line, "\n")] = 0;
+            svcd_copy(out, cap, line + 5);
+            break;
+        }
+    fclose(f);
+}
+
 int svcd_index_reindex(svcd_index *ix, const char *dir, char *err, size_t errlen)
+{
+    return svcd_index_reindex_at(ix, dir, NULL, err, errlen);
+}
+
+int svcd_index_reindex_at(svcd_index *ix, const char *dir, const char *image, char *err,
+                          size_t errlen)
 {
     svcd_store *s = svcd_store_open(dir, err, errlen);
     if (!s) return -1;
     svcd_ident id;
     svcd_ident_read(dir, &id);
     svcd_copy(id.dialect, sizeof id.dialect, svcd_store_dialect(s));
+    /* A store that moved (copied, or in a mounted image): id.path is where
+     * it is now; where it was written, and on which host if not this one,
+     * noted beside it */
+    char written[4096] = "", host_now[256] = "";
+    gethostname(host_now, sizeof host_now - 1);
+    ident_written_path(dir, written, sizeof written);
+    const int moved = written[0] && strcmp(written, id.path);
+    const int elsewhere = id.host[0] && strcmp(host_now, id.host);
     /* A writer that never finished: gone if it was on this host and its
      * process is not there any more */
     if (!strcmp(id.state, "running")) {
@@ -688,6 +720,9 @@ int svcd_index_reindex(svcd_index *ix, const char *dir, char *err, size_t errlen
     svcd_ixcmds c;
     memset(&c, 0, sizeof c);
     svcd_add_slice(&c, &id, &k);
+    if (moved) SVCD_IX(&c, "HSET", k.slice, "written_at", written);
+    if (elsewhere) SVCD_IX(&c, "HSET", k.slice, "store_host", host_now);
+    if (image && *image) SVCD_IX(&c, "HSET", k.slice, "image", image);
     SVCD_IX(&c, "DEL", k.seg);
     /* (every file, as the savers announce them: also one saved ahead of
      * a segment that is not there) */

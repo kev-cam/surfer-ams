@@ -15,6 +15,7 @@
 #include <fnmatch.h>
 #include <sys/stat.h>
 #include <time.h>
+#include <unistd.h>
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -31,7 +32,9 @@ static int usage(void)
             "       svcd export-raw STORE [-o FILE]  (the SPICE3 raw file of a SPICE run's store)\n"
             "       svcd eval STORE TIME [GLOB...] [--from-start]  (real variables at TIME, e.g. 15ns)\n"
             "       svcd diff A B [GLOB...] [options]  (where two runs first differ; svcd diff lists the options)\n"
-            "       svcd reindex [--clear] PATH...  (every store under the paths)\n"
+            "       svcd reindex [--clear] [--image IMAGE] PATH...  (every store under the paths)\n"
+            "       svcd index-export PATH... [-o FILE]  (the run fields of the stores under the paths)\n"
+            "       svcd index-import FILE    (such fields into the index, where not set)\n"
             "       svcd find                 (runs, newest first; -n N, default 50)\n"
             "       svcd find RUN             (its slices and segments)\n"
             "       svcd find RUN TIME        (the segment of each slice holding TIME)\n"
@@ -39,6 +42,12 @@ static int usage(void)
             "       svcd set RUN KEY=VALUE...\n"
             "       svcd status STORE [--raw]   (a running simulation; see svcd help-control)\n"
             "       svcd pause|step|run|continue|seal|stop|wait|select STORE ...\n"
+            "       svcd repack [--level N] STORE...  (after a run: zstd N, default 19, long window)\n"
+            "       svcd pack [--archive] [--size SIZE] -o IMAGE SRC...  (stores into an ext4 or\n"
+            "                 squashfs image, .qcow2 or raw)\n"
+            "       svcd mount [--rw] IMAGE|ssh://HOST/PATH|nbd://HOST:PORT/NAME DIR\n"
+            "       svcd umount DIR,  svcd mounts,  svcd unpack IMAGE -o DIR\n"
+            "       svcd serve [--listen ADDR:PORT | --socket PATH] IMAGE...  (read-only, over NBD)\n"
             "       svcd version\n"
             "The index is at $SVCD_INDEX (unix:/path, host:port), or -x ADDR before the command.\n");
     return 2;
@@ -813,11 +822,13 @@ static int is_store_dir(const char *p)
     return stat(q, &st) == 0 && S_ISREG(st.st_mode);
 }
 
+static const char *reindex_image; /* svcd reindex --image */
+
 static int reindex_tree(svcd_index *ix, const char *p, int *nstores)
 {
     if (is_store_dir(p)) {
         char err[512] = "";
-        if (svcd_index_reindex(ix, p, err, sizeof err) != 0) {
+        if (svcd_index_reindex_at(ix, p, reindex_image, err, sizeof err) != 0) {
             fprintf(stderr, "%s: %s\n", p, err);
             return 1;
         }
@@ -1095,6 +1106,17 @@ static int cmd_find(svcd_index *ix, int argc, char **argv)
                    or_dash(svcd_ixreply_field(h, "pid")), or_dash(svcd_ixreply_field(h, "host")),
                    when(svcd_ixreply_field(h, "heartbeat"), tb2, sizeof tb2));
             printf("  %s\n", or_dash(path));
+            const char *img = svcd_ixreply_field(h, "image");
+            const char *wat = svcd_ixreply_field(h, "written_at");
+            if (img && *img) {
+                /* not there unless the image is mounted */
+                struct stat sb;
+                if (!path || stat(path, &sb) != 0)
+                    printf("  in image %s (svcd mount IMAGE DIR)\n", img);
+                else
+                    printf("  in image %s\n", img);
+            }
+            if (wat && *wat) printf("  written at %s\n", wat);
         }
         size_t nz = z && z->type == '*' ? z->n / 2 : 0;
         if (pos[1] && nz == 0) {
@@ -1155,6 +1177,166 @@ static int cmd_set(svcd_index *ix, int argc, char **argv)
     return rc;
 }
 
+/* index-export: "RUN\tFIELD\tVALUE" lines, \t \n \\ escaped, of the runs
+ * of the stores under the paths: what `svcd set` put there (result,
+ * fail_time, diverge_time, ...) is in no file of the store, so an image
+ * carries it beside them */
+static void tsv_put(FILE *f, const char *s, size_t n)
+{
+    for (size_t i = 0; i < n; ++i) {
+        const char c = s[i];
+        if (c == '\t') fputs("\\t", f);
+        else if (c == '\n') fputs("\\n", f);
+        else if (c == '\\') fputs("\\\\", f);
+        else fputc(c, f);
+    }
+}
+
+static size_t tsv_get(char *s)
+{
+    char *o = s;
+    for (char *p = s; *p; ++p) {
+        if (*p == '\\' && p[1]) {
+            ++p;
+            *o++ = *p == 't' ? '\t' : *p == 'n' ? '\n' : *p;
+        } else
+            *o++ = *p;
+    }
+    *o = 0;
+    return (size_t)(o - s);
+}
+
+typedef struct run_names {
+    char **v;
+    size_t n, cap;
+} run_names;
+
+static void runs_of_tree(const char *p, run_names *rn)
+{
+    if (is_store_dir(p)) {
+        svcd_ident id;
+        svcd_ident_read(p, &id);
+        for (size_t i = 0; i < rn->n; ++i)
+            if (!strcmp(rn->v[i], id.run)) return;
+        if (rn->n == rn->cap) {
+            rn->cap = rn->cap ? 2 * rn->cap : 16;
+            char **nv = (char **)realloc(rn->v, rn->cap * sizeof *nv);
+            if (!nv) return;
+            rn->v = nv;
+        }
+        if ((rn->v[rn->n] = strdup(id.run))) rn->n++;
+        return;
+    }
+    DIR *d = opendir(p);
+    if (!d) return;
+    struct dirent *e;
+    while ((e = readdir(d))) {
+        if (e->d_name[0] == '.') continue;
+        char q[4200];
+        snprintf(q, sizeof q, "%s/%s", p, e->d_name);
+        struct stat st;
+        if (lstat(q, &st) == 0 && S_ISDIR(st.st_mode)) runs_of_tree(q, rn);
+    }
+    closedir(d);
+}
+
+static int index_export(svcd_index *ix, int argc, char **argv)
+{
+    const char *out = NULL;
+    run_names rn = {NULL, 0, 0};
+    int npaths = 0;
+    for (int i = 0; i < argc; ++i) {
+        if (!strcmp(argv[i], "-o") && i + 1 < argc) out = argv[++i];
+        else {
+            runs_of_tree(argv[i], &rn);
+            ++npaths;
+        }
+    }
+    if (!npaths) return usage();
+    FILE *f = out ? fopen(out, "w") : stdout;
+    if (!f) {
+        fprintf(stderr, "svcd: index-export: %s: %s\n", out, strerror(errno));
+        return 1;
+    }
+    int rc = 0;
+    svcd_ixcmds c;
+    memset(&c, 0, sizeof c);
+    char key[700];
+    for (size_t i = 0; i < rn.n; ++i) {
+        snprintf(key, sizeof key, "wdb:run:%s", rn.v[i]);
+        SVCD_IX(&c, "HGETALL", key);
+    }
+    svcd_ixreply **r = rn.n ? ask(ix, &c) : NULL;
+    if (rn.n && !r) rc = 1;
+    for (size_t i = 0; r && i < rn.n; ++i) {
+        const svcd_ixreply *h = r[i];
+        if (!h || h->type != '*') continue;
+        for (size_t j = 0; j + 1 < h->n; j += 2) {
+            const svcd_ixreply *k = h->elem[j], *v = h->elem[j + 1];
+            if (!k->str || !v->str) continue;
+            tsv_put(f, rn.v[i], strlen(rn.v[i]));
+            fputc('\t', f);
+            tsv_put(f, k->str, k->len);
+            fputc('\t', f);
+            tsv_put(f, v->str, v->len);
+            fputc('\n', f);
+        }
+    }
+    if (r) svcd_ixreplies_free(r, c.n);
+    svcd_ix_free(&c);
+    for (size_t i = 0; i < rn.n; ++i) free(rn.v[i]);
+    free(rn.v);
+    if (out && fclose(f) != 0) rc = 1;
+    return rc;
+}
+
+static int index_import(svcd_index *ix, int argc, char **argv)
+{
+    if (argc != 1) return usage();
+    FILE *f = fopen(argv[0], "r");
+    if (!f) {
+        fprintf(stderr, "svcd: index-import: %s: %s\n", argv[0], strerror(errno));
+        return 1;
+    }
+    svcd_ixcmds c;
+    memset(&c, 0, sizeof c);
+    char *line = NULL;
+    size_t cap = 0;
+    ssize_t len;
+    int n = 0, bad = 0;
+    while ((len = getline(&line, &cap, f)) > 0) {
+        if (line[len - 1] == '\n') line[--len] = 0;
+        char *t1 = strchr(line, '\t'), *t2 = t1 ? strchr(t1 + 1, '\t') : NULL;
+        if (!t2) {
+            if (len) ++bad;
+            continue;
+        }
+        *t1 = *t2 = 0;
+        tsv_get(line);
+        tsv_get(t1 + 1);
+        tsv_get(t2 + 1);
+        char key[700];
+        snprintf(key, sizeof key, "wdb:run:%s", line);
+        /* (what the index has already is newer than the image's) */
+        SVCD_IX(&c, "HSETNX", key, t1 + 1, t2 + 1);
+        if (!strcmp(t1 + 1, "start")) SVCD_IX(&c, "ZADD", "wdb:runs", "NX", t2 + 1, line);
+        ++n;
+    }
+    free(line);
+    fclose(f);
+    int rc = 0;
+    if (c.n) {
+        svcd_ixreply **r = ask(ix, &c);
+        if (!r) rc = 1;
+        else svcd_ixreplies_free(r, c.n);
+    }
+    svcd_ix_free(&c);
+    if (bad) fprintf(stderr, "svcd: index-import: %d line%s not RUN<TAB>FIELD<TAB>VALUE\n", bad,
+                     bad == 1 ? "" : "s");
+    if (!rc) printf("imported %d field%s\n", n, n == 1 ? "" : "s");
+    return rc || bad ? 1 : 0;
+}
+
 static int index_main(const char *addr, int argc, char **argv)
 {
     const char *cmd = argv[0];
@@ -1163,7 +1345,11 @@ static int index_main(const char *addr, int argc, char **argv)
     int rc;
     if (!strcmp(cmd, "reindex")) {
         int clear = 0, i = 1, n = 0;
-        if (i < argc && !strcmp(argv[i], "--clear")) clear = 1, ++i;
+        for (; i < argc; ++i) {
+            if (!strcmp(argv[i], "--clear")) clear = 1;
+            else if (!strcmp(argv[i], "--image") && i + 1 < argc) reindex_image = argv[++i];
+            else break;
+        }
         if (i >= argc) {
             svcd_index_close(ix);
             return usage();
@@ -1178,6 +1364,10 @@ static int index_main(const char *addr, int argc, char **argv)
         if (!rc || n) printf("reindexed %d store%s\n", n, n == 1 ? "" : "s");
     } else if (!strcmp(cmd, "find"))
         rc = cmd_find(ix, argc - 1, argv + 1);
+    else if (!strcmp(cmd, "index-export"))
+        rc = index_export(ix, argc - 1, argv + 1);
+    else if (!strcmp(cmd, "index-import"))
+        rc = index_import(ix, argc - 1, argv + 1);
     else
         rc = cmd_set(ix, argc - 1, argv + 1);
     svcd_index_close(ix);
@@ -1879,6 +2069,90 @@ static int diff_main(int argc, char **argv)
     return rc;
 }
 
+/*----------------------------------------------------------------------
+ * svcd repack [--level N] STORE...
+ */
+static int repack_main(int argc, char **argv)
+{
+    int level = 19, n = 0, rc = 0;
+    for (int i = 2; i < argc; ++i) {
+        if (!strcmp(argv[i], "--level") && i + 1 < argc) {
+            char *end;
+            long l = strtol(argv[++i], &end, 10);
+            if (*end || l < 1 || l > 22) {
+                fprintf(stderr, "svcd: repack: --level wants 1 .. 22, not '%s'\n", argv[i]);
+                return 2;
+            }
+            level = (int)l;
+            continue;
+        }
+        if (argv[i][0] == '-') return usage();
+        ++n;
+        char err[512] = "";
+        svcd_repack_stats st;
+        if (svcd_store_repack(argv[i], level, &st, err, sizeof err) != 0) {
+            say(err);
+            rc = 1;
+        }
+        if (st.segments)
+            printf("%s: %llu segment%s, %llu -> %llu bytes (%.2fx)\n", argv[i],
+                   (unsigned long long)st.segments, st.segments == 1 ? "" : "s",
+                   (unsigned long long)st.before, (unsigned long long)st.after,
+                   st.after ? (double)st.before / (double)st.after : 0.0);
+        else if (!rc)
+            printf("%s: no saved segments\n", argv[i]);
+        /* the index has the segments' sizes */
+        if (st.segments && getenv("SVCD_INDEX") && *getenv("SVCD_INDEX")) {
+            svcd_index *ix = svcd_index_open(NULL, err, sizeof err);
+            if (ix) {
+                if (svcd_index_reindex(ix, argv[i], err, sizeof err) != 0)
+                    fprintf(stderr, "svcd: repack: %s: index not updated: %s\n", argv[i], err);
+                svcd_index_close(ix);
+            }
+        }
+    }
+    return n ? rc : usage();
+}
+
+/*----------------------------------------------------------------------
+ * Images: pack, mount, umount, mounts, unpack, serve are tools/svcd-image,
+ * a shell script (they drive mke2fs, mksquashfs, qemu-img,
+ * qemu-storage-daemon, fuse2fs and squashfuse).  It is looked for in
+ * $SVCD_IMAGE, beside this program, then on PATH.
+ */
+static int is_image_cmd(const char *c)
+{
+    static const char *const cmds[] = {"pack", "mount", "umount", "mounts", "unpack", "serve"};
+    for (size_t i = 0; i < sizeof cmds / sizeof cmds[0]; ++i)
+        if (!strcmp(c, cmds[i])) return 1;
+    return 0;
+}
+
+static int image_main(char **argv)
+{
+    char path[4200];
+    const char *env = getenv("SVCD_IMAGE");
+    if (env && *env) snprintf(path, sizeof path, "%s", env);
+    else {
+        ssize_t n = readlink("/proc/self/exe", path, sizeof path - 32);
+        path[n > 0 ? n : 0] = 0;
+        char *slash = strrchr(path, '/');
+        if (slash) strcpy(slash + 1, "svcd-image");
+        if (!slash || access(path, X_OK) != 0) snprintf(path, sizeof path, "svcd-image");
+    }
+    /* svcd-image finds this program as $SVCD (for reindex, repack) */
+    char self[4200];
+    ssize_t n = readlink("/proc/self/exe", self, sizeof self - 1);
+    if (n > 0) {
+        self[n] = 0;
+        setenv("SVCD", self, 0);
+    }
+    argv[0] = path;
+    execvp(path, argv);
+    fprintf(stderr, "svcd: %s: cannot run svcd-image (%s): %s\n", argv[1], path, strerror(errno));
+    return 2;
+}
+
 int main(int argc, char **argv)
 {
     if (argc >= 2 && !strcmp(argv[1], "version")) {
@@ -1894,7 +2168,8 @@ int main(int argc, char **argv)
             a = 3;
         }
         if (a < argc && (!strcmp(argv[a], "reindex") || !strcmp(argv[a], "find")
-                         || !strcmp(argv[a], "set")))
+                         || !strcmp(argv[a], "set") || !strcmp(argv[a], "index-export")
+                         || !strcmp(argv[a], "index-import")))
             return index_main(addr, argc - a, argv + a);
         if (a != 1) return usage();
     }
@@ -1903,6 +2178,8 @@ int main(int argc, char **argv)
         return 0;
     }
     if (argc >= 2 && !strcmp(argv[1], "diff")) return diff_main(argc, argv);
+    if (argc >= 2 && !strcmp(argv[1], "repack")) return repack_main(argc, argv);
+    if (argc >= 2 && is_image_cmd(argv[1])) return image_main(argv);
     if (argc >= 2 && is_ctl_cmd(argv[1])) return ctl_main(argc - 1, argv + 1);
     if (argc < 3) return usage();
     const char *cmd = argv[1], *dir = argv[2];

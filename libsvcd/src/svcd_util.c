@@ -42,6 +42,8 @@ uint64_t svcd_hash(const void *p, size_t n)
 /* zstd ------------------------------------------------------------- */
 
 #define SVCD_ZSTD_c_compressionLevel 100
+#define SVCD_ZSTD_c_windowLog 101
+#define SVCD_ZSTD_c_enableLongDistanceMatching 160
 #define SVCD_ZSTD_c_checksumFlag 201
 
 static struct {
@@ -97,6 +99,23 @@ size_t svcd_zstd_compress(void *dst, size_t cap, const void *src, size_t n, int 
     if (!cc) return 0;
     svcd_z.setParameter(cc, SVCD_ZSTD_c_compressionLevel, level);
     svcd_z.setParameter(cc, SVCD_ZSTD_c_checksumFlag, 1);
+    size_t r = svcd_z.compress2(cc, dst, cap, src, n);
+    svcd_z.freeCCtx(cc);
+    return svcd_z.isError(r) ? 0 : r;
+}
+
+size_t svcd_zstd_compress_long(void *dst, size_t cap, const void *src, size_t n, int level,
+                               int window_log)
+{
+    if (svcd_z.state <= 0) return 0;
+    void *cc = svcd_z.createCCtx();
+    if (!cc) return 0;
+    svcd_z.setParameter(cc, SVCD_ZSTD_c_compressionLevel, level);
+    svcd_z.setParameter(cc, SVCD_ZSTD_c_checksumFlag, 1);
+    if (window_log > 0) {
+        svcd_z.setParameter(cc, SVCD_ZSTD_c_windowLog, window_log);
+        svcd_z.setParameter(cc, SVCD_ZSTD_c_enableLongDistanceMatching, 1);
+    }
     size_t r = svcd_z.compress2(cc, dst, cap, src, n);
     svcd_z.freeCCtx(cc);
     return svcd_z.isError(r) ? 0 : r;

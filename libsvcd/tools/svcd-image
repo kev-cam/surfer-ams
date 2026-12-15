@@ -1,0 +1,443 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-FileCopyrightText: 2026 D. Kevin Cameron
+#
+# svcd-image: Super-VCD stores in disk images, without root (`svcd pack`,
+# `svcd mount`, ... run this).
+#
+#   svcd pack [--archive] [--size SIZE] [--level N] [--no-repack] -o IMAGE SRC...
+#       SRC (stores, or directories of them) into IMAGE under their own
+#       names, with the run fields of the index (svcd-runs.tsv) when there
+#       is one.  Default: an ext4 image, for live use (mount --rw, write
+#       more runs into it).  --archive: read-only squashfs (zstd), the
+#       stores repacked first (svcd repack, zstd N = 19; --no-repack: as
+#       they are; the sources are not touched).  IMAGE ending in .qcow2: a
+#       qcow2 file (ext4 in zstd-compressed clusters; squashfs as it is),
+#       else the bare file system (.img, .ext4, .sqfs).  --size: the ext4
+#       size (sparse; default the stores' size + 25% + 32M).
+#   svcd mount [--rw] [--no-index] IMAGE DIR
+#       IMAGE: a file, ssh://[USER@]HOST[:PORT]/PATH (another host's image,
+#       read through qemu's ssh driver: key or agent authentication, the
+#       host in known_hosts), or nbd://HOST[:PORT]/NAME, nbd+unix:///NAME?socket=PATH
+#       (svcd serve).  --rw: writable (ext4, local files only).  With an
+#       index (SVCD_INDEX) the stores are reindexed where they are now, the
+#       image noted, and the image's run fields imported (--no-index: not).
+#   svcd umount DIR        (also: a mount whose processes died)
+#   svcd mounts            (this user's)
+#   svcd unpack IMAGE -o DIR   (the image's files copied out)
+#   svcd serve [--listen ADDR:PORT | --socket PATH] IMAGE...
+#       The images read-only over NBD until stopped (Ctrl-C), each under its
+#       file name without the extension; prints the URL to mount.  Default
+#       127.0.0.1:10809.  NBD has no authentication: a --listen address
+#       other hosts reach lets anyone there read the images (ssh -L to a
+#       local one, or mount ssh://, is the private way).
+#
+# Needs: qemu-img, qemu-storage-daemon (qcow2, ssh, nbd), mke2fs and fuse2fs
+# (ext4), mksquashfs and squashfuse (squashfs), fusermount3.  mksquashfs is
+# looked for on PATH, in /usr/sbin, then in $SVCD_MKSQUASHFS.
+# State of mounts: ${XDG_RUNTIME_DIR:-/tmp}/svcd-image-UID/.
+set -eu
+
+die() { echo "svcd: $*" >&2; exit 1; }
+say() { echo "$*"; }
+PATH=$PATH:/usr/sbin:/sbin
+export PATH
+svcd=${SVCD:-svcd}
+
+need() {
+    for c in "$@"; do
+        command -v "$c" >/dev/null 2>&1 || die "$cmd: $c is not installed${why:+ ($why)}"
+    done
+}
+
+state_root() {
+    r=${XDG_RUNTIME_DIR:-/tmp}/svcd-image-$(id -u)
+    mkdir -p "$r" && chmod 700 "$r"
+    echo "$r"
+}
+
+# A mount's state directory: from its mount point's absolute path
+state_of() {
+    k=$(printf '%s' "$1" | cksum | cut -d' ' -f1)
+    echo "$(state_root)/m$k"
+}
+
+abs() { (cd "$(dirname "$1")" && echo "$(pwd -P)/$(basename "$1")"); }
+
+is_mounted() { grep -q " $(printf '%s' "$1" | sed 's/ /\\040/g') " /proc/self/mountinfo 2>/dev/null; }
+
+wait_for() { # COND-CMD SECONDS
+    n=0
+    while ! eval "$1"; do
+        n=$((n + 1))
+        [ $n -le $(($2 * 10)) ] || return 1
+        sleep 0.1
+    done
+}
+
+pid_alive() { [ -n "$1" ] && kill -0 "$1" 2>/dev/null; }
+
+# the file system in a file or block export: ext4 or squashfs
+fs_type() {
+    m=$(od -An -tx1 -j1080 -N2 "$1" 2>/dev/null | tr -d ' \n')
+    [ "$m" = 53ef ] && { echo ext4; return; }
+    m=$(head -c4 "$1" 2>/dev/null | od -An -c | tr -d ' \n')
+    [ "$m" = hsqs ] && { echo squashfs; return; }
+    echo unknown
+}
+
+# the image's format: qcow2, raw, ... (empty if qemu-img cannot read it)
+img_format() {
+    qemu-img info "$1" 2>/dev/null | sed -n 's/^file format: *//p' | head -1
+}
+
+mksquashfs_cmd() {
+    if command -v mksquashfs >/dev/null 2>&1; then command -v mksquashfs; return; fi
+    if [ -n "${SVCD_MKSQUASHFS:-}" ] && [ -x "$SVCD_MKSQUASHFS" ]; then echo "$SVCD_MKSQUASHFS"; return; fi
+    return 1
+}
+
+#----------------------------------------------------------------------
+cmd_pack() {
+    archive=0 size= level=19 repack=1 out=
+    while [ $# -gt 0 ]; do
+        case $1 in
+            --archive) archive=1 ;;
+            --size) size=$2; shift ;;
+            --level) level=$2; shift ;;
+            --no-repack) repack=0 ;;
+            -o) out=$2; shift ;;
+            -*) die "pack: unknown option $1" ;;
+            *) break ;;
+        esac
+        shift
+    done
+    [ -n "$out" ] && [ $# -ge 1 ] || die "pack: svcd pack [--archive] [--size SIZE] -o IMAGE SRC..."
+    need qemu-img
+    for s in "$@"; do [ -d "$s" ] || die "pack: $s is not a directory"; done
+    [ ! -e "$out" ] || die "pack: $out is there already"
+    case $out in *.qcow2) qcow=1 ;; *) qcow=0 ;; esac
+    outdir=$(cd "$(dirname "$out")" && pwd -P)
+    out=$outdir/$(basename "$out")
+    # The image's tree: the sources under their names, hard links where the
+    # file system allows (repack renames new files over them, so the
+    # sources keep theirs), else copies
+    stage=$(mktemp -d "$outdir/.svcd-pack.XXXXXX")
+    trap 'rm -rf "${stage:?}"; [ -n "${raw:-}" ] && rm -f "${raw:?}"' EXIT
+    names=
+    for s in "$@"; do
+        b=$(basename "$(abs "$s")")
+        case " $names " in *" $b "*) die "pack: two sources named $b" ;; esac
+        names="$names $b"
+        cp -al "$s" "$stage/$b" 2>/dev/null || { rm -rf "${stage:?}/$b"; cp -a "$s" "$stage/$b"; }
+        # a writer's cache of decompressed segments is not data
+        find "$stage/$b" -type d -name cache -path '*.svcd/cache' -prune -exec rm -rf {} + 2>/dev/null || true
+    done
+    # the run fields the index has, which no file of a store holds
+    if [ -n "${SVCD_INDEX:-}" ]; then
+        "$svcd" index-export "$stage" -o "$stage/svcd-runs.tsv" 2>/dev/null || rm -f "$stage/svcd-runs.tsv"
+        [ -s "$stage/svcd-runs.tsv" ] || rm -f "$stage/svcd-runs.tsv"
+    fi
+    if [ $archive = 1 ]; then
+        sq=$(mksquashfs_cmd) || die "pack: mksquashfs is not installed (squashfs-tools; or set SVCD_MKSQUASHFS)"
+        if [ $repack = 1 ]; then
+            find "$stage" -name '*.svcd' -type d -prune -exec "$svcd" repack --level "$level" {} + \
+                >/dev/null || die "pack: svcd repack failed"
+        fi
+        raw=$out
+        [ $qcow = 1 ] && raw=$outdir/.svcd-pack-$$.sqfs
+        "$sq" "$stage" "$raw" -comp zstd -Xcompression-level 19 -noappend -no-xattrs -quiet \
+            -force-uid "$(id -u)" -force-gid "$(id -g)" >/dev/null || die "pack: mksquashfs failed"
+        if [ $qcow = 1 ]; then
+            # (squashfs is compressed already: clusters as they are)
+            qemu-img convert -q -O qcow2 "$raw" "$out" || die "pack: qemu-img failed"
+            rm -f "$raw"
+        fi
+        raw=
+        kind="squashfs, read-only"
+    else
+        need mke2fs
+        if [ -z "$size" ]; then
+            kb=$(du -sk "$stage" | cut -f1)
+            size=$((kb + kb / 4 + 32768))K
+        fi
+        raw=$out
+        [ $qcow = 1 ] && raw=$outdir/.svcd-pack-$$.ext4
+        mke2fs -q -t ext4 -L svcd -m 0 -E root_owner="$(id -u):$(id -g)" -d "$stage" "$raw" "$size" ||
+            die "pack: mke2fs failed (too small? --size)"
+        if [ $qcow = 1 ]; then
+            qemu-img convert -q -c -O qcow2 -o compression_type=zstd "$raw" "$out" ||
+                die "pack: qemu-img failed"
+            rm -f "$raw"
+        fi
+        raw=
+        kind="ext4, $size"
+    fi
+    rm -rf "${stage:?}"
+    trap - EXIT
+    n=$(set -- $names; echo $#)
+    say "packed $n source$( [ "$n" = 1 ] || echo s) into $out ($kind, $(du -h "$out" | cut -f1))"
+}
+
+#----------------------------------------------------------------------
+# qemu-storage-daemon exporting IMAGE's disk as the file BLK
+qsd_start() { # IMAGE BLK RW PIDFILE
+    img=$1 blk=$2 rw=$3 pidf=$4
+    ro=on; [ "$rw" = 1 ] && ro=off
+    case $img in
+        ssh://*)
+            u=${img#ssh://}; hp=${u%%/*}; path=/${u#*/}
+            user=; case $hp in *@*) user=${hp%%@*}; hp=${hp#*@} ;; esac
+            host=${hp%%:*}; port=22; case $hp in *:*) port=${hp#*:} ;; esac
+            proto="driver=ssh,node-name=f,server.host=$host,server.port=$port,path=$path,read-only=on${user:+,user=$user}"
+            ;;
+        nbd+unix://*)
+            name=${img#nbd+unix:///}; name=${name%%\?*}; sock=${img#*socket=}
+            proto="driver=nbd,node-name=f,server.type=unix,server.path=$sock,export=$name,read-only=on"
+            ;;
+        nbd://*)
+            u=${img#nbd://}; hp=${u%%/*}; name=${u#*/}
+            host=${hp%%:*}; port=10809; case $hp in *:*) port=${hp#*:} ;; esac
+            proto="driver=nbd,node-name=f,server.type=inet,server.host=$host,server.port=$port,export=$name,read-only=on"
+            ;;
+        *) proto="driver=file,node-name=f,filename=$img,read-only=$ro" ;;
+    esac
+    # the format: an NBD export is the disk itself; else ask
+    case $img in
+        nbd://*|nbd+unix://*) fmt=raw ;;
+        *) fmt=$(img_format "$img")
+           [ -n "$fmt" ] || { echo "svcd: mount: cannot read $img (qemu-img info)" >&2; return 1; } ;;
+    esac
+    : >"$blk"
+    if [ "$fmt" = raw ]; then
+        top=f
+        blockdevs="--blockdev $proto"
+    else
+        top=q
+        blockdevs="--blockdev $proto --blockdev driver=$fmt,node-name=q,file=f,read-only=$ro"
+    fi
+    w=off; [ "$rw" = 1 ] && w=on
+    # shellcheck disable=SC2086
+    qemu-storage-daemon $blockdevs \
+        --export "type=fuse,id=e,node-name=$top,mountpoint=$blk,writable=$w" \
+        --pidfile "$pidf" --daemonize 2>"$pidf.err" || {
+        cat "$pidf.err" >&2
+        echo "svcd: mount: qemu-storage-daemon could not open $img" >&2
+        return 1
+    }
+}
+
+cmd_mount() {
+    rw=0 index=1
+    while [ $# -gt 0 ]; do
+        case $1 in
+            --rw) rw=1 ;;
+            --no-index) index=0 ;;
+            -*) die "mount: unknown option $1" ;;
+            *) break ;;
+        esac
+        shift
+    done
+    [ $# = 2 ] || die "mount: svcd mount [--rw] IMAGE DIR"
+    img=$1 dir=$2
+    need fusermount3
+    [ -d "$dir" ] || die "mount: $dir is not a directory"
+    dir=$(cd "$dir" && pwd -P)
+    is_mounted "$dir" && die "mount: $dir is a mount point already"
+    [ -z "$(ls -A "$dir")" ] || die "mount: $dir is not empty"
+    remote=0
+    case $img in
+        ssh://*|nbd://*|nbd+unix://*) remote=1; [ $rw = 0 ] || die "mount: --rw is for local images" ;;
+        *) [ -f "$img" ] || die "mount: $img is not a file"; img=$(abs "$img") ;;
+    esac
+    st=$(state_of "$dir")
+    rm -rf "${st:?}"; mkdir -p "$st"
+    # (the image as the index notes it: where it is, from any host)
+    if [ $remote = 1 ]; then where=$img; else where=$(hostname):$img; fi
+    printf '%s\n' "$dir" >"$st/dir"
+    printf '%s\n' "$img" >"$st/image"
+    printf '%s\n' "$where" >"$st/where"
+    src=$img
+    case $img in
+        *) need qemu-img
+           fmt=raw
+           [ $remote = 1 ] || fmt=$(img_format "$img")
+           if [ $remote = 1 ] || [ "$fmt" != raw ]; then
+               need qemu-storage-daemon
+               src=$st/blk
+               qsd_start "$img" "$src" "$rw" "$st/qsd.pid" || { cmd_umount_state "$st"; exit 1; }
+               wait_for "is_mounted '$src'" 10 || { cmd_umount_state "$st"; die "mount: the image's disk did not appear"; }
+           fi ;;
+    esac
+    fs=$(fs_type "$src")
+    printf '%s\n' "$fs" >"$st/fs"
+    case $fs in
+        ext4)
+            need fuse2fs
+            o=ro; [ $rw = 1 ] && o=rw
+            fuse2fs "$src" "$dir" -f -o "$o" >"$st/fs.log" 2>&1 &
+            ;;
+        squashfs)
+            need squashfuse
+            [ $rw = 0 ] || { cmd_umount_state "$st"; die "mount: a squashfs image is read-only"; }
+            squashfuse -f "$src" "$dir" >"$st/fs.log" 2>&1 &
+            ;;
+        *) cmd_umount_state "$st"; die "mount: $img holds neither ext4 nor squashfs" ;;
+    esac
+    echo $! >"$st/fs.pid"
+    printf '%s\n' "$rw" >"$st/rw"
+    if ! wait_for "is_mounted '$dir'" 15; then
+        cat "$st/fs.log" >&2
+        cmd_umount_state "$st"
+        die "mount: $fs did not mount $img"
+    fi
+    mode=read-only; [ $rw = 1 ] && mode=writable
+    say "mounted $img at $dir ($fs, $mode)"
+    if [ $index = 1 ] && [ -n "${SVCD_INDEX:-}" ]; then
+        if out=$("$svcd" reindex --image "$where" "$dir" 2>&1); then
+            say "index: $out"
+        else
+            echo "svcd: mount: index not updated: $out" >&2
+        fi
+        if [ -s "$dir/svcd-runs.tsv" ]; then
+            "$svcd" index-import "$dir/svcd-runs.tsv" >/dev/null 2>&1 ||
+                echo "svcd: mount: the image's run fields not imported" >&2
+        fi
+    fi
+}
+
+# Take down what a state directory holds: the file system, then the disk
+cmd_umount_state() {
+    st=$1
+    dir=$(cat "$st/dir" 2>/dev/null || true)
+    fspid=$(cat "$st/fs.pid" 2>/dev/null || true)
+    qpid=$(cat "$st/qsd.pid" 2>/dev/null || true)
+    rc=0
+    if [ -n "$dir" ] && is_mounted "$dir"; then
+        fusermount3 -u "$dir" 2>/dev/null || fusermount3 -uz "$dir" 2>/dev/null || rc=1
+    fi
+    # the file system's process writes back and exits once unmounted
+    if pid_alive "$fspid"; then
+        wait_for "! pid_alive $fspid" 60 || { kill "$fspid" 2>/dev/null; rc=1; }
+    fi
+    # (not [ -e ]: a disk export whose daemon died cannot be stat'ed)
+    if is_mounted "$st/blk"; then
+        fusermount3 -u "$st/blk" 2>/dev/null || fusermount3 -uz "$st/blk" 2>/dev/null || true
+    fi
+    if pid_alive "$qpid"; then
+        kill "$qpid" 2>/dev/null || true
+        wait_for "! pid_alive $qpid" 60 || { kill -9 "$qpid" 2>/dev/null; rc=1; }
+    fi
+    rm -rf "${st:?}" || rc=1
+    return $rc
+}
+
+cmd_umount() {
+    [ $# = 1 ] || die "umount: svcd umount DIR"
+    # (a mount whose file system died cannot be entered: its path then)
+    dir=$(cd "$1" 2>/dev/null && pwd -P) || dir=$(abs "$1")
+    st=$(state_of "$dir")
+    if [ ! -d "$st" ]; then
+        is_mounted "$dir" || die "umount: $dir is not mounted"
+        fusermount3 -u "$dir" || die "umount: $dir: not one of svcd mount's, and fusermount3 failed"
+        return 0
+    fi
+    cmd_umount_state "$st" || die "umount: $dir: not every part went down cleanly"
+    say "unmounted $dir"
+}
+
+cmd_mounts() {
+    r=$(state_root)
+    any=0
+    for st in "$r"/m*; do
+        [ -d "$st" ] || continue
+        any=1
+        dir=$(cat "$st/dir" 2>/dev/null || echo "?")
+        img=$(cat "$st/image" 2>/dev/null || echo "?")
+        fs=$(cat "$st/fs" 2>/dev/null || echo "?")
+        mode=ro; [ "$(cat "$st/rw" 2>/dev/null)" = 1 ] && mode=rw
+        ok=; is_mounted "$dir" || ok="  (not mounted: svcd umount $dir)"
+        echo "$dir  $img  $fs $mode$ok"
+    done
+    [ $any = 1 ] || echo "no images mounted"
+}
+
+cmd_unpack() {
+    out=
+    img=
+    while [ $# -gt 0 ]; do
+        case $1 in
+            -o) out=$2; shift ;;
+            *) img=$1 ;;
+        esac
+        shift
+    done
+    [ -n "$img" ] && [ -n "$out" ] || die "unpack: svcd unpack IMAGE -o DIR"
+    mkdir -p "$out"
+    m=$(mktemp -d "${TMPDIR:-/tmp}/svcd-unpack.XXXXXX")
+    cmd_mount --no-index "$img" "$m" >/dev/null
+    rc=0
+    (cd "$m" && find . -mindepth 1 -maxdepth 1 ! -name lost+found -exec cp -a {} "$out/" \;) || rc=1
+    cmd_umount_state "$(state_of "$(cd "$m" && pwd -P)")" || rc=1
+    rmdir "$m" 2>/dev/null || true
+    [ $rc = 0 ] || die "unpack: copying out of $img failed"
+    say "unpacked $img into $out"
+}
+
+cmd_serve() {
+    listen=127.0.0.1:10809 sock=
+    while [ $# -gt 0 ]; do
+        case $1 in
+            --listen) listen=$2; shift ;;
+            --socket) sock=$2; shift ;;
+            -*) die "serve: unknown option $1" ;;
+            *) break ;;
+        esac
+        shift
+    done
+    [ $# -ge 1 ] || die "serve: svcd serve [--listen ADDR:PORT | --socket PATH] IMAGE..."
+    need qemu-storage-daemon qemu-img
+    if [ -n "$sock" ]; then
+        server="addr.type=unix,addr.path=$sock"
+    else
+        server="addr.type=inet,addr.host=${listen%:*},addr.port=${listen##*:}"
+    fi
+    args= urls= i=0
+    for img in "$@"; do
+        [ -f "$img" ] || die "serve: $img is not a file"
+        img=$(abs "$img")
+        fmt=$(img_format "$img")
+        name=$(basename "$img"); name=${name%.*}
+        i=$((i + 1))
+        args="$args --blockdev driver=file,node-name=f$i,filename=$img,read-only=on"
+        top=f$i
+        if [ "$fmt" != raw ]; then
+            args="$args --blockdev driver=$fmt,node-name=q$i,file=f$i,read-only=on"
+            top=q$i
+        fi
+        args="$args --export type=nbd,id=e$i,node-name=$top,name=$name,writable=off"
+        if [ -n "$sock" ]; then
+            urls="$urls nbd+unix:///$name?socket=$(abs "$sock")"
+        else
+            urls="$urls nbd://$( [ "${listen%:*}" = 0.0.0.0 ] && hostname || echo "${listen%:*}"):${listen##*:}/$name"
+        fi
+    done
+    for u in $urls; do echo "serving: svcd mount $u DIR"; done
+    case ${listen%:*} in 127.*|localhost) ;; *) [ -n "$sock" ] ||
+        echo "svcd: serve: NBD has no authentication: anyone who reaches ${listen} can read these images" >&2 ;; esac
+    # shellcheck disable=SC2086
+    exec qemu-storage-daemon --nbd-server "$server" $args
+}
+
+[ $# -ge 1 ] || die "svcd-image: pack, mount, umount, mounts, unpack or serve"
+cmd=$1
+shift
+case $cmd in
+    pack) cmd_pack "$@" ;;
+    mount) cmd_mount "$@" ;;
+    umount) cmd_umount "$@" ;;
+    mounts) cmd_mounts "$@" ;;
+    unpack) cmd_unpack "$@" ;;
+    serve) cmd_serve "$@" ;;
+    *) die "svcd-image: no command $cmd" ;;
+esac

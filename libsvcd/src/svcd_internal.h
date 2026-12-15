@@ -292,6 +292,10 @@ size_t svcd_zstd_bound(size_t n);
 size_t svcd_zstd_compress(void *dst, size_t cap, const void *src, size_t n, int level);
 /* Returns 0 if exactly n bytes were produced. */
 int svcd_zstd_decompress(void *dst, size_t n, const void *src, size_t stored);
+/* As svcd_zstd_compress, with long-distance matching over a window of
+ * 2^window_log bytes (0: the level's own window) */
+size_t svcd_zstd_compress_long(void *dst, size_t cap, const void *src, size_t n, int level,
+                               int window_log);
 
 /* Every segment file of a store by number, also the ones after a missing
  * number, which are not segments yet (svcd_store_gap): for what lists the

@@ -12,7 +12,9 @@
  *                                           others set: result, fail_time, ...
  *   wdb:run:<run>:slices        set         slice names
  *   wdb:slice:<run>:<slice>     hash        host, pid, path, dialect, state,
- *                                           start, end, heartbeat (unix s)
+ *                                           start, end, heartbeat (unix s);
+ *                                           written_at, store_host, image for
+ *                                           a store that moved (reindex)
  *   wdb:seg:<run>:<slice>       sorted set  t_first -> "<seq> <t_last> <bytes> <file>"
  *   wdb:scope:<run>             hash        top-level scope -> slice
  *   wdb:events:<run>            stream      open, seal, close
@@ -117,8 +119,16 @@ int svcd_index_schema(svcd_index *ix, const svcd_ident *id, char *err, size_t er
 /* The slice is finished (state and end from id) */
 int svcd_index_finish(svcd_index *ix, const svcd_ident *id, char *err, size_t errlen);
 
-/* Every key of one store, from its files.  Returns 0 or -1 (err). */
+/* Every key of one store, from its files.  The slice's path is where the
+ * store is now; for one that moved (copied, or in a mounted image)
+ * written_at is where it was written, and store_host this host if the
+ * writer's was another.  Returns 0 or -1 (err). */
 int svcd_index_reindex(svcd_index *ix, const char *dir, char *err, size_t errlen);
+/* The same for a store in an image (svcd mount): image (NULL: none) is
+ * kept in the slice's hash, "HOST:/path/IMAGE", so the store can be found
+ * when the image is not mounted. */
+int svcd_index_reindex_at(svcd_index *ix, const char *dir, const char *image, char *err,
+                          size_t errlen);
 /* Delete every wdb:* key */
 int svcd_index_clear(svcd_index *ix, char *err, size_t errlen);
 

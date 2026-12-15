@@ -825,6 +825,65 @@ controllable, so it does not stop to wait for a controller) and the ldx preload 
 
 `tests/run-ctl.sh` checks all of this.
 
+## After the run: repack and images
+
+`svcd repack [--level N] STORE...` rewrites a store's saved segments with
+zstd at level N (default 19) and a long window (`svcd_store_repack`): the
+same blocks, checked against their hashes, in smaller files.  Each segment
+is written beside the old one and renamed over it, so a reader sees one
+or the other; the manifest gets the new sizes, and with `SVCD_INDEX` set
+the store is reindexed.  A store whose writer is still running is refused
+(one whose writer died is not: its saved segments are whole).  On a 9 MB
+BLE store written at zstd 1 it gives 1.18x.
+
+Stores can be packed into a disk image that moves as one file, and
+mounted again without root (`tools/svcd-image`, run by `svcd`; it drives
+`mke2fs`, `mksquashfs`, `qemu-img`, `qemu-storage-daemon`, `fuse2fs` and
+`squashfuse`):
+
+    svcd pack -o runs.qcow2 a.svcd b.svcd       # ext4, for live use
+    svcd pack --archive -o runs.qcow2 a.svcd     # squashfs, repacked, read-only
+    svcd mount runs.qcow2 /mnt/runs              # read-only; --rw: writable (ext4)
+    svcd mounts
+    svcd umount /mnt/runs
+    svcd unpack runs.qcow2 -o DIR
+
+- **Live images** are ext4 (size: the stores + 25% + 32M, or `--size`;
+  the file is sparse and a `.qcow2` one keeps its clusters zstd
+  compressed).  `svcd mount --rw` makes one writable: a simulator writes
+  its stores straight into it, and they are there when it is mounted
+  again.
+- **Archives** (`--archive`) are squashfs (zstd), their stores repacked
+  first (`--level N`; `--no-repack`: as they are).  The sources are not
+  touched: the image's tree is made of hard links (copies across file
+  systems), and repack renames new files over its links.
+- The image is a `.qcow2` file when its name ends so (ext4 in compressed
+  clusters, squashfs as it is), else the bare file system (`.img`,
+  `.sqfs`), which mounts without `qemu-storage-daemon`.
+- **Another host's image**: `svcd mount ssh://[USER@]HOST/PATH DIR` reads
+  it through qemu's ssh driver (key or agent authentication, the host in
+  `known_hosts`; read-only), with no server at all.  Or `svcd serve
+  IMAGE...` exports images read-only over NBD (default 127.0.0.1:10809,
+  `--listen ADDR:PORT`, `--socket PATH`) and prints the URL to mount
+  (`nbd://HOST:PORT/NAME`, `nbd+unix:///NAME?socket=PATH`).  NBD has no
+  authentication: an address other hosts reach lets anyone there read
+  the images.
+- **The index**: `pack` puts the run fields the index has for the
+  stores' runs (what `svcd set` and `svcd diff --record` put there, which
+  no file of a store holds) into the image as `svcd-runs.tsv`
+  (`svcd index-export`).  `mount` reindexes the stores where they now are,
+  notes the image (`image HOST:/path` in the slice; the store's
+  `written_at` is where it was written), and imports the run fields
+  where the index has none (`svcd index-import`).  `svcd find RUN` names
+  the image of a store that is not mounted.  `--no-index`: none of this.
+- The mounts' state (the processes, the disk export) is under
+  `$XDG_RUNTIME_DIR/svcd-image-UID/` (else `/tmp`); `svcd umount` takes
+  down the file system, then the disk, and also clears a mount whose
+  processes died.
+
+`tests/run-image.sh` checks repack and all of the above (the image parts
+are skipped where the tools are missing).
+
 ## Tests
 
 `tests/run-verilator.sh` runs Verilator's own tests that write VCD
@@ -923,6 +982,14 @@ and checks registration, segments announced by the savers, `find`,
 announced, a writer that died (`dead` after reindex), a moved store, a
 writer with no index (one warning, store whole) and nvc scopes; skipped
 when no server is installed.
+
+`tests/run-image.sh` checks `svcd repack` (the same events, not larger,
+the manifest's sizes, a running store refused) and images: ext4 in
+qcow2 and bare, mount read-only and writable (a run written into the
+image is there after a remount), `mounts`, `umount` (also of a mount
+whose processes were killed), `unpack`, an archive (squashfs, repacked,
+the sources untouched), `serve` over NBD, and with a private Valkey the
+stores found in the mounted image and its run fields brought back.
 
 `tests/bench-vortex.sh [THREADS...]` times RTLMeter's Vortex (2 clusters x
 4 cores, saxpy) with no trace, Verilator's VCD and FST writers, the drop-in

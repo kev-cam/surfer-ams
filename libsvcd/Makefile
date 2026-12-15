@@ -7,7 +7,7 @@ CFLAGS ?= -O2 -g
 # the same bits
 CFLAGS += -Wall -Wextra -fPIC -Iinclude -Isrc -ffp-contract=off
 PREFIX ?= /usr/local
-SRCS = src/svcd_util.c src/svcd_cache.c src/svcd_ctl.c src/svcd_writer.c src/svcd_reader.c src/svcd_vlt.c src/svcd_nvc.c src/svcd_nvcw.c src/svcd_spice.c src/svcd_spice_raw.c src/svcd_ring.c src/svcd_index.c src/svcd_diff.c
+SRCS = src/svcd_util.c src/svcd_cache.c src/svcd_ctl.c src/svcd_writer.c src/svcd_reader.c src/svcd_vlt.c src/svcd_nvc.c src/svcd_nvcw.c src/svcd_spice.c src/svcd_spice_raw.c src/svcd_ring.c src/svcd_index.c src/svcd_diff.c src/svcd_repack.c
 OBJS = $(SRCS:src/%.c=build/%.o)
 
 CTL_TESTS = build/ctl_writer build/ctl_lease build/ctl_close_race
@@ -19,7 +19,13 @@ FUSE_CFG ?= /usr/local/src/libfuse/build
 FUSE_LIB ?= -l:libfuse3.so.4
 SVCDFS = $(if $(wildcard $(FUSE_INC)/fuse.h),build/svcdfs)
 
-all: build/libsvcd.a build/libsvcd.so build/svcd $(SVCDFS)
+all: build/libsvcd.a build/libsvcd.so build/svcd build/svcd-image $(SVCDFS)
+
+# svcd pack/mount/... run it from beside svcd
+build/svcd-image: tools/svcd-image
+	@mkdir -p build
+	cp $< $@
+	chmod +x $@
 
 build/svcdfs: tools/svcdfs.c build/libsvcd.a include/svcd_spice.h
 	$(CC) $(CFLAGS) -pthread -I$(FUSE_INC) -I$(FUSE_CFG) -o $@ $< build/libsvcd.a $(FUSE_LIB)
@@ -78,6 +84,7 @@ test: all $(CTL_TESTS) build/nvc_parts build/ams_gen build/eval_vectors build/ev
 	tests/run-diff.sh
 	tests/run-compat.sh
 	tests/run-index.sh
+	tests/run-image.sh
 	tests/run-verilator.sh
 
 bench: all
