@@ -293,7 +293,7 @@ from `.PRINT` output), so a mixed-signal federation writes one store.
 | 4 | Index | Key schema, announce on seal, `reindex`, `find`; regress hooks (run registry, result to wave) | 1 |
 | 5 | Live | Following the open segment; native Surfer container; control channel (pause, step, select); Surfer recording a live link | 2, 3, 4 |
 | 6 | Verilator | Drop-in runtime; x86-64 entry patching in ldx; preload for stock binaries; benchmarks | 1 |
-| 7 | Images | pack / mount / repack; compression levels; stores on several hosts, `serve` | 1, 4 |
+| 7 | Images | pack / mount / repack; compression levels; stores on several hosts, `serve` (done 2026-12-15, c6f61584: `svcd repack`, `svcd pack/mount/umount/mounts/unpack/serve`; ext4 live and squashfs archive images, qcow2 or bare; no root: fuse2fs, squashfuse, qemu-storage-daemon FUSE/NBD exports, qemu's ssh driver) | 1, 4 |
 | 8 | AMS / RF | PWL and table data from nvc 2040, Xyce, VACASK; Surfer rendering of slopes and spectra; run-to-run first divergence | 3 |
 
 Phases 2, 3, 4, 6 and 7 do not depend on each other once phase 1 has fixed the
