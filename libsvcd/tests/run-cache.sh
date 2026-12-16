@@ -7,7 +7,14 @@
 # tests/run-cache.sh [WORK]
 set -u
 here=$(cd "$(dirname "$0")/.." && pwd)
-W=${1:-$(mktemp -d)}
+if [ $# -ge 1 ]; then W=$1; own=; else W=$(mktemp -d); own=1; fi
+# (a work directory of its own goes at the end when all passed, and is
+# kept to look into when not)
+tidy() {
+    [ -n "$own" ] || return 0
+    if [ "$1" = 0 ]; then rm -rf "${W:?}"; else echo "${0##*/}: work kept in $W" >&2; fi
+}
+trap 'tidy $?' EXIT
 mkdir -p "$W"; W=$(cd "$W" && pwd)
 B=${SVCD_BUILD:-$here/build}
 svcd=$B/svcd
@@ -99,6 +106,24 @@ dead=$(cdir "$W/d.svcd")/000002.raw
 check "crash: open buffer left" yes "$([ -e "$dead" ] && echo yes)"
 SVCD_CACHE=1k stats "$W/c.svcd" > /dev/null
 check "crash: dead writer's buffer evicted" no "$([ -e "$dead" ] && echo yes || echo no)"
+
+# A store that is gone takes its cache with it, at the next pass of
+# anyone filling the cache; the cache of a store still there stays
+rm -rf "$W/shm" "$W/g.svcd" "$W/h.svcd" "$W/j.svcd" "$W/k.svcd"
+"$W/index_writer" "$W/g.svcd" 3 || exit 1
+"$W/index_writer" "$W/h.svcd" 3 || exit 1
+SVCD_CACHE=0 "$W/index_writer" "$W/j.svcd" 3 || exit 1
+stats "$W/j.svcd" > /dev/null
+gdir=$(cdir "$W/g.svcd"); hdir=$(cdir "$W/h.svcd")
+jdir=$(dirname "$(grep -lx "$W/j.svcd" "$W"/shm/*/store)")
+check "its cache names the store" "$W/g.svcd" "$(cat "$gdir/store")"
+check "a reader's own cache names the store" yes "$([ -n "$jdir" ] && [ "$(nraw "$jdir")" -gt 0 ] && echo yes)"
+rm -rf "$W/g.svcd" "$W/j.svcd"
+"$W/index_writer" "$W/k.svcd" 2 || exit 1
+check "store gone: its cache gone" no "$([ -e "$gdir" ] && echo yes || echo no)"
+check "store gone: a reader's own cache gone" no "$([ -e "$jdir" ] && echo yes || echo no)"
+check "store there: its cache kept" "$(wc -l < "$W/h.svcd/manifest")" "$(nraw "$hdir")"
+check "store there: still all from the cache" "3 0 0" "$(stats "$W/h.svcd")"
 
 echo "run-cache: $pass passed, $fail failed"
 [ $fail = 0 ]

@@ -722,6 +722,9 @@ fn starting_with_no_file_skips_old_and_finished_runs() {
 #[test]
 fn live_session_dialog() {
     use crate::tests::snapshot::render_and_compare;
+    // (the page and store stay for the drawing, and go with it)
+    let kept = std::cell::RefCell::new(Vec::new());
+    let kept = &kept;
     render_and_compare(&Utf8PathBuf::from("live_session_dialog"), || {
         let f = fixture(&paused(0, Cause::Start, None));
         earlier_surfer_paused(&f);
@@ -730,8 +733,7 @@ fn live_session_dialog() {
             r.wall = r.since;
         });
         let mut b = surfer(&f.sessions, None, Some(&f.store));
-        // (the page and store stay for the drawing)
-        std::mem::forget(f);
+        kept.borrow_mut().push(f);
         b.update(Message::SetSidePanelVisible(false));
         b.update(Message::SetOverviewVisible(false));
         b.update(Message::CloseOpenSiblingStateFileDialog {

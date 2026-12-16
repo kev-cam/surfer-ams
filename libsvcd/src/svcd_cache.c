@@ -18,6 +18,12 @@
  * The store names its cache in a file `cache`: "DIR NONCE".  The nonce is
  * new for every run of a writer, so files left by an earlier run of the
  * same store are never taken for this one's.
+ *
+ * A store's directory names the store back in a file `store` (its
+ * absolute path).  A store that is gone (removed, renamed, a test's
+ * temporary one) takes its cache with it: the next eviction pass (any
+ * writer or reader filling the cache) unlinks what it may of a directory
+ * whose store no longer exists, and the directory once it is empty.
  */
 #include "svcd.h"
 #include "svcd_internal.h"
@@ -92,6 +98,46 @@ static int svcd_cache_dir_for(const char *store_dir, char *buf, size_t len)
     return n > 0 && (size_t)n < len ? 0 : -1;
 }
 
+/* The name of the file in a store's cache directory that names the store */
+#define SVCD_CACHE_STORE "store"
+
+/* Name the store in its cache directory (keyfd), unless it already is */
+static void svcd_cache_note_store(int keyfd, const char *store_dir)
+{
+    char real[PATH_MAX], had[PATH_MAX + 1];
+    if (keyfd < 0 || !realpath(store_dir, real)) return;
+    size_t n = strlen(real);
+    int fd = openat(keyfd, SVCD_CACHE_STORE, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd >= 0) {
+        ssize_t got = read(fd, had, sizeof had);
+        close(fd);
+        if (got == (ssize_t)n && !memcmp(had, real, n)) return;
+    }
+    char tmp[64];
+    snprintf(tmp, sizeof tmp, SVCD_CACHE_STORE ".tmp.%ld", (long)getpid());
+    fd = openat(keyfd, tmp, O_CREAT | O_WRONLY | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0644);
+    if (fd < 0) return;
+    int ok = svcd_write_all(fd, real, n) == 0;
+    ok = (close(fd) == 0) && ok;
+    if (!ok || renameat(keyfd, tmp, keyfd, SVCD_CACHE_STORE) != 0) unlinkat(keyfd, tmp, 0);
+}
+
+/* 1 if the cache directory dfd names a store that no longer exists */
+static int svcd_cache_store_gone(int dfd)
+{
+    char path[PATH_MAX + 1];
+    int fd = openat(dfd, SVCD_CACHE_STORE, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return 0; /* (made before stores were named: not known) */
+    ssize_t n = read(fd, path, sizeof path - 1);
+    close(fd);
+    if (n <= 1 || path[0] != '/') return 0;
+    path[n] = 0;
+    struct stat st;
+    /* (only "not there": a store we may not look at, or on a file
+     * system that fails otherwise, is not taken for gone) */
+    return lstat(path, &st) != 0 && (errno == ENOENT || errno == ENOTDIR);
+}
+
 int svcd_cache_key_dir(const char *store_dir, char *buf, size_t len)
 {
     return svcd_cache_dir_for(store_dir, buf, len);
@@ -156,6 +202,7 @@ int svcd_cache_mkdirs_owned(const char *store_dir, char *keydir, size_t keylen, 
     if (kfd < 0 && (errno == EPERM || errno == ENOTDIR) && badlen)
         snprintf(bad, badlen, "%s", keydir);
     close(rfd);
+    svcd_cache_note_store(kfd, store_dir);
     return kfd;
 }
 
@@ -187,6 +234,7 @@ int svcd_cache_writer_open(svcd_cache *c, int store_dirfd, const char *store_dir
         return -1;
     c->dirfd = open(c->dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (c->dirfd < 0) return -1;
+    svcd_cache_note_store(c->dirfd, store_dir);
 
     /* What an earlier run of this store left */
     int dfd = dup(c->dirfd);
@@ -247,6 +295,9 @@ int svcd_cache_reader_open(svcd_cache *c, int store_dirfd, const char *store_dir
                             (uint64_t)st.st_mtim.tv_nsec, (uint64_t)st.st_size};
         c->nonce = svcd_hash(seed, sizeof seed) | 1;
         svcd_cache_mkdirs(c->dir);
+        c->dirfd = open(c->dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        svcd_cache_note_store(c->dirfd, store_dir);
+        return c->dirfd < 0 ? -1 : 0;
     }
     c->dirfd = open(c->dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     return c->dirfd < 0 ? -1 : 0;
@@ -340,8 +391,10 @@ void svcd_cache_evict(svcd_cache *c, uint64_t need)
         }
         dirs[ndirs++] = dfd;
         struct dirent *e;
-        size_t files = 0;
+        size_t files = 0, first = nent;
         while ((e = readdir(d))) {
+            /* (the file naming the store: kept while the store is) */
+            if (!strcmp(e->d_name, SVCD_CACHE_STORE)) continue;
             if (e->d_name[0] != '.') ++files;
             if (e->d_name[0] == '.' || strlen(e->d_name) >= sizeof ents[0].name) continue;
             struct stat st;
@@ -360,11 +413,34 @@ void svcd_cache_evict(svcd_cache *c, uint64_t need)
             total += x->bytes;
         }
         closedir(d);
+        /* A store that is gone: what may go of its cache goes now (what a
+         * writer still running holds, or a segment it could not save, is
+         * kept) */
+        if (svcd_cache_store_gone(dfd)) {
+            for (size_t i = first; i < nent; ++i) {
+                svcd_cache_ent *x = &ents[i];
+                struct stat st;
+                if (fstatat(x->dirfd, x->name, &st, 0) == 0
+                    && svcd_cache_evictable(x->dirfd, x->name, &st)
+                    && unlinkat(x->dirfd, x->name, 0) == 0) {
+                    total -= x->bytes;
+                    --files;
+                    x->bytes = 0;
+                }
+            }
+            if (!files) {
+                unlinkat(dfd, SVCD_CACHE_STORE, 0);
+                unlinkat(rfd, re->d_name, AT_REMOVEDIR);
+            }
+            continue;
+        }
         /* A store's directory left empty: gone once it is a minute old (a
          * writer that has just made one fills it straight away) */
         struct stat dst;
-        if (!files && fstat(dfd, &dst) == 0 && time(NULL) - dst.st_mtim.tv_sec > 60)
+        if (!files && fstat(dfd, &dst) == 0 && time(NULL) - dst.st_mtim.tv_sec > 60) {
+            unlinkat(dfd, SVCD_CACHE_STORE, 0);
             unlinkat(rfd, re->d_name, AT_REMOVEDIR);
+        }
     }
     closedir(rd);
 

@@ -8,8 +8,16 @@
 # redis-server on PATH, or ~/.local/valkey-*/usr/bin)
 set -u
 here=$(cd "$(dirname "$0")/.." && pwd)
-W=${1:-$(mktemp -d)}
+if [ $# -ge 1 ]; then W=$1; own=; else W=$(mktemp -d); own=1; fi
+# (a work directory of its own goes at the end when all passed, and is
+# kept to look into when not)
+tidy() {
+    [ -n "$own" ] || return 0
+    if [ "$1" = 0 ]; then rm -rf "${W:?}"; else echo "${0##*/}: work kept in $W" >&2; fi
+}
+trap 'tidy $?' EXIT
 mkdir -p "$W"; W=$(cd "$W" && pwd)
+export SVCD_CACHE_DIR=$W/shm
 B=${SVCD_BUILD:-$here/build}
 svcd=$B/svcd
 srv=${VALKEY_SERVER:-}
@@ -27,7 +35,7 @@ rm -f "$sock"
 "$srv" --port 0 --unixsocket "$sock" --save '' --appendonly no --dir "$W" \
        --logfile "$W/server.log" &
 spid=$!
-trap 'kill $spid 2>/dev/null; wait $spid 2>/dev/null' EXIT
+trap 'st=$?; kill $spid 2>/dev/null; wait $spid 2>/dev/null; tidy $st' EXIT
 n=0; while [ ! -S "$sock" ] && [ $n -lt 100 ]; do n=$((n+1)); "$cli" -s "$sock" ping >/dev/null 2>&1 || :; done
 "$cli" -s "$sock" ping >/dev/null || { echo "run-index: server did not start"; exit 1; }
 export SVCD_INDEX=unix:$sock

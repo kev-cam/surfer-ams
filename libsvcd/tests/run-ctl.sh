@@ -8,7 +8,14 @@
 # tests/run-ctl.sh [WORK]
 set -u
 here=$(cd "$(dirname "$0")/.." && pwd)
-W=${1:-$(mktemp -d)}
+if [ $# -ge 1 ]; then W=$1; own=; else W=$(mktemp -d); own=1; fi
+# (a work directory of its own goes at the end when all passed, and is
+# kept to look into when not)
+tidy() {
+    [ -n "$own" ] || return 0
+    if [ "$1" = 0 ]; then rm -rf "${W:?}"; else echo "${0##*/}: work kept in $W" >&2; fi
+}
+trap 'tidy $?' EXIT
 mkdir -p "$W"; W=$(cd "$W" && pwd)
 B=${SVCD_BUILD:-$here/build}
 svcd=$B/svcd
@@ -25,7 +32,7 @@ unset SVCD_INDEX SVCD_SEGMENT SVCD_INTERVAL SVCD_CACHE SVCD_CTL SVCD_PAUSE SVCD_
 export SVCD_CACHE_DIR=$W/shm
 rm -rf "$W/shm" "$W/shmrel" "$W"/*.svcd "$W"/*.out "$W"/*.err "$W"/*.vcd
 pids=""
-trap 'for p in $pids; do kill -9 $p 2>/dev/null; done' EXIT
+trap 'st=$?; for p in $pids; do kill -9 $p 2>/dev/null; done; tidy $st' EXIT
 # (dash runs the EXIT trap on a signal only when the signal is trapped)
 trap 'exit 130' INT; trap 'exit 143' TERM; trap 'exit 129' HUP
 pass=0; fail=0
@@ -385,7 +392,7 @@ kill -9 $wp; wait $wp 2>/dev/null
 check "13: the dead writer's page is there" $([ -f "$pg" ]; echo $?)
 SVCD_CACHE=64k "$cw" "$W/c13b.svcd" 5 > /dev/null 2>&1
 check "13: an eviction pass removes it" $([ ! -e "$pg" ]; echo $?)
-check "13: (its key dir is empty)" $(eq "$(ls -A "$kd" 2>/dev/null | wc -l)" 0)
+check "13: (its key dir is empty but for the file naming its store)" $(eq "$(ls -A "$kd" 2>/dev/null | grep -vx store | wc -l)" 0)
 touch -d '2 minutes ago' "$kd"
 SVCD_CACHE=64k "$cw" "$W/c13c.svcd" 5 > /dev/null 2>&1
 check "13: the empty key dir goes" $([ ! -e "$kd" ]; echo $?)

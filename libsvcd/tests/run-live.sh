@@ -6,8 +6,16 @@
 # tests/run-live.sh [WORK]
 set -u
 here=$(cd "$(dirname "$0")/.." && pwd)
-W=${1:-$(mktemp -d)}
+if [ $# -ge 1 ]; then W=$1; own=; else W=$(mktemp -d); own=1; fi
+# (a work directory of its own goes at the end when all passed, and is
+# kept to look into when not)
+tidy() {
+    [ -n "$own" ] || return 0
+    if [ "$1" = 0 ]; then rm -rf "${W:?}"; else echo "${0##*/}: work kept in $W" >&2; fi
+}
+trap 'tidy $?' EXIT
 mkdir -p "$W"; W=$(cd "$W" && pwd)
+export SVCD_CACHE_DIR=$W/shm
 B=${SVCD_BUILD:-$here/build}
 cc ${SVCD_CFLAGS:-} -O1 -g -Wall -Wextra -I"$here/include" -o "$W/live_writer" "$here/tests/live_writer.c" \
    "$B/libsvcd.a" || exit 1

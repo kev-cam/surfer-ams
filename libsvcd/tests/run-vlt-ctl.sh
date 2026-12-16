@@ -19,7 +19,14 @@
 # Environment: VLT_STOCK (built Verilator tree, default /usr/local/src/verilator)
 set -u
 here=$(cd "$(dirname "$0")/.." && pwd)
-W=${1:-$(mktemp -d)}
+if [ $# -ge 1 ]; then W=$1; own=; else W=$(mktemp -d); own=1; fi
+# (a work directory of its own goes at the end when all passed, and is
+# kept to look into when not)
+tidy() {
+    [ -n "$own" ] || return 0
+    if [ "$1" = 0 ]; then rm -rf "${W:?}"; else echo "${0##*/}: work kept in $W" >&2; fi
+}
+trap 'tidy $?' EXIT
 mkdir -p "$W"; W=$(cd "$W" && pwd)
 B=${SVCD_BUILD:-$here/build}
 svcd=$B/svcd
@@ -116,7 +123,7 @@ nm "$M" | grep -q svGate || { echo "run-vlt-ctl: $M lacks the drop-in" >&2; exit
 
 rm -rf "$W/shm" "$W"/*.svcd "$W"/*.vcd "$W"/*.out "$W"/*.err
 pids=""
-trap 'for p in $pids; do kill -9 $p 2>/dev/null; done' EXIT
+trap 'st=$?; for p in $pids; do kill -9 $p 2>/dev/null; done; tidy $st' EXIT
 trap 'exit 130' INT; trap 'exit 143' TERM; trap 'exit 129' HUP
 pass=0; fail=0
 check() { # name condition-result
@@ -288,5 +295,5 @@ for p in start 5; do
            && ! grep -q paused "$W/c7b$p.err" && "$svcd" check "$S" > /dev/null 2>&1; echo $?)"
 done
 
-echo "run-vlt-ctl: $pass passed, $fail failed (work $W)"
+echo "run-vlt-ctl: $pass passed, $fail failed"
 [ "$fail" = 0 ]

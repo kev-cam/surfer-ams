@@ -519,11 +519,13 @@ fn snapshot_live(name: &str, st: FakeStatus) {
 fn snapshot_live_zoomed(name: &str, st: FakeStatus, range: Option<(u64, u64)>) {
     use crate::tests::snapshot::render_and_compare;
     use crate::wave_container::{ScopeRef, ScopeRefExt};
+    // (the page and store stay for the drawing, and go with it)
+    let kept = std::cell::RefCell::new(Vec::new());
+    let kept = &kept;
     render_and_compare(&Utf8PathBuf::from(name), move || {
         let f = fixture(&st);
         let mut state = load(&f.store);
-        // (the page and store stay for the drawing)
-        std::mem::forget(f);
+        kept.borrow_mut().push(f);
         state.update(Message::SetSidePanelVisible(false));
         state.update(Message::SetOverviewVisible(false));
         state.update(Message::CloseOpenSiblingStateFileDialog {
@@ -1222,6 +1224,9 @@ fn svcd_live_unrecorded() {
     let names = store.names().unwrap();
     let units = names.iter().map(|n| n.1).max().unwrap() + 1;
     let v5 = names.iter().find(|n| n.0 == "top.v5").unwrap().1;
+    // (the page and store stay for the drawing, and go with it)
+    let kept = std::cell::RefCell::new(Vec::new());
+    let kept = &kept;
     render_and_compare(&Utf8PathBuf::from("svcd_live_unrecorded"), move || {
         let f = fixture_of(
             EXAMPLE,
@@ -1233,7 +1238,7 @@ fn svcd_live_unrecorded() {
             },
         );
         let mut state = load(&f.store);
-        std::mem::forget(f);
+        kept.borrow_mut().push(f);
         state.update(Message::SetOverviewVisible(false));
         state.update(Message::CloseOpenSiblingStateFileDialog {
             load_state: false,
