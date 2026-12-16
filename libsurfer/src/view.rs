@@ -39,6 +39,10 @@ use surfer_translation_types::{
 };
 
 use crate::OUTSTANDING_TRANSACTIONS;
+
+/// How often a frame is drawn while a load is under way and nothing else asks
+/// for one: often enough for its progress
+const PROGRESS_REPAINT: std::time::Duration = std::time::Duration::from_millis(100);
 #[cfg(feature = "performance_plot")]
 use crate::benchmark::NUM_PERF_SAMPLES;
 use crate::command_parser::get_parser;
@@ -180,11 +184,17 @@ impl eframe::App for SystemState {
         // we only need to continuously redraw to make surfer interactive during loading, otherwise
         // we'll let egui manage repainting. In practice
         if self.continuous_redraw
-            || self.progress_tracker.is_some()
             || self.user.show_performance
             || OUTSTANDING_TRANSACTIONS.load(std::sync::atomic::Ordering::SeqCst) != 0
         {
             ui.request_repaint();
+        } else if self.progress_tracker.is_some() {
+            // A load under way: its progress shown a few times a second.  (Not
+            // every frame: a store followed as it grows has a load under way
+            // nearly all the time, and frames as fast as they can be drawn --
+            // no vsync on a virtual display -- take the cores the simulation
+            // needs.  What a load sends asks for a frame itself.)
+            ui.request_repaint_after(PROGRESS_REPAINT);
         }
 
         #[cfg(feature = "performance_plot")]

@@ -435,7 +435,13 @@ fn spectrum_mark_commands_parse() {
         m => panic!("{m:?}"),
     }
     match parse(&state, "spectrum_mark B 1MHz OUT (rc_ac.raw)") {
-        Some(Message::SpectrumSetMark(1, Some(SpectrumMark { hz, series: Some(s) }))) => {
+        Some(Message::SpectrumSetMark(
+            1,
+            Some(SpectrumMark {
+                hz,
+                series: Some(s),
+            }),
+        )) => {
             assert_eq!((hz, s.as_str()), (1e6, "OUT (rc_ac.raw)"));
         }
         m => panic!("{m:?}"),
@@ -1445,6 +1451,19 @@ impl Growing {
             store,
             example,
         }
+    }
+
+    /// The run arrives as far as its first `segments` segments
+    fn to(&self, segments: usize) {
+        let manifest = std::fs::read_to_string(self.example.join("manifest")).unwrap();
+        let so_far: Vec<&str> = manifest.lines().take(segments).collect();
+        for seg in 0..so_far.len() {
+            let name = format!("{seg:06}.seg");
+            if !self.store.join(&name).exists() {
+                std::fs::copy(self.example.join(&name), self.store.join(&name)).unwrap();
+            }
+        }
+        std::fs::write(self.store.join("manifest"), so_far.join("\n") + "\n").unwrap();
     }
 
     /// The rest of the run arrives
@@ -3557,4 +3576,118 @@ fn a_seal_during_the_load_is_followed_after_it() {
             && max_time(s) == Some(BigInt::from(50 * PS_US))
     });
     assert!(state.user.show_reload_suggestion.is_none(), "no dialog");
+}
+
+/// A store followed in place has only what it gained read: the signals
+/// shown are brought up to it by appending that, and are then what a load
+/// of the whole store gives (also where a step went on in the segment that
+/// arrived, ams-select).  A store of records r1 (select.svcd, before
+/// stores had exact times) is loaded again each time, as before.
+#[test]
+fn a_followed_store_has_what_it_gained_appended() {
+    let _rt = runtime();
+    for (example, appending) in [
+        ("examples/svcd/ams-tri.svcd", true),
+        ("examples/svcd/ams-select.svcd", true),
+        ("examples/svcd/ams-integ.svcd", true),
+        ("examples/svcd/select.svcd", false),
+    ] {
+        let total =
+            std::fs::read_to_string(get_project_root().unwrap().join(example).join("manifest"))
+                .unwrap()
+                .lines()
+                .count();
+        let run = Growing::new(example, 1);
+        let mut state = load(&run.store);
+        waves_only(&mut state);
+        let top = {
+            let waves = state.user.waves.as_ref().unwrap();
+            waves.inner.as_waves().unwrap().root_scopes()[0].clone()
+        };
+        state.update(Message::AddScope(top, true));
+        wait_loaded(&mut state);
+        for n in 2..=total {
+            run.to(n);
+            // (a store unit change loads everything again: none of these has one
+            // after its first segments, burst has)
+            let waited = Instant::now();
+            loop {
+                assert!(state.svcd_follow(), "the store on screen is followed");
+                state.handle_async_messages();
+                state.handle_batch_commands();
+                let snap = svcd::Snapshot::open(&run.store, held_hierarchy(&state)).unwrap();
+                if state.waves_fully_loaded() && held_table(&state) == snap.time_table() {
+                    break;
+                }
+                assert!(waited.elapsed() < Duration::from_secs(20), "{example}: {n}");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            // what is held is what a load of the store as it is gives
+            let snap = svcd::Snapshot::open(&run.store, held_hierarchy(&state)).unwrap();
+            let held = held_signals(&state);
+            let ids: Vec<_> = held.iter().map(|s| s.signal_ref()).collect();
+            let whole = snap.load_signals(&ids).unwrap();
+            for (h, w) in held.iter().zip(&whole) {
+                assert_eq!(
+                    signal_bits(h),
+                    signal_bits(w),
+                    "{example}, {n} segments: {:?}",
+                    h.signal_ref()
+                );
+            }
+        }
+        let appends = with_container(&state, |c| c.svcd_appends);
+        if appending {
+            assert!(
+                appends >= total - 2,
+                "{example}: {appends} appends of {} growths",
+                total - 1
+            );
+        } else {
+            assert_eq!(appends, 0, "{example}");
+        }
+    }
+}
+
+fn with_container<T>(
+    state: &SystemState,
+    f: impl FnOnce(&crate::wellen::WellenContainer) -> T,
+) -> T {
+    let waves = state.user.waves.as_ref().unwrap();
+    let crate::wave_container::WaveContainer::Wellen(c) = waves.inner.as_waves().unwrap() else {
+        panic!("not a wellen container");
+    };
+    f(c)
+}
+
+fn held_hierarchy(state: &SystemState) -> std::sync::Arc<wellen::Hierarchy> {
+    with_container(state, |c| c.hierarchy.clone())
+}
+
+fn held_table(state: &SystemState) -> Vec<u64> {
+    with_container(state, |c| c.time_table.as_ref().clone())
+}
+
+fn held_signals(state: &SystemState) -> Vec<wellen::Signal> {
+    with_container(state, |c| {
+        let mut v: Vec<_> = c.signals.values().map(|s| (**s).clone()).collect();
+        v.sort_by_key(|s| s.signal_ref());
+        v
+    })
+}
+
+/// A signal's changes, reals by their bits (a NaN is not equal to itself)
+fn signal_bits(s: &wellen::Signal) -> Vec<(u32, String)> {
+    s.iter_changes()
+        .map(|(i, v)| {
+            let v = match v {
+                wellen::SignalValueRef::Real(r) => format!("{:x}", r.to_bits()),
+                wellen::SignalValueRef::RealSlope(r) => {
+                    format!("{:x} {:x} {}", r.level.to_bits(), r.slope.to_bits(), r.age)
+                }
+                other => format!("{other:?}"),
+            };
+            (i, v)
+        })
+        .collect()
 }

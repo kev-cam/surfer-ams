@@ -93,6 +93,11 @@ pub(crate) fn checked_send(sender: &std::sync::mpsc::Sender<Message>, msg: Messa
     if let Err(e) = sender.send(msg) {
         error!("Failed to send message: {e}");
     }
+    // (the UI takes it in at its next frame: one now, not at the next
+    // event, so that what a load sends is not left waiting)
+    if let Some(ctx) = EGUI_CONTEXT.read().unwrap().as_ref() {
+        ctx.request_repaint();
+    }
 }
 
 #[inline(always)]

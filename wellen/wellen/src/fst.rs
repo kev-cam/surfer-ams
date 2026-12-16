@@ -338,7 +338,13 @@ pub fn get_bytes_per_entry(len: usize, has_meta: bool) -> usize {
 
 const META_MASK: u8 = 3 << 6;
 
-fn expand_entries(from: States, to: States, old: &[u8], entries: usize, bits: u32) -> Vec<u8> {
+pub(crate) fn expand_entries(
+    from: States,
+    to: States,
+    old: &[u8],
+    entries: usize,
+    bits: u32,
+) -> Vec<u8> {
     let (from_len, from_meta) = get_len_and_meta(from, bits);
     let from_bytes_per_entry = get_bytes_per_entry(from_len, from_meta);
     let (to_len, to_meta) = get_len_and_meta(to, bits);

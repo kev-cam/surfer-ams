@@ -925,12 +925,18 @@ impl SystemState {
         )));
     }
 
-    pub fn load_variables(&mut self, cmd: LoadSignalsCmd) {
+    pub fn load_variables(&mut self, mut cmd: LoadSignalsCmd) {
+        #[cfg(all(not(windows), not(target_arch = "wasm32")))]
+        let append = cmd.take_svcd_append();
+        #[cfg(all(not(windows), not(target_arch = "wasm32")))]
+        let appending = append.as_ref().map_or(0, |a| a.len());
+        #[cfg(not(all(not(windows), not(target_arch = "wasm32"))))]
+        let appending = 0;
         let (signals, from_unique_id, payload) = cmd.destruct();
-        if signals.is_empty() {
+        if signals.is_empty() && appending == 0 {
             return;
         }
-        let num_signals = signals.len() as u64;
+        let num_signals = (signals.len() + appending) as u64;
         let start = web_time::Instant::now();
         let sender = self.channels.msg_sender.clone();
         let max_url_length = self.user.config.max_url_length;
@@ -940,8 +946,16 @@ impl SystemState {
 
                 perform_work(move || {
                     let action = || {
-                        let loaded = source.load_signals(&signals, &hierarchy, true);
+                        let loaded = if signals.is_empty() {
+                            Vec::new()
+                        } else {
+                            source.load_signals(&signals, &hierarchy, true)
+                        };
+                        #[cfg(all(not(windows), not(target_arch = "wasm32")))]
+                        let appended = append.map(|a| a.run(&source));
                         let res = LoadSignalsResult::local(source, loaded, from_unique_id);
+                        #[cfg(all(not(windows), not(target_arch = "wasm32")))]
+                        let res = res.with_svcd_appended(appended);
                         checked_send(&sender, Message::SignalsLoaded(start, res));
                     };
                     if let Some(pool) = pool {
@@ -987,30 +1001,61 @@ impl SystemState {
     }
 }
 
+/// A spinner for work that can go on for long (a load, a store followed as
+/// it grows): it turns a few times a second and asks for no more frames
+/// than that.  (egui's spinner asks for every frame while it is shown, as
+/// many as can be drawn: with no vsync, a virtual display or a software
+/// renderer, those take whole cores away from a simulation running.)
+pub fn slow_spinner(ui: &mut egui::Ui) {
+    const STEP: std::time::Duration = std::time::Duration::from_millis(100);
+    let size = ui.style().spacing.interact_size.y;
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::hover());
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+    ui.ctx().request_repaint_after(STEP);
+    // egui's arc, at the time rounded down to a step
+    let time = (ui.input(|i| i.time) / STEP.as_secs_f64()).floor() * STEP.as_secs_f64();
+    let color = ui.visuals().strong_text_color();
+    let radius = rect.height().min(rect.width()) * 0.5 - 2.0;
+    let n = (radius.round() as u32).clamp(8, 128);
+    let start = time * std::f64::consts::TAU;
+    let end = start + 240f64.to_radians() * time.sin();
+    let points: Vec<egui::Pos2> = (0..n)
+        .map(|i| {
+            let angle = egui::emath::lerp(start..=end, f64::from(i) / f64::from(n));
+            let (sin, cos) = angle.sin_cos();
+            rect.center() + radius * egui::vec2(cos as f32, sin as f32)
+        })
+        .collect();
+    ui.painter()
+        .add(egui::Shape::line(points, egui::Stroke::new(3.0, color)));
+}
+
 pub fn draw_progress_information(ui: &mut egui::Ui, progress_data: &LoadProgress) {
     match &progress_data.progress {
         LoadProgressStatus::Connecting(url) => {
             ui.horizontal(|ui| {
-                ui.spinner();
+                slow_spinner(ui);
                 ui.monospace(format!("Connecting {url}"));
             });
         }
         LoadProgressStatus::Downloading(url) => {
             ui.horizontal(|ui| {
-                ui.spinner();
+                slow_spinner(ui);
                 ui.monospace(format!("Downloading {url}"));
             });
         }
         LoadProgressStatus::ReadingHeader(source) => {
-            ui.spinner();
+            slow_spinner(ui);
             ui.monospace(format!("Loading variable names from {source}"));
         }
         LoadProgressStatus::ReadingBody(source, 0, _) => {
-            ui.spinner();
+            slow_spinner(ui);
             ui.monospace(format!("Loading variable change data from {source}"));
         }
         LoadProgressStatus::LoadingVariables(num) => {
-            ui.spinner();
+            slow_spinner(ui);
             ui.monospace(format!("Loading {num} variables"));
         }
         LoadProgressStatus::ReadingBody(source, total, bytes_done) => {

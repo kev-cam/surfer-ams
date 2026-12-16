@@ -2815,3 +2815,161 @@ fn a_segment_cut_short_under_a_snapshot_is_noticed() {
         "{e}"
     );
 }
+
+// --- Loading only what a run has gained (Snapshot::since, load_since) ---
+
+/// A signal's changes, reals by their bits (a NaN is not equal to itself)
+fn bits_of(s: &Signal) -> Vec<(u32, String)> {
+    s.iter_changes()
+        .map(|(i, v)| {
+            let v = match v {
+                SignalValueRef::Real(r) => format!("{:x}", r.to_bits()),
+                SignalValueRef::RealSlope(r) => {
+                    format!("{:x} {:x} {}", r.level.to_bits(), r.slope.to_bits(), r.age)
+                }
+                other => format!("{other:?}"),
+            };
+            (i, v)
+        })
+        .collect()
+}
+
+/// Every signal of a snapshot's hierarchy
+fn all_signals(snap: &Snapshot) -> Vec<SignalRef> {
+    let h = snap.hierarchy();
+    let mut v: Vec<_> = h.all_vars().map(|r| h[r].signal_ref()).collect();
+    v.sort();
+    v.dedup();
+    v
+}
+
+/// What a viewer that follows `snap` into `next` holds: `table` and
+/// `held` (loaded from `snap`) are made those of `next`, from what `next`
+/// has gained if it can be had so (true), else by loading it all (false).
+/// Either way they must be what loading `next` gives.
+fn follow_by_appending(
+    snap: &Snapshot,
+    next: &Snapshot,
+    table: &mut Vec<u64>,
+    held: &mut Vec<Signal>,
+    what: &str,
+) -> bool {
+    let ids = all_signals(next);
+    let appended = match next.since(snap, table) {
+        Some(since) => {
+            assert_eq!(since.redo as usize + 1, table.len(), "{what}");
+            table.extend_from_slice(&since.table);
+            let pieces = next.load_since(&since, &ids).unwrap();
+            assert_eq!(pieces.len(), held.len(), "{what}");
+            for (s, p) in held.iter_mut().zip(&pieces) {
+                assert!(
+                    s.append(p, since.back, since.redo),
+                    "{what}: {:?}",
+                    s.signal_ref()
+                );
+            }
+            true
+        }
+        None => {
+            *table = next.time_table();
+            *held = next.load_signals(&ids).unwrap();
+            false
+        }
+    };
+    assert_eq!(*table, next.time_table(), "{what}: time table");
+    let whole = next.load_signals(&ids).unwrap();
+    for (s, w) in held.iter().zip(&whole) {
+        assert_eq!(bits_of(s), bits_of(w), "{what}: {:?}", s.signal_ref());
+        assert_eq!(
+            format!("{:?}", s.data()),
+            format!("{:?}", w.data()),
+            "{what}: {:?}",
+            s.signal_ref()
+        );
+    }
+    appended
+}
+
+#[test]
+fn what_a_store_gains_is_loaded_alone() {
+    for case in CASES {
+        let from = fixture(case);
+        let total = Store::open(&from).unwrap().segments();
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().join("s.svcd");
+        copy_segments(&from, &dir, 1);
+        let mut snap = open_snapshot(&dir);
+        let mut table = snap.time_table();
+        let mut held = snap.load_signals(&all_signals(&snap)).unwrap();
+        let (mut appended, mut unit_changes) = (0, 0);
+        for n in 2..=total {
+            copy_segments(&from, &dir, n);
+            let Update::Grew(next) = snap.update().unwrap() else {
+                panic!("{case}: {n} segments: not grown");
+            };
+            let what = format!("{case}, {n} of {total} segments");
+            if follow_by_appending(&snap, &next, &mut table, &mut held, &what) {
+                appended += 1;
+            } else {
+                // only when the view unit changed
+                assert_ne!(next.view_exp(), snap.view_exp(), "{what}: loaded again");
+                unit_changes += 1;
+            }
+            snap = next;
+        }
+        assert_eq!(appended + unit_changes, total.saturating_sub(1), "{case}");
+        if total > 2 {
+            assert!(appended > 0, "{case}: nothing appended");
+        }
+        assert_same_as_fixture(&snap, case);
+    }
+}
+
+#[test]
+fn a_running_writer_is_followed_by_appending() {
+    let Some(gen_path) = ams_gen() else { return };
+    let mut w = Writer::start(&gen_path, &["burst", "--live", "1"], Some("10ms"));
+    let t0 = Instant::now();
+    while !svcd::is_store(&w.store) {
+        assert!(w.running(), "ams_gen ended: {}", w.stderr());
+        assert!(t0.elapsed() < Duration::from_secs(20), "no store");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let mut snap = open_snapshot(&w.store);
+    let mut table = snap.time_table();
+    let mut held = snap.load_signals(&all_signals(&snap)).unwrap();
+    let (mut appended, mut from_a_tail, mut loaded) = (0, 0, 0);
+    loop {
+        let running = w.running();
+        match snap.update().unwrap() {
+            Update::Same => {}
+            Update::Grew(next) => {
+                let in_tail = snap.extent().1.is_some();
+                let what = format!("{snap:?} to {next:?}");
+                if follow_by_appending(&snap, &next, &mut table, &mut held, &what) {
+                    appended += 1;
+                    if in_tail {
+                        from_a_tail += 1;
+                    }
+                } else {
+                    loaded += 1;
+                }
+                snap = next;
+            }
+            Update::Replaced => panic!("replaced"),
+        }
+        if !running {
+            if matches!(snap.update().unwrap(), Update::Same) {
+                break;
+            }
+        } else {
+            std::thread::sleep(Duration::from_millis(3));
+        }
+    }
+    w.wait_end();
+    assert_same_as_fixture(&snap, "burst");
+    assert!(appended > 10, "{appended} appended, {loaded} loaded again");
+    assert!(from_a_tail > 0, "never from part of an open segment");
+    // (loaded again: when the view unit changed)
+    assert!(loaded <= 3, "{loaded} loaded again");
+}

@@ -69,6 +69,14 @@ pub struct WellenContainer {
     #[cfg(all(not(windows), not(target_arch = "wasm32")))]
     #[debug(skip)]
     svcd_map: Option<svcd::Snapshot>,
+    /// What a followed store has gained, for the signals loaded: to go out
+    /// with the next load (see [`SvcdAppend`])
+    #[cfg(all(not(windows), not(target_arch = "wasm32")))]
+    #[debug(skip)]
+    svcd_append: Option<SvcdAppend>,
+    /// For tests: how many loads brought signals up by appending
+    #[cfg(test)]
+    pub(crate) svcd_appends: usize,
 }
 
 /// Returned by `load_variables` if we want to load the variables on a background thread.
@@ -77,6 +85,73 @@ pub struct LoadSignalsCmd {
     signals: Vec<SignalRef>,
     from_unique_id: u64,
     payload: LoadSignalPayload,
+    /// Signals already loaded to be brought up to a store that has grown
+    #[cfg(all(not(windows), not(target_arch = "wasm32")))]
+    svcd_append: Option<SvcdAppend>,
+}
+
+/// The signals loaded from a Super-VCD store that has grown since, and what
+/// it has gained: a load reads only that ([`svcd::Snapshot::load_since`]),
+/// and the signals are appended to where they are held
+/// ([`wellen::Signal::append`]), instead of being read again from the start.
+#[cfg(all(not(windows), not(target_arch = "wasm32")))]
+pub struct SvcdAppend {
+    since: svcd::Since,
+    ids: Vec<SignalRef>,
+}
+
+/// What a load made of a [`SvcdAppend`]: the new part of each signal, or
+/// (if that could not be read) the whole signals
+#[cfg(all(not(windows), not(target_arch = "wasm32")))]
+pub struct SvcdAppended {
+    redo: u32,
+    back: u32,
+    pieces: Vec<Signal>,
+    whole: Vec<Signal>,
+}
+
+#[cfg(all(not(windows), not(target_arch = "wasm32")))]
+impl SvcdAppend {
+    /// How many signals it brings up
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.ids.len()
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.ids.is_empty()
+    }
+
+    /// Reads the new part of the signals from `source`, the snapshot the
+    /// store has grown into; if that fails, the whole signals
+    #[must_use]
+    pub fn run(self, source: &Source) -> SvcdAppended {
+        let Source::Svcd(snap) = source else {
+            unreachable!("an append is made only for a store");
+        };
+        let (redo, back) = (self.since.redo, self.since.back);
+        match snap.load_since(&self.since, &self.ids) {
+            Ok(pieces) => SvcdAppended {
+                redo,
+                back,
+                pieces,
+                whole: Vec::new(),
+            },
+            Err(e) => {
+                tracing::warn!("{e}: loading the signals again");
+                SvcdAppended {
+                    redo,
+                    back,
+                    pieces: Vec::new(),
+                    whole: snap.load_signals(&self.ids).unwrap_or_else(|e| {
+                        tracing::error!("{e}");
+                        Vec::new()
+                    }),
+                }
+            }
+        }
+    }
 }
 
 pub enum HeaderResult {
@@ -135,6 +210,14 @@ pub enum LoadSignalPayload {
 }
 
 impl LoadSignalsCmd {
+    /// The signals already loaded that are to be brought up to a store that
+    /// has grown: [`SvcdAppend::run`] on the source of the payload, with
+    /// the result in [`LoadSignalsResult::with_svcd_appended`]
+    #[cfg(all(not(windows), not(target_arch = "wasm32")))]
+    pub fn take_svcd_append(&mut self) -> Option<SvcdAppend> {
+        self.svcd_append.take()
+    }
+
     #[must_use]
     pub fn destruct(self) -> (Vec<SignalRef>, u64, LoadSignalPayload) {
         (self.signals, self.from_unique_id, self.payload)
@@ -146,6 +229,8 @@ pub struct LoadSignalsResult {
     server: Option<String>,
     signals: Vec<Signal>,
     from_unique_id: u64,
+    #[cfg(all(not(windows), not(target_arch = "wasm32")))]
+    svcd_appended: Option<SvcdAppended>,
 }
 
 impl LoadSignalsResult {
@@ -156,7 +241,17 @@ impl LoadSignalsResult {
             server: None,
             signals,
             from_unique_id,
+            #[cfg(all(not(windows), not(target_arch = "wasm32")))]
+            svcd_appended: None,
         }
+    }
+
+    /// With what a [`SvcdAppend`] of the load made
+    #[cfg(all(not(windows), not(target_arch = "wasm32")))]
+    #[must_use]
+    pub fn with_svcd_appended(mut self, appended: Option<SvcdAppended>) -> Self {
+        self.svcd_appended = appended;
+        self
     }
 
     #[must_use]
@@ -166,17 +261,23 @@ impl LoadSignalsResult {
             server: Some(server),
             signals,
             from_unique_id,
+            #[cfg(all(not(windows), not(target_arch = "wasm32")))]
+            svcd_appended: None,
         }
     }
 
     #[must_use]
     pub fn len(&self) -> usize {
+        #[cfg(all(not(windows), not(target_arch = "wasm32")))]
+        if let Some(a) = &self.svcd_appended {
+            return self.signals.len() + a.pieces.len() + a.whole.len();
+        }
         self.signals.len()
     }
 
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.signals.is_empty()
+        self.len() == 0
     }
 }
 
@@ -255,6 +356,10 @@ impl WellenContainer {
             svcd_live: None,
             #[cfg(all(not(windows), not(target_arch = "wasm32")))]
             svcd_map: None,
+            #[cfg(all(not(windows), not(target_arch = "wasm32")))]
+            svcd_append: None,
+            #[cfg(test)]
+            svcd_appends: 0,
         }
     }
 
@@ -335,8 +440,18 @@ impl WellenContainer {
         }
         let before = self.tick_exp();
         let unit_changed = snap.view_exp() != self.svcd_view_exp;
+        // what the snapshot shown has gained, if only that can be read
+        let since = match &self.source {
+            Some(Source::Svcd(base)) if !unit_changed => snap
+                .since(base, &self.time_table)
+                .map(|since| (since, snap.extent() == base.extent())),
+            _ => None,
+        };
         self.set_svcd_view(&snap);
         self.svcd_map = Some(snap.clone());
+        if let Some((since, same_data)) = since {
+            return Ok((self.follow_since(since, same_data, snap), None));
+        }
         let cmd = self.follow(snap.time_table(), Source::Svcd(snap));
         if !unit_changed {
             return Ok((cmd, None));
@@ -362,6 +477,30 @@ impl WellenContainer {
             self.signals_behind = true;
         }
         self.signals_to_be_loaded.extend(loaded);
+        self.load_signals(&[])
+    }
+
+    /// Takes in a store that has grown into `snap`, of which `since` is what
+    /// it gained: the new entries of the time table now, and the signals
+    /// loaded are queued to have that appended.  `same_data`: the store has
+    /// not grown (only the time the run has reached has moved), so the
+    /// signals stay as they are.
+    #[cfg(all(not(windows), not(target_arch = "wasm32")))]
+    fn follow_since(
+        &mut self,
+        since: svcd::Since,
+        same_data: bool,
+        snap: svcd::Snapshot,
+    ) -> Option<LoadSignalsCmd> {
+        // (in place, unless something holds the table: then a copy)
+        Arc::make_mut(&mut self.time_table).extend_from_slice(&since.table);
+        self.source = Some(Source::Svcd(snap));
+        let mut ids: Vec<SignalRef> = self.signals.keys().copied().collect();
+        if !ids.is_empty() && !same_data {
+            ids.sort();
+            self.signals_behind = true;
+            self.svcd_append = Some(SvcdAppend { since, ids });
+        }
         self.load_signals(&[])
     }
 
@@ -861,6 +1000,10 @@ impl WellenContainer {
                     .insert(signal.signal_ref(), Arc::new(signal))
                     .is_some();
             }
+            #[cfg(all(not(windows), not(target_arch = "wasm32")))]
+            if let Some(a) = res.svcd_appended {
+                replaced |= self.install_appended(a);
+            }
         }
 
         // see if there are any more signals to dispatch
@@ -875,6 +1018,40 @@ impl WellenContainer {
         Ok((cmd, replaced))
     }
 
+    /// Brings the signals held up to a store that has grown: the new part
+    /// of each is appended where it is held.  A signal it cannot be
+    /// appended to (not of the same kind) is loaded again.  Says whether a
+    /// signal held has changed.
+    #[cfg(all(not(windows), not(target_arch = "wasm32")))]
+    fn install_appended(&mut self, a: SvcdAppended) -> bool {
+        #[cfg(test)]
+        if !a.pieces.is_empty() {
+            self.svcd_appends += 1;
+        }
+        let mut changed = false;
+        for signal in a.whole {
+            changed |= self
+                .signals
+                .insert(signal.signal_ref(), Arc::new(signal))
+                .is_some();
+        }
+        for piece in a.pieces {
+            let id = piece.signal_ref();
+            // (a signal unloaded meanwhile is not there)
+            let Some(held) = self.signals.get_mut(&id) else {
+                continue;
+            };
+            // (in place, unless a reader holds the signal: then a copy)
+            if Arc::make_mut(held).append(&piece, a.back, a.redo) {
+                changed = true;
+            } else {
+                tracing::warn!("{id:?}: not appended, loading it again");
+                self.signals_to_be_loaded.insert(id);
+            }
+        }
+        changed
+    }
+
     fn load_signals(&mut self, ids: &[SignalRef]) -> Option<LoadSignalsCmd> {
         // make sure that we do not load signals that have already been loaded
         let filtered_ids = ids
@@ -886,7 +1063,11 @@ impl WellenContainer {
         // add signals to signals that need to be loaded
         self.signals_to_be_loaded.extend(filtered_ids.iter());
 
-        if self.signals_to_be_loaded.is_empty() {
+        #[cfg(all(not(windows), not(target_arch = "wasm32")))]
+        let appending = self.svcd_append.is_some();
+        #[cfg(not(all(not(windows), not(target_arch = "wasm32"))))]
+        let appending = false;
+        if self.signals_to_be_loaded.is_empty() && !appending {
             return None; // nothing to do here
         }
 
@@ -907,6 +1088,8 @@ impl WellenContainer {
                 signals,
                 payload: LoadSignalPayload::Remote(server, file_index),
                 from_unique_id: self.unique_id,
+                #[cfg(all(not(windows), not(target_arch = "wasm32")))]
+                svcd_append: None,
             };
             Some(cmd)
         } else if let Some(source) = std::mem::take(&mut self.source) {
@@ -917,6 +1100,8 @@ impl WellenContainer {
                 signals,
                 payload: LoadSignalPayload::Local(source, self.hierarchy.clone()),
                 from_unique_id: self.unique_id,
+                #[cfg(all(not(windows), not(target_arch = "wasm32")))]
+                svcd_append: self.svcd_append.take(),
             };
             Some(cmd)
         } else {

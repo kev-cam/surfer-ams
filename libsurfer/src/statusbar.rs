@@ -84,7 +84,7 @@ impl SystemState {
             let in_progress_count = waves.inflight_caches.len();
             if in_progress_count > 0 {
                 ui.separator();
-                ui.spinner();
+                crate::wave_source::slow_spinner(ui);
                 if in_progress_count == 1 {
                     ui.label("Building analog cache…");
                 } else {

@@ -1845,19 +1845,32 @@ impl Core {
         want: Option<&[bool]>,
         progress: Option<&std::sync::atomic::AtomicU64>,
     ) -> Result<Encoder> {
-        let jobs = c.jobs();
+        self.encode_jobs(h, &c.jobs(), &|k| c.job_times(k), c.view, want, progress)
+    }
+
+    /// [`Core::encode`] of some of the jobs of what is covered: `times(k)`
+    /// are the time steps of `jobs[k]`
+    fn encode_jobs<'c>(
+        &self,
+        h: &Hierarchy,
+        jobs: &[Job],
+        times: &dyn Fn(usize) -> &'c SegTimes,
+        view: Option<(i32, bool)>,
+        want: Option<&[bool]>,
+        progress: Option<&std::sync::atomic::AtomicU64>,
+    ) -> Result<Encoder> {
         let mut enc = Encoder::new(h);
         let mut bad = 0u64;
         replay_parallel(
             &self.path,
-            &jobs,
+            jobs,
             |st, job| {
                 let mut ev = Events::default();
                 st.replay_job_records(job, want, |rec| ev.push(rec))?;
                 Ok(ev)
             },
             |k, ev| {
-                let expect = c.job_times(k);
+                let expect = times(k);
                 let mut i = 0usize;
                 let mut same = true;
                 // the view tick of the step being fed
@@ -1876,7 +1889,7 @@ impl Core {
                         Record::Time { t, .. } => {
                             same &= i < expect.offs.len() && self.is_step(expect, i, t);
                             i += 1;
-                            now = self.ticks(c.view, t);
+                            now = self.ticks(view, t);
                             enc.time_change(now);
                             Ok(())
                         }
@@ -1899,7 +1912,7 @@ impl Core {
                                     s,
                                     ev.level,
                                     slope,
-                                    now.saturating_sub(self.ticks(c.view, ev.t_event)),
+                                    now.saturating_sub(self.ticks(view, ev.t_event)),
                                 ),
                             },
                             None => {
@@ -2208,6 +2221,177 @@ impl Snapshot {
         let enc = core.encode(h, &self.covered, Some(&want), None)?;
         let (mut source, _) = enc.finish();
         Ok(source.load_signals(ids, h, true))
+    }
+
+    /// What this snapshot has gained over `base`, an earlier snapshot of
+    /// the same run that it grew from, so that only that is read: the new
+    /// time table entries, and [`Snapshot::load_since`] for the signals.
+    /// `base_table` is the time table of `base` as it is held (only its
+    /// length and its last entry are looked at).
+    ///
+    /// The last step of `base` is read again: a step can go on after it
+    /// was seen (in the next segment, after a seal, or further on in the
+    /// open one, after a select while paused), so what the signals had
+    /// there is replaced ([`Since::redo`]).
+    ///
+    /// None when that cannot be done and everything is to be loaded again:
+    /// the snapshots are not of one run, the view unit has changed or is
+    /// not exact (times rounded to view ticks can share one), the store has
+    /// records r1, `base` has no step, or this snapshot does not cover all
+    /// that `base` does.
+    pub fn since(&self, base: &Snapshot, base_table: &[u64]) -> Option<Since> {
+        let (old, new) = (&*base.covered, &*self.covered);
+        if !Arc::ptr_eq(&self.lazy, &base.lazy)
+            || new.view != old.view
+            || !new.view.is_some_and(|v| v.1)
+            || !self.lazy.core.exact()
+        {
+            return None;
+        }
+        // The segment of the last step of `base`, and how many steps of it
+        // `base` has (a segment can have none: the rest of a step only)
+        let old_jobs: Vec<(usize, &SegTimes)> = old
+            .segs
+            .iter()
+            .enumerate()
+            .map(|(i, t)| (i, &**t))
+            .chain(old.tail.as_ref().map(|(seg, _, t)| (*seg, &**t)))
+            .collect();
+        let &(first, last_seg) = old_jobs.iter().rev().find(|(_, t)| !t.offs.is_empty())?;
+        let have = last_seg.offs.len();
+        if !old
+            .segs
+            .iter()
+            .zip(&new.segs)
+            .all(|(a, b)| Arc::ptr_eq(a, b))
+        {
+            return None;
+        }
+        // This snapshot's jobs from that segment on, with their times
+        let mut jobs: Vec<Job> = (first..new.segs.len()).map(|i| Job::Sealed(i, 1)).collect();
+        let mut times: Vec<Arc<SegTimes>> = new.segs.get(first..).unwrap_or(&[]).to_vec();
+        if let Some((seg, len, t)) = &new.tail {
+            if *seg < first {
+                return None;
+            }
+            jobs.push(Job::Tail(*seg, *len));
+            times.push(t.clone());
+        }
+        // all of what `base` has of the segment, at the same times
+        let t = times.first()?;
+        if t.offs.len() < have
+            || t.base != last_seg.base
+            || t.exp != last_seg.exp
+            || t.offs[..have] != last_seg.offs[..]
+        {
+            return None;
+        }
+        // the time table entries after those of `base`, as
+        // `Core::time_table` makes them
+        let core = &self.lazy.core;
+        let redo_time = *base_table.last()?;
+        if core.step_ticks(new.view, t, have - 1) != redo_time {
+            return None;
+        }
+        let mut last = redo_time;
+        let mut table = Vec::new();
+        let mut steps = 0usize;
+        for (k, seg) in times.iter().enumerate() {
+            for i in 0..seg.offs.len() {
+                steps += 1;
+                if k == 0 && i < have {
+                    continue;
+                }
+                let t = core.step_ticks(new.view, seg, i);
+                if t <= last {
+                    // (never in an exact view)
+                    return None;
+                }
+                table.push(t);
+                last = t;
+            }
+        }
+        let redo = u32::try_from(base_table.len() - 1).ok()?;
+        Some(Since {
+            table,
+            redo,
+            back: (have - 1) as u32,
+            redo_time,
+            steps,
+            jobs,
+            times,
+        })
+    }
+
+    /// The signals `ids` over what `since` (from [`Snapshot::since`] of
+    /// this snapshot) has: a replay of the segments from the one the
+    /// earlier snapshot's last step is in, so the time table index of a
+    /// change is counted from that segment's first step; that last step is
+    /// index `since.back`.  `signal.append(&piece, since.back, since.redo)`
+    /// makes a signal loaded from the earlier snapshot the one a load of
+    /// this one gives.
+    pub fn load_since(&self, since: &Since, ids: &[SignalRef]) -> Result<Vec<Signal>> {
+        if ids.is_empty() || since.jobs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let core = &self.lazy.core;
+        let h = &*self.lazy.hierarchy;
+        let mut want = vec![false; core.map.max_handle as usize + 1];
+        for id in ids {
+            if let Some(hd) = core.map.handle(*id) {
+                want[hd as usize] = true;
+            }
+        }
+        let enc = core.encode_jobs(
+            h,
+            &since.jobs,
+            &|k| &since.times[k],
+            self.covered.view,
+            Some(&want),
+            None,
+        )?;
+        let (mut source, table) = enc.finish();
+        // the replay's time table is the steps it passed, the new entries
+        // after the first `back`
+        let back = since.back as usize;
+        if table.len() != since.steps
+            || table.get(back) != Some(&since.redo_time)
+            || table[back + 1..] != since.table[..]
+        {
+            return Err(Error(format!(
+                "{}: the new part does not have the time steps it was found with",
+                self.path().display()
+            )));
+        }
+        Ok(source.load_signals(ids, h, true))
+    }
+}
+
+/// What a snapshot has gained over an earlier one ([`Snapshot::since`]).
+pub struct Since {
+    /// The time table entries after those of the earlier snapshot
+    pub table: Vec<u64>,
+    /// The index of the earlier snapshot's last time table entry: what
+    /// signals have there and after is replaced (the step may have gone on)
+    pub redo: u32,
+    /// The index of that step in a signal of [`Snapshot::load_since`]
+    pub back: u32,
+    /// Its time
+    redo_time: u64,
+    /// The steps the replay passes (`back` + 1 + the new entries)
+    steps: usize,
+    jobs: Vec<Job>,
+    times: Vec<Arc<SegTimes>>,
+}
+
+impl std::fmt::Debug for Since {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Since")
+            .field("new", &self.table.len())
+            .field("redo", &self.redo)
+            .field("back", &self.back)
+            .field("jobs", &self.jobs)
+            .finish()
     }
 }
 

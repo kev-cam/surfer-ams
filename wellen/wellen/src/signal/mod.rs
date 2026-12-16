@@ -66,6 +66,7 @@ impl FixedWidthEncoding {
     }
 }
 
+#[derive(Clone)]
 #[cfg_attr(feature = "serde1", derive(serde::Serialize, serde::Deserialize))]
 pub struct Signal {
     idx: SignalRef,
@@ -217,6 +218,174 @@ impl Signal {
         &self.data
     }
 
+    /// Replaces this signal's changes from its time table index `at` on with those of `more`
+    /// from its index `more_from` on: `more`'s index `more_from + d` becomes `at + d`. For a
+    /// waveform that has grown: this signal is what was loaded of the shorter run, `more` what
+    /// was loaded of the part of the longer one that begins `more_from` steps before `at`, the
+    /// shorter run's last step (which the longer run can have more of).
+    ///
+    /// The result is the signal a load of the whole longer run gives: as there, a change that
+    /// repeats the value before it is dropped (a level that repeats the level before it, for
+    /// real signals), and the encoding is the widest the two need (more states, a meta byte,
+    /// level + slope entries) -- it stays as wide when only the changes replaced needed it.
+    /// Gives false, changing nothing, when `more` is not a signal of the same kind (strings,
+    /// events, reals, or bit vectors of the same width).
+    pub fn append(&mut self, more: &Signal, more_from: TimeTableIdx, at: TimeTableIdx) -> bool {
+        if self.signal_encoding() != more.signal_encoding() {
+            return false;
+        }
+        // what is replaced goes
+        let keep = self.time_indices.partition_point(|i| *i < at);
+        if keep < self.time_indices.len() {
+            self.time_indices.truncate(keep);
+            match &mut self.data.0 {
+                ChangeData::VariableLength(v) => v.truncate(keep),
+                ChangeData::FixedLength {
+                    bytes_per_entry,
+                    bytes,
+                    ..
+                } => bytes.truncate(keep * *bytes_per_entry as usize),
+            }
+        }
+        let start = more.time_indices.partition_point(|i| *i < more_from);
+        let index = |i: TimeTableIdx| at + (i - more_from);
+        // (an empty signal has no encoding of its own: a load gives one with no changes the
+        // widest states)
+        if start == more.time_indices.len() {
+            return true;
+        }
+        if self.time_indices.is_empty() {
+            self.time_indices = more.time_indices[start..]
+                .iter()
+                .map(|i| index(*i))
+                .collect();
+            self.data = SignalChangeData(match &more.data.0 {
+                ChangeData::VariableLength(v) => ChangeData::VariableLength(v[start..].to_vec()),
+                ChangeData::FixedLength {
+                    encoding,
+                    bytes_per_entry,
+                    bytes,
+                } => ChangeData::FixedLength {
+                    encoding: *encoding,
+                    bytes_per_entry: *bytes_per_entry,
+                    bytes: bytes[start * *bytes_per_entry as usize..].to_vec(),
+                },
+            });
+            return true;
+        }
+        match (&mut self.data.0, &more.data.0) {
+            (ChangeData::VariableLength(ours), ChangeData::VariableLength(theirs)) => {
+                for (i, v) in more.time_indices[start..].iter().zip(&theirs[start..]) {
+                    if ours.last() != Some(v) {
+                        ours.push(v.clone());
+                        self.time_indices.push(index(*i));
+                    }
+                }
+                true
+            }
+            (
+                ChangeData::FixedLength {
+                    encoding: ours,
+                    bytes_per_entry,
+                    bytes,
+                },
+                ChangeData::FixedLength {
+                    encoding: theirs,
+                    bytes: more_bytes,
+                    bytes_per_entry: more_per,
+                },
+            ) => {
+                use FixedWidthEncoding as F;
+                let more_per = *more_per as usize;
+                let added = more.time_indices.len() - start;
+                let their_entries = &more_bytes[start * more_per..];
+                let indices = &more.time_indices[start..];
+                match (*ours, *theirs) {
+                    (F::Event, F::Event) => {
+                        self.time_indices.extend(indices.iter().map(|i| index(*i)));
+                        return true;
+                    }
+                    (F::Real | F::RealSlope, F::Real | F::RealSlope) => {
+                        // the wide form if either has a slope
+                        let wide = *ours == F::RealSlope || *theirs == F::RealSlope;
+                        if wide && *ours == F::Real {
+                            *bytes = widen_reals(bytes);
+                            *ours = F::RealSlope;
+                            *bytes_per_entry = REAL_SLOPE_BYTES as u32;
+                        }
+                        let theirs_wide;
+                        let their_entries = if wide && *theirs == F::Real {
+                            theirs_wide = widen_reals(their_entries);
+                            &theirs_wide[..]
+                        } else {
+                            their_entries
+                        };
+                        let per = *bytes_per_entry as usize;
+                        for (i, entry) in indices.iter().zip(their_entries.chunks(per)) {
+                            // a level that repeats the level before it is not a change; an
+                            // entry with a slope (or an age) always is (`load_real_slopes`)
+                            let level = entry[REAL_BYTES..].iter().all(|b| *b == 0);
+                            let repeats =
+                                level && bytes.len() >= per && bytes[bytes.len() - per..] == *entry;
+                            if !repeats {
+                                bytes.extend_from_slice(entry);
+                                self.time_indices.push(index(*i));
+                            }
+                        }
+                        true
+                    }
+                    (
+                        F::BitVector {
+                            max_states: our_states,
+                            width,
+                            ..
+                        },
+                        F::BitVector {
+                            max_states: their_states,
+                            width: their_width,
+                            ..
+                        },
+                    ) if width == their_width => {
+                        let states = States::join(our_states, their_states);
+                        let (len, meta_byte) = crate::fst::get_len_and_meta(states, width);
+                        let per = crate::fst::get_bytes_per_entry(len, meta_byte);
+                        if states != our_states {
+                            let n = self.time_indices.len();
+                            *bytes =
+                                crate::fst::expand_entries(our_states, states, bytes, n, width);
+                            *ours = F::BitVector {
+                                max_states: states,
+                                width,
+                                meta_byte,
+                            };
+                            *bytes_per_entry = per as u32;
+                        }
+                        let their_entries = if states == their_states {
+                            std::borrow::Cow::Borrowed(their_entries)
+                        } else {
+                            std::borrow::Cow::Owned(crate::fst::expand_entries(
+                                their_states,
+                                states,
+                                their_entries,
+                                added,
+                                width,
+                            ))
+                        };
+                        for (i, entry) in indices.iter().zip(their_entries.chunks(per)) {
+                            if bytes.len() < per || bytes[bytes.len() - per..] != *entry {
+                                bytes.extend_from_slice(entry);
+                                self.time_indices.push(index(*i));
+                            }
+                        }
+                        true
+                    }
+                    _ => false,
+                }
+            }
+            _ => false,
+        }
+    }
+
     /// True iff this is a real signal that holds at least one level + slope event, i.e. one
     /// whose changes can be [SignalValueRef::RealSlope]. Such a signal is not a staircase:
     /// between two changes its value moves, see [RealSlope::value_after].
@@ -230,6 +399,17 @@ impl Signal {
             }
         )
     }
+}
+
+/// Real entries of [REAL_BYTES] as level + slope entries of [REAL_SLOPE_BYTES]: a slope of
+/// `+0.0` and an age of 0
+fn widen_reals(narrow: &[u8]) -> Vec<u8> {
+    let mut wide = Vec::with_capacity(narrow.len() * 3);
+    for level in narrow.chunks(REAL_BYTES) {
+        wide.extend_from_slice(level);
+        wide.extend_from_slice(&[0; REAL_SLOPE_BYTES - REAL_BYTES]);
+    }
+    wide
 }
 
 pub struct SignalChangeIterator<'a> {
@@ -328,11 +508,11 @@ pub struct DataOffset {
     pub next_index: Option<NonZeroTimeTableIdx>,
 }
 
-#[derive(Eq, PartialEq)]
+#[derive(Eq, PartialEq, Clone)]
 #[cfg_attr(feature = "serde1", derive(serde::Serialize, serde::Deserialize))]
 pub struct SignalChangeData(ChangeData);
 
-#[derive(Eq, PartialEq)]
+#[derive(Eq, PartialEq, Clone)]
 #[cfg_attr(feature = "serde1", derive(serde::Serialize, serde::Deserialize))]
 enum ChangeData {
     FixedLength {
