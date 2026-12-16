@@ -868,7 +868,13 @@ pub fn series_at(series: &[MarkSeries], x: f64, y: f64) -> Option<String> {
 /// dB scales: the difference in dB (and on a log frequency axis the slope
 /// per decade); |X|: the ratio; phase: degrees
 #[must_use]
-pub fn mark_delta(a: (f64, f64), b: (f64, f64), scale: PowerScale, y: YAxis, log_f: bool) -> String {
+pub fn mark_delta(
+    a: (f64, f64),
+    b: (f64, f64),
+    scale: PowerScale,
+    y: YAxis,
+    log_f: bool,
+) -> String {
     let mut out = format!("Δf {}", fmt_hz(b.0 - a.0));
     if a.0 > 0.0 && b.0 > 0.0 && log_f {
         out += &format!("  ×{:.4}", b.0 / a.0);
@@ -998,6 +1004,7 @@ fn file_name(path: &str) -> String {
 /// store (`NAME.raw` beside `NAME.svcd`).
 fn read_table(path: &str) -> Result<Arc<Table>, String> {
     let p = std::path::Path::new(path);
+    #[cfg(all(not(windows), not(target_arch = "wasm32")))]
     let bytes = if svcd::is_store(p) {
         svcd::spice_raw(p).map_err(|e| format!("{path}: {e}"))?
     } else {
@@ -1009,11 +1016,15 @@ fn read_table(path: &str) -> Result<Arc<Table>, String> {
             },
         }
     };
+    // (no Super-VCD stores here)
+    #[cfg(not(all(not(windows), not(target_arch = "wasm32"))))]
+    let bytes = std::fs::read(p).map_err(|e| format!("{path}: {e}"))?;
     Table::parse(&bytes, path).map(Arc::new)
 }
 
 /// The store beside a raw file that is a link (`NAME.raw` -> svcdfs,
 /// `NAME.svcd` the store), if there is one
+#[cfg(all(not(windows), not(target_arch = "wasm32")))]
 fn raw_store(raw: &std::path::Path) -> Option<std::path::PathBuf> {
     if !raw.is_symlink() || raw.extension()? != "raw" {
         return None;
@@ -1635,8 +1646,14 @@ impl SystemState {
                         for (k, r) in resolved.iter().enumerate() {
                             let Some((_, p)) = r else { continue };
                             let c = MARK_COLORS[k];
-                            plot_ui.vline(VLine::new("", p[0]).color(c.gamma_multiply(0.6)).width(1.0));
-                            plot_ui.points(Points::new("", PlotPoints::from(vec![*p])).color(c).radius(4.0));
+                            plot_ui.vline(
+                                VLine::new("", p[0]).color(c.gamma_multiply(0.6)).width(1.0),
+                            );
+                            plot_ui.points(
+                                Points::new("", PlotPoints::from(vec![*p]))
+                                    .color(c)
+                                    .radius(4.0),
+                            );
                             plot_ui.text(
                                 Text::new(
                                     "",

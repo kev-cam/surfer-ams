@@ -443,10 +443,16 @@ fn marks_take_the_nearest_line_or_the_value_on_a_curve() {
     assert_eq!(mark_on(&s[1], 1.0), Some([1.0, 0.0]));
     assert_eq!(mark_on(&s[1], 3.5), None);
     // the series named, else the nearest point in x, then the highest
-    assert_eq!(resolve_mark(&s, 2.4, Some("lines")), Some(("lines", [2.0, -80.0])));
+    assert_eq!(
+        resolve_mark(&s, 2.4, Some("lines")),
+        Some(("lines", [2.0, -80.0]))
+    );
     assert_eq!(resolve_mark(&s, 2.4, None), Some(("curve", [2.4, -14.0])));
     assert_eq!(resolve_mark(&s, 1.0, None), Some(("curve", [1.0, 0.0])));
-    assert_eq!(resolve_mark(&s, 1.0, Some("gone")), Some(("curve", [1.0, 0.0])));
+    assert_eq!(
+        resolve_mark(&s, 1.0, Some("gone")),
+        Some(("curve", [1.0, 0.0]))
+    );
     // a click: the series whose value there is nearest
     assert_eq!(series_at(&s, 2.0, -70.0).as_deref(), Some("lines"));
     assert_eq!(series_at(&s, 2.0, -5.0).as_deref(), Some("curve"));
@@ -456,7 +462,13 @@ fn marks_take_the_nearest_line_or_the_value_on_a_curve() {
 fn the_readout_between_the_marks() {
     let (db, power) = (PowerScale::Db, YAxis::Power);
     assert_eq!(
-        mark_delta((2.4015e9, -50.0), (2.4025e9, -80.0), PowerScale::Dbm, power, false),
+        mark_delta(
+            (2.4015e9, -50.0),
+            (2.4025e9, -80.0),
+            PowerScale::Dbm,
+            power,
+            false
+        ),
         "Δf 1 MHz  Δ -30.00 dB"
     );
     assert_eq!(

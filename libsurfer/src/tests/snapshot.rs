@@ -4553,8 +4553,20 @@ snapshot_ui!(spectrum_tables_bode_marks, || {
     tables_only(vec![
         column("xyce/rc_ac.raw", "OUT"),
         Message::SpectrumSetLogF(true),
-        Message::SpectrumSetMark(0, Some(crate::spectrum::SpectrumMark { hz: 1e6, series: None })),
-        Message::SpectrumSetMark(1, Some(crate::spectrum::SpectrumMark { hz: 10e6, series: None })),
+        Message::SpectrumSetMark(
+            0,
+            Some(crate::spectrum::SpectrumMark {
+                hz: 1e6,
+                series: None,
+            }),
+        ),
+        Message::SpectrumSetMark(
+            1,
+            Some(crate::spectrum::SpectrumMark {
+                hz: 10e6,
+                series: None,
+            }),
+        ),
     ])
 });
 
