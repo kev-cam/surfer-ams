@@ -51,6 +51,7 @@ struct svcd_spice {
     double *slope;
     int have_prev, written;
     int32_t exp;         /* the store unit, 10^exp s */
+    int by_point;        /* the time: the point's number */
     uint64_t tick;       /* the store time of the point written last */
     uint64_t base;       /* store time - the point's time (sweeps) */
     double t_last;       /* the time of the point written last */
@@ -123,7 +124,7 @@ svcd_spice *svcd_spice_open(const char *dir, const svcd_spice_opts *o, char *err
     int32_t exp = -15;
     const char *axis_unit = o->units ? o->units[o->axis] : NULL;
     if (o->t_stop <= 0 && axis_unit && !strcmp(axis_unit, "Hz")) exp = -6;
-    if (o->t_stop > 0) {
+    if (o->t_stop > 0 && !o->by_point) {
         static const int32_t exps[] = {-18, -15, -12, -9, -6, -3, 0};
         for (size_t i = 0; i < sizeof exps / sizeof exps[0]; ++i) {
             exp = exps[i];
@@ -143,12 +144,14 @@ svcd_spice *svcd_spice_open(const char *dir, const svcd_spice_opts *o, char *err
     s->n = o->complex ? 2 * o->nvars : o->nvars;
     s->axis = o->complex ? 2 * o->axis : o->axis;
     s->exp = exp;
+    s->by_point = o->by_point;
     s->var = (int *)calloc(s->n, sizeof *s->var);
     s->prev = (double *)calloc(s->n, sizeof *s->prev);
     s->level = (double *)calloc(s->n, sizeof *s->level);
     s->slope = (double *)calloc(s->n, sizeof *s->slope);
     svcd_nvcw_opts no = {NULL, exp, info, 0, NULL, NULL};
-    if (axis_unit && *axis_unit && strcmp(axis_unit, "s") && o->names && o->names[o->axis]) {
+    if (!o->by_point && axis_unit && *axis_unit && strcmp(axis_unit, "s") && o->names &&
+        o->names[o->axis]) {
         /* not time: a frequency sweep (its times are Hz) */
         no.axis_name = o->names[o->axis];
         no.axis_unit = axis_unit;
@@ -195,6 +198,12 @@ bad:
  * again at 0) starts a new stretch of store time just after it. */
 static int point_time(svcd_spice *s, double t, svcd_time *out)
 {
+    if (s->by_point) {
+        s->tick = s->written ? s->tick + 1 : 0;
+        s->t_last = t;
+        svcd_time_set(out, s->tick, 0, s->exp);
+        return 0;
+    }
     /* (rounded to the nearest unit; libsvcd needs no libm) */
     double ticks = t > 0 ? t * pow10i(-s->exp) + 0.5 : 0.0;
     uint64_t raw = ticks < 1.8e19 ? (uint64_t)ticks : UINT64_MAX / 2;
@@ -217,7 +226,8 @@ static int write_point(svcd_spice *s, const double *p, const double *next)
     /* the axis: its exact value, every point (the point is a step of the
      * store even where nothing else changes) */
     if (svcd_nvcw_level(s->w, s->var[ax], p[ax]) < 0) return -1;
-    const double dt = next ? next[ax] - p[ax] : 0.0;
+    /* (by point: the line from one point to the next in store time) */
+    const double dt = !next ? 0.0 : s->by_point ? pow10i(s->exp) : next[ax] - p[ax];
     for (size_t i = 0; i < s->n; ++i) {
         if (i == ax) continue;
         double slope = 0.0;

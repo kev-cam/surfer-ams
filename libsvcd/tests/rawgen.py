@@ -13,6 +13,19 @@
                                       EXPECT: what a reader of it should get
                                       (rawgen.py dump's form)
   rawgen.py cut IN OUT K              IN with K points and half of the next
+  rawgen.py scale IN OUT F            IN with the axis (variable 0) times F
+  rawgen.py notype IN OUT             IN with every variable's type "notype",
+                                      as VACASK writes them
+  rawgen.py points IN OUT N           IN with "No. Points:" N (same width)
+  rawgen.py plotname IN OUT NAME      IN with "Plotname:" NAME
+  rawgen.py step IN OUT N [text]      Xyce's .STEP: N plots of IN's points,
+                                      "Step Analysis: Step k of N params:
+                                      ...", Title: and Date: in the first
+                                      only; text: as "Values:"
+  rawgen.py cspace IN OUT             a text complex IN as Xyce writes it:
+                                      "re, im"
+  rawgen.py dc OUT                    a DC sweep down through 0, 1 V to -1 V
+                                      in 5 points (binary)
   rawgen.py dump RAW [K]              the points (first K) as text: one line
                                       each, every value exactly (repr)
 """
@@ -32,7 +45,8 @@ def parse(path):
     per = 2 * nvars if complex_ else nvars
     rows = [struct.unpack_from("<%dd" % per, data, end + 8 * per * k) for k in range(npoints)]
     vi = lines.index("Variables:")
-    variables = [l.split("\t")[1:] for l in lines[vi + 1 : vi + 1 + nvars]]
+    # (name, type) of each: "\t0\ttime\ttime"
+    variables = [l.split("\t")[2:4] for l in lines[vi + 1 : vi + 1 + nvars]]
     return header, lines, nvars, complex_, rows, variables, end, data
 
 
@@ -58,6 +72,69 @@ def main(argv):
             )
             out.append("%d\t%s\n" % (k, vals[0]) + "".join("\t%s\n" % v for v in vals[1:]))
         open(argv[3], "w").write("".join(out))
+    elif cmd == "scale":
+        header, lines, nvars, complex_, rows, variables, end, data = parse(argv[2])
+        f = float(argv[4])
+        per = 2 * nvars if complex_ else nvars
+        out = bytearray(data[:end])
+        for r in rows:
+            out += struct.pack("<%dd" % per, r[0] * f, *r[1:])
+        open(argv[3], "wb").write(out)
+    elif cmd == "notype":
+        header, lines, nvars, complex_, rows, variables, end, data = parse(argv[2])
+        vi = lines.index("Variables:")
+        for i in range(nvars):
+            f = lines[vi + 1 + i].split("\t")
+            f[3] = "notype"
+            lines[vi + 1 + i] = "\t".join(f)
+        open(argv[3], "wb").write("\n".join(lines).encode() + data[end:])
+    elif cmd == "points":
+        data = open(argv[2], "rb").read()
+        at = data.index(b"No. Points:") + len(b"No. Points:")
+        nl = data.index(b"\n", at)
+        field = b" " + argv[4].encode()
+        open(argv[3], "wb").write(data[:at] + field.ljust(nl - at) + data[nl:])
+    elif cmd == "plotname":
+        data = open(argv[2], "rb").read()
+        at = data.index(b"Plotname:")
+        nl = data.index(b"\n", at)
+        open(argv[3], "wb").write(data[:at] + b"Plotname: " + argv[4].encode() + data[nl:])
+    elif cmd == "step":
+        header, lines, nvars, complex_, rows, _, end, data = parse(argv[2])
+        n = int(argv[4])
+        text = len(argv) > 5 and argv[5] == "text"
+        out = bytearray()
+        for k in range(1, n + 1):
+            h = []
+            for l in lines:
+                if k > 1 and (l.startswith("Title:") or l.startswith("Date:")):
+                    continue
+                if l.startswith("Plotname:"):
+                    l = ("Plotname: Step Analysis: Step %d of %d params:  name = R1V value = %d  "
+                         % (k, n, 1000 * k)) + l.split(":", 1)[1].strip()
+                h.append(l)
+            h = "\n".join(h)
+            if text:
+                out += h.replace("Binary:\n", "Values:\n").encode()
+                for j, r in enumerate(rows):
+                    out += ("%d\t%s\n" % (j, repr(r[0])) + "".join("\t%r\n" % v for v in r[1:])).encode()
+            else:
+                out += h.encode() + data[end:]
+        open(argv[3], "wb").write(out)
+    elif cmd == "cspace":
+        data = open(argv[2], "rb").read()
+        at = data.index(b"Values:\n") + len(b"Values:\n")
+        open(argv[3], "wb").write(data[:at] + data[at:].replace(b",", b", "))
+    elif cmd == "dc":
+        sweep = [1.0, 0.5, 0.0, -0.5, -1.0]
+        h = ("Title: * rawgen.py\nDate: Thu Dec 17 12:00:00 2026\n"
+             "Plotname: DC transfer characteristic\nFlags: real\nNo. Variables: 2\n"
+             "No. Points: 5                   \nVariables:\n\t0\tsweep\tvoltage\n"
+             "\t1\tv(out)\tvoltage\nBinary:\n")
+        out = bytearray(h.encode())
+        for v in sweep:
+            out += struct.pack("<2d", v, v / 2)
+        open(argv[2], "wb").write(out)
     elif cmd == "cut":
         header, lines, nvars, complex_, rows, _, end, data = parse(argv[2])
         k = int(argv[4])

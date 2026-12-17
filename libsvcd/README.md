@@ -207,15 +207,22 @@ The tool:
   makes a store of another simulator's raw file, as Xyce and VACASK write
   their runs themselves (`include/svcd_spice.h`, `svcd_spice_import`):
   SPICE3 raw files, binary or text (ngspice, Xyce, VACASK, `svcd
-  export-raw`; ngspice's several plots in one file: `--list` them, `--plot
-  N` one, `--plot all` each to `STORE.SCOPE.svcd`), and LTspice's (UTF-16
-  header; float32 values with the time a double, `Flags: double`,
-  `fastaccess`; complex).  The store is `RAW` with `.svcd` for `.raw`; its
-  variables are in a scope named as ngspice names plots (`tran1`, `ac1`,
-  `op1`) unless `--scope` names it (`--scope tran`: as Xyce's own stores,
-  for `svcd diff` with one).  A run cut short is imported as far as the
-  file goes.  The header is kept, so `svcd export-raw` of the store gives
-  back a SPICE3 binary raw file: the same bytes for one that was one.
+  export-raw`; several plots in one file -- ngspice's, Xyce's `.STEP`
+  steps: `--list` them, `--plot N` one, `--plot all` each to
+  `STORE.SCOPE.svcd`), and LTspice's (UTF-16 header; float32 values with
+  the time a double, `Flags: double`, `fastaccess`; complex).  The store
+  is `RAW` with `.svcd` for `.raw`; its variables are in a scope named as
+  ngspice names plots, by analysis and number (`tran1`, `ac1`, `noise2`,
+  `op1`; VACASK's too: `sp1`, `hb1`, `pac1`) unless `--scope` names it
+  (`--scope tran`: as Xyce's own stores, for `svcd diff` with one).  Its
+  unit is the one Xyce's and VACASK's own stores have (1 fs; 1 uHz for an
+  AC run), so `svcd diff` with one of those lines up.  A plot with no time
+  or frequency (a DC sweep, an operating point) has the point's number as
+  its time, 1 fs a point, and its sweep as a variable.  A run cut short
+  (binary or text, its count of points given or not) is imported as far
+  as its last whole point.  The header is kept, so `svcd export-raw` of
+  the store gives back a SPICE3 binary raw file: the same bytes for one
+  that was one.
 
       $ svcd import-raw rc.raw
       rc.svcd: plot 1 of 1 of rc.raw (Transient Analysis, SPICE3 text): 4 variables, 664 points, scope tran1

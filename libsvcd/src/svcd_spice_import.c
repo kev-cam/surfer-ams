@@ -146,6 +146,7 @@ typedef struct rplot {
     int complex, ascii, fastaccess, all_double, axis_double;
     unsigned long long header_points, points;
     int truncated;
+    int cut; /* (text: the file ends in a point) */
     size_t data, end; /* the values, in the file (binary) */
     double *values;   /* ascii: points x (nvars or 2 nvars) */
 } rplot;
@@ -179,7 +180,8 @@ static size_t row_size(const rplot *p)
 }
 
 /* The header of a plot from *pos (its "Binary:" or "Values:" line read) */
-static int read_header(const rfile *f, size_t *pos, rplot *p, char *err, size_t errlen)
+static int read_header(const rfile *f, size_t *pos, rplot *p, const rplot *first, char *err,
+                       size_t errlen)
 {
     sbuf line = {0};
     int have_vars = 0, have_points = 0, done = 0;
@@ -193,6 +195,16 @@ static int read_header(const rfile *f, size_t *pos, rplot *p, char *err, size_t 
             sb_str(&p->header, "Binary:\n");
             done = 1;
             break;
+        }
+        if (!p->header.len && first && starts(l, "Plotname:")) {
+            /* Xyce's .STEP: the plots after the first have no Title: (or
+             * Date:): the first's, so each store's header is a whole one */
+            const char *h = first->header.s, *e = h;
+            while (*e && !starts(e, "Plotname:")) {
+                const char *nl = strchr(e, '\n');
+                e = nl ? nl + 1 : e + strlen(e);
+            }
+            sb_add(&p->header, h, (size_t)(e - h));
         }
         if (!p->header.len && !starts(l, "Title:")) {
             imp_fail(err, errlen, "not a SPICE raw file (it begins \"%.40s\")", l);
@@ -249,6 +261,10 @@ static int read_header(const rfile *f, size_t *pos, rplot *p, char *err, size_t 
             free(fl.s);
             continue;
         } else if (starts(l, "Variables:")) {
+            if (have_vars) {
+                free(line.s);
+                return imp_fail(err, errlen, "two \"Variables:\" in a plot");
+            }
             if (!nvars) {
                 free(line.s);
                 return imp_fail(err, errlen, "\"Variables:\" before \"No. Variables:\"");
@@ -318,11 +334,24 @@ static const char *unit_of(const char *type)
     return NULL;
 }
 
+/* The unit of variable v: by its type, or for a type that says nothing
+ * (VACASK's "notype") by the name of an axis, as VACASK's own writer goes */
+static const char *unit_of_var(const rplot *p, size_t v)
+{
+    const char *u = unit_of(p->types[v]);
+    if (u || (*p->types[v] && strcasecmp(p->types[v], "notype"))) return u;
+    if (!strcasecmp(p->names[v], "time")) return "s";
+    if (!strcasecmp(p->names[v], "frequency")) return "Hz";
+    return NULL;
+}
+
 /* The axis: the first variable of time or frequency, else the first */
 static size_t axis_of(const rplot *p)
 {
-    for (size_t v = 0; v < p->nvars; ++v)
-        if (!strcasecmp(p->types[v], "time") || !strcasecmp(p->types[v], "frequency")) return v;
+    for (size_t v = 0; v < p->nvars; ++v) {
+        const char *u = unit_of_var(p, v);
+        if (u && (!strcmp(u, "s") || !strcmp(u, "Hz"))) return v;
+    }
     return 0;
 }
 
@@ -357,7 +386,8 @@ static int binary_extent(const rfile *f, rplot *p, int last, char *err, size_t e
         if (p->fastaccess && p->points)
             return imp_fail(err, errlen, "plot \"%s\": cut short, by column (fastaccess)",
                             p->plotname);
-        p->truncated = p->points > fit;
+        /* (a count not given, and part of a point: cut short too) */
+        p->truncated = p->points > fit || (!p->points && row && left % row);
         p->points = fit;
     }
     p->end = p->data + (size_t)(p->points * row);
@@ -396,7 +426,23 @@ static void binary_point(const rfile *f, const rplot *p, unsigned long long k, d
         off += sz;
     }
     /* (LTspice marks points of its own with the sign of the time) */
-    if (f->wide && !p->complex && !strcasecmp(p->types[0], "time")) out[0] = fabs(out[0]);
+    if (f->wide && !p->complex && (!strcasecmp(p->names[0], "time") || !strcasecmp(p->types[0], "time")))
+        out[0] = fabs(out[0]);
+}
+
+/* The token at *t of s (n bytes) into tok: -1 if it does not fit */
+static int read_token(const char *s, size_t n, size_t *t, char *tok, size_t size)
+{
+    size_t j = 0;
+    while (*t < n && !isspace((unsigned char)s[*t])) {
+        if (j + 1 >= size) {
+            tok[j] = 0;
+            return -1;
+        }
+        tok[j++] = s[(*t)++];
+    }
+    tok[j] = 0;
+    return 0;
 }
 
 /* The values of an ASCII plot from *pos: kept (keep) or only read past */
@@ -426,13 +472,16 @@ static int ascii_values(const rfile *f, size_t *pos, rplot *p, int keep, char *e
     for (;;) {
         SKIP_WS;
         if (t >= n || (p->header_points && k >= p->header_points)) break;
-        if (n - t >= 6 && !strncasecmp(s + t, "Title:", 6)) break; /* the next plot */
+        /* the next plot (Xyce's .STEP: from the second on, Plotname:) */
+        if ((n - t >= 6 && !strncasecmp(s + t, "Title:", 6)) ||
+            (n - t >= 9 && !strncasecmp(s + t, "Plotname:", 9)))
+            break;
         /* the point's number */
         char num[64];
         size_t j = 0;
-        while (t < n && !isspace((unsigned char)s[t]) && j < sizeof num - 1) num[j++] = s[t++];
-        num[j] = 0;
-        if (!j || !isdigit((unsigned char)num[0])) {
+        if (read_token(s, n, &t, num, sizeof num) < 0) num[sizeof num - 1] = 0;
+        j = strlen(num);
+        if (!j || strspn(num, "0123456789") != j) {
             rc = imp_fail(err, errlen, "plot \"%s\": point %llu: \"%s\" is not its number",
                           p->plotname, k, num);
             break;
@@ -446,27 +495,62 @@ static int ascii_values(const rfile *f, size_t *pos, rplot *p, int keep, char *e
             }
             p->values = nv;
         }
-        for (size_t v = 0; v < p->nvars && !rc; ++v) {
+        int cut = 0; /* (the file ends in the point: a run cut short) */
+        for (size_t v = 0; v < p->nvars && !rc && !cut; ++v) {
             SKIP_WS;
             char tok[128];
-            j = 0;
-            while (t < n && !isspace((unsigned char)s[t]) && j < sizeof tok - 1) tok[j++] = s[t++];
-            tok[j] = 0;
+            if (read_token(s, n, &t, tok, sizeof tok) < 0) {
+                rc = imp_fail(err, errlen,
+                              "plot \"%s\": point %llu: a value of %zu characters or more",
+                              p->plotname, k, sizeof tok);
+                break;
+            }
+            /* (the last value of the file with nothing after it, where the
+             * header wants more: it may be cut in two) */
+            if (t >= n && !(p->header_points && k + 1 == p->header_points && v + 1 == p->nvars)) {
+                cut = 1;
+                break;
+            }
             char *e;
             double re = strtod(tok, &e), im = 0;
-            if (e == tok) {
+            /* (a number the end of the file cuts: "", "-", "1e") */
+            if ((e == tok || (*e && *e != ',')) && t >= n) {
+                cut = 1;
+                break;
+            }
+            if (e == tok || (*e && !(p->complex && *e == ','))) {
                 rc = imp_fail(err, errlen, "plot \"%s\": point %llu: \"%s\" is not a number",
                               p->plotname, k, tok);
                 break;
             }
             if (p->complex) {
-                const char *c = e;
-                if (*c != ',') {
+                if (*e != ',') {
                     rc = imp_fail(err, errlen, "plot \"%s\": point %llu: \"%s\" is not re,im",
                                   p->plotname, k, tok);
                     break;
                 }
-                im = strtod(c + 1, &e);
+                const char *ip = e + 1;
+                if (!*ip) {
+                    /* Xyce: "re, im" (a space after the comma) */
+                    SKIP_WS;
+                    if (read_token(s, n, &t, tok, sizeof tok) < 0) {
+                        rc = imp_fail(err, errlen,
+                                      "plot \"%s\": point %llu: a value of %zu characters or more",
+                                      p->plotname, k, sizeof tok);
+                        break;
+                    }
+                    ip = tok;
+                }
+                im = strtod(ip, &e);
+                if ((e == ip || *e) && t >= n) {
+                    cut = 1;
+                    break;
+                }
+                if (e == ip || *e) {
+                    rc = imp_fail(err, errlen, "plot \"%s\": point %llu: \"%s\" is not re,im",
+                                  p->plotname, k, ip);
+                    break;
+                }
             }
             if (keep) {
                 double *row = p->values + k * per;
@@ -478,12 +562,16 @@ static int ascii_values(const rfile *f, size_t *pos, rplot *p, int keep, char *e
                 }
             }
         }
+        if (cut) {
+            p->cut = 1;
+            break;
+        }
         if (rc) break;
         ++k;
     }
 #undef SKIP_WS
     if (!rc) {
-        p->truncated = p->header_points && k < p->header_points;
+        p->truncated = (p->header_points && k < p->header_points) || p->cut;
         p->points = k;
         if (!f->wide) *pos += t;
         else *pos = f->size;
@@ -492,28 +580,62 @@ static int ascii_values(const rfile *f, size_t *pos, rplot *p, int keep, char *e
     return rc;
 }
 
-/* The scope of plot k: what ngspice calls it (tran1, ac1, op1, ...) */
-static void scope_of(rplot *plots, int k, char *out, size_t n)
+/* The kind of analysis of a plot name, as ngspice and VACASK name
+ * analyses (the first that is in the name, as a word; Xyce's .STEP plots
+ * begin "Step Analysis: ... params: ..." and end in the analysis's name) */
+static const char *kind_of(const char *plotname)
 {
     static const struct {
-        const char *prefix, *kind;
+        const char *word, *kind;
     } kinds[] = {
-        {"Transient", "tran"},       {"AC", "ac"},           {"DC", "dc"},
-        {"Operating Point", "op"},   {"Noise", "noise"},     {"Transfer Function", "tf"},
-        {"Pole", "pz"},              {"Distortion", "disto"}, {"Sensitivity", "sens"},
-        {"S-Param", "sp"},           {"Harmonic Balance", "hb"},
+        {"S-parameter", "sp"},
+        {"S-Parameter", "sp"},
+        {"HBAC", "hbac"},
+        {"HB Periodic Noise", "hbnoise"},
+        {"PSS Periodic Noise", "pnoise"},
+        {"PAC", "pac"},
+        {"Harmonic Balance", "hb"},
+        {"Stability", "stb"},
+        {"Transfer Function", "tf"},
+        {"Incremental", "dcinc"},
+        {"Noise", "noise"},
+        {"Transient", "tran"},
+        {"Operating Point", "op"},
+        {"Pole", "pz"},
+        {"Distortion", "disto"},
+        {"Sensitivity", "sens"},
+        {"DC", "dc"},
+        {"AC", "ac"},
     };
-    const char *kind_k = "plot";
-    for (size_t i = 0; i < sizeof kinds / sizeof kinds[0]; ++i)
-        if (starts(plots[k].plotname, kinds[i].prefix)) kind_k = kinds[i].kind;
-    int nth = 0;
-    for (int j = 0; j <= k; ++j) {
-        const char *kind_j = "plot";
-        for (size_t i = 0; i < sizeof kinds / sizeof kinds[0]; ++i)
-            if (starts(plots[j].plotname, kinds[i].prefix)) kind_j = kinds[i].kind;
-        if (!strcmp(kind_j, kind_k)) ++nth;
+    const char *name = plotname;
+    if (starts(plotname, "Step Analysis") && strstr(plotname, "params:")) {
+        /* (the analysis: after the last "value = V") */
+        const char *v = strstr(plotname, "params:"), *last;
+        while ((last = strstr(v, "value =")) != NULL) v = last + 7;
+        while (*v == ' ') ++v;
+        while (*v && *v != ' ') ++v;
+        name = v;
     }
-    snprintf(out, n, "%s%d", kind_k, nth);
+    for (size_t i = 0; i < sizeof kinds / sizeof kinds[0]; ++i) {
+        const size_t wl = strlen(kinds[i].word);
+        const char *at = strstr(name, kinds[i].word);
+        /* (a word of its own: the AC of "PAC" is not) */
+        while (at && ((at > name && isalnum((unsigned char)at[-1])) || isalnum((unsigned char)at[wl])))
+            at = strstr(at + 1, kinds[i].word);
+        if (at) return kinds[i].kind;
+    }
+    return "plot";
+}
+
+/* The scope of plot k: its kind, numbered as ngspice numbers its plots
+ * (tran1, ac1, op1, noise2, ...) */
+static void scope_of(rplot *plots, int k, char *out, size_t n)
+{
+    const char *kind = kind_of(plots[k].plotname);
+    int nth = 0;
+    for (int j = 0; j <= k; ++j)
+        if (!strcmp(kind_of(plots[j].plotname), kind)) ++nth;
+    snprintf(out, n, "%s%d", kind, nth);
 }
 
 int svcd_spice_import(const char *raw, const char *dir, int plot, const char *scope_name,
@@ -549,7 +671,7 @@ int svcd_spice_import(const char *raw, const char *dir, int plot, const char *sc
         plots = np;
         rplot *p = &plots[nplots++];
         memset(p, 0, sizeof *p);
-        if ((rc = read_header(&f, &pos, p, err, errlen)) < 0) break;
+        if ((rc = read_header(&f, &pos, p, nplots > 1 ? &plots[0] : NULL, err, errlen)) < 0) break;
         p->data = pos;
         if (p->ascii) {
             rc = ascii_values(&f, &pos, p, plot == nplots && dir, err, errlen);
@@ -559,15 +681,17 @@ int svcd_spice_import(const char *raw, const char *dir, int plot, const char *sc
             rplot probe = *p;
             probe.all_double = probe.all_double || !f.wide;
             size_t end = p->data + (size_t)(p->header_points * row_size(&probe));
-            if (!f.wide && p->header_points && end < f.size) {
+            if (!f.wide && end < f.size) {
                 size_t r = end;
                 while (r < f.size && isspace(f.d[r])) ++r;
-                last = !(f.size - r >= 6 && !strncmp((const char *)f.d + r, "Title:", 6));
+                last = !((f.size - r >= 6 && !strncmp((const char *)f.d + r, "Title:", 6)) ||
+                         (f.size - r >= 9 && !strncmp((const char *)f.d + r, "Plotname:", 9)));
             }
             rc = binary_extent(&f, p, last, err, errlen);
             pos = p->end;
-            /* (a plot cut short is the end of what was written) */
-            if (!rc && p->truncated) break;
+            /* (the last plot, or one cut short: the end of what was
+             * written; what is after it is no plot) */
+            if (!rc && (p->truncated || last)) break;
         }
         if (rc < 0) break;
         if (f.wide) break; /* (LTspice: one plot a file) */
@@ -605,7 +729,7 @@ int svcd_spice_import(const char *raw, const char *dir, int plot, const char *sc
             if (a > t_stop && isfinite(a)) t_stop = a;
         }
         if (!rc) {
-            for (size_t v = 0; v < p->nvars; ++v) units[v] = unit_of(p->types[v]);
+            for (size_t v = 0; v < p->nvars; ++v) units[v] = unit_of_var(p, v);
             char scope[64];
             if (scope_name) snprintf(scope, sizeof scope, "%s", scope_name);
             else scope_of(plots, plot - 1, scope, sizeof scope);
@@ -616,9 +740,16 @@ int svcd_spice_import(const char *raw, const char *dir, int plot, const char *sc
             o.names = (const char *const *)p->names;
             o.units = units;
             o.scope = scope;
-            o.t_stop = t_stop;
+            /* the unit Xyce's and VACASK's own stores have (they give no
+             * end: 1 fs, 1 uHz for Hz), so a run imported and one stored
+             * by its simulator are on the same times; the finest that fits
+             * only for a run that does not fit that (2^62 units) */
+            const int hz = units[axis] && !strcmp(units[axis], "Hz");
+            o.t_stop = t_stop < (hz ? 4.6e12 : 4.6e3) ? 0 : t_stop;
             o.axis = axis;
             o.complex = p->complex;
+            /* (no time or frequency: a DC sweep, an operating point) */
+            o.by_point = !units[axis] || (strcmp(units[axis], "s") && strcmp(units[axis], "Hz"));
             svcd_spice *s = svcd_spice_open(dir, &o, err, errlen);
             if (!s) rc = -1;
             for (unsigned long long k = 0; !rc && k < p->points; ++k) {

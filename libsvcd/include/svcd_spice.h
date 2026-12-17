@@ -84,6 +84,12 @@ typedef struct svcd_spice_opts {
                                  is 2 * nvars doubles, real and imaginary
                                  parts, as in the raw file; the axis is the
                                  real part of its variable */
+    int by_point;             /* an axis that is no time or frequency (a DC
+                                 sweep, an operating point): the store's
+                                 time is the point's number, one store unit
+                                 (1 fs) a point, and the store has no axis
+                                 of its own; the axis variable's values are
+                                 kept as they are, as every variable's */
 } svcd_spice_opts;
 
 svcd_spice *svcd_spice_open(const char *dir, const svcd_spice_opts *o, char *err,
@@ -130,16 +136,22 @@ int svcd_spice_link_raw(const char *dir, const char *raw, const char **how, char
                         size_t errlen);
 
 /* The raw file of another simulator as a store: a SPICE3 raw file (binary
- * or text, ngspice's of several plots too) or LTspice's (UTF-16 header,
+ * or text, of several plots too: ngspice's, Xyce's .STEP, whose plots
+ * after the first have no Title: and get the first's) or LTspice's (UTF-16 header,
  * float32 values, fastaccess too), plot number `plot` (from 1) of it into
  * the store dir, as svcd_spice_open writes them (the header kept, so svcd
  * export-raw gives back a SPICE3 binary raw file of it).  The variables
  * are in the scope `scope`, or (NULL) one named as ngspice names plots:
- * tran1, ac1, op1, ... (Xyce's own stores have tran, ac, ...; VACASK's the
- * raw file's name, tran1 for its tran1.raw).  dir
+ * tran1, ac1, op1, noise2, ... (Xyce's own stores have tran, ac, ...;
+ * VACASK's the raw file's name, tran1 for its tran1.raw).  dir
  * NULL: nothing is written, info is filled (plot 0: about the file only).
- * A run cut short (fewer points than the header says, the last plot of
- * the file) is imported as far as it got (info->truncated).  0 or -1. */
+ * The store unit is the one Xyce's and VACASK's own stores have (1 fs; 1
+ * uHz for a frequency axis), finer only where the run does not fit it;
+ * a plot with no time or frequency (a DC sweep, an operating point) is
+ * stored by point (svcd_spice_opts.by_point).  A run cut short (the last
+ * plot of the file: fewer points than its header says, or part of a
+ * point) is imported as far as its last whole point (info->truncated).
+ * 0 or -1. */
 typedef struct svcd_spice_import_info {
     int plots;                 /* in the file */
     int plot;                  /* the one looked at (0: none) */
