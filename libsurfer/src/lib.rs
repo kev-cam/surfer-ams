@@ -55,6 +55,8 @@ pub mod state_file_io;
 pub mod state_util;
 pub mod statusbar;
 #[cfg(all(not(windows), not(target_arch = "wasm32")))]
+pub mod svcd_diff;
+#[cfg(all(not(windows), not(target_arch = "wasm32")))]
 pub mod svcd_live;
 pub mod system_state;
 #[cfg(test)]
@@ -1621,6 +1623,21 @@ impl SystemState {
                         self.live_session_on_load(&live);
                         self.load_svcd_body(source, header.path, shared_hierarchy);
                     }
+                    #[cfg(all(not(windows), not(target_arch = "wasm32")))]
+                    HeaderResult::SvcdPair(header) => {
+                        let svcd::PairHeader { hierarchy, sides } = *header;
+                        let shared_hierarchy = Arc::new(hierarchy);
+                        let new_waves =
+                            Box::new(WaveContainer::new_waveform(shared_hierarchy.clone()));
+                        self.on_waves_loaded(
+                            source.clone(),
+                            crate::WaveFormat::Svcd,
+                            new_waves,
+                            load_options,
+                        );
+                        self.svcd_diff_scope(sides.scope().to_string());
+                        self.load_svcd_pair_body(source, sides, shared_hierarchy);
+                    }
                     HeaderResult::Remote(hierarchy, file_format, server, file_index) => {
                         // register waveform as loaded (but with no variable info yet!)
                         let new_waves = Box::new(WaveContainer::new_remote_waveform(
@@ -1715,6 +1732,10 @@ impl SystemState {
                 // (a live session's view, waiting for the body)
                 #[cfg(all(not(windows), not(target_arch = "wasm32")))]
                 self.live_session_body_loaded();
+                // (two runs side by side: the first difference is gone to
+                // once their time table is here)
+                #[cfg(all(not(windows), not(target_arch = "wasm32")))]
+                self.svcd_diff_go_first();
             }
             Message::SignalsLoaded(start, res) => {
                 info!("Loaded {} variables in {:?}", res.len(), start.elapsed());
@@ -1967,6 +1988,37 @@ impl SystemState {
                         self.update(Message::ReloadWaveform(true))?;
                     }
                 }
+            }
+            // (Super-VCD stores are not read on wasm and Windows)
+            #[cfg_attr(
+                not(all(not(windows), not(target_arch = "wasm32"))),
+                allow(unused_variables)
+            )]
+            Message::SvcdDiffWith(args) => {
+                #[cfg(all(not(windows), not(target_arch = "wasm32")))]
+                self.svcd_diff_with(&args);
+            }
+            #[cfg(all(not(windows), not(target_arch = "wasm32")))]
+            Message::SvcdDiffDone(b, result) => self.svcd_diff_done(b, result),
+            #[cfg_attr(
+                not(all(not(windows), not(target_arch = "wasm32"))),
+                allow(unused_variables)
+            )]
+            Message::SvcdDiffGo(i) => {
+                #[cfg(all(not(windows), not(target_arch = "wasm32")))]
+                self.svcd_diff_go(i);
+            }
+            #[cfg_attr(
+                not(all(not(windows), not(target_arch = "wasm32"))),
+                allow(unused_variables)
+            )]
+            Message::SvcdDiffStep(forward) => {
+                #[cfg(all(not(windows), not(target_arch = "wasm32")))]
+                self.svcd_diff_step(forward);
+            }
+            Message::SvcdDiffClose => {
+                #[cfg(all(not(windows), not(target_arch = "wasm32")))]
+                self.svcd_diff_close();
             }
             #[cfg(all(not(windows), not(target_arch = "wasm32")))]
             Message::SvcdUpdated(None) => self.update(Message::ReloadWaveform(true))?,

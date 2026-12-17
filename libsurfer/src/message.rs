@@ -263,6 +263,20 @@ pub enum Message {
     #[cfg(all(not(windows), not(target_arch = "wasm32")))]
     #[serde(skip)]
     SvcdUpdated(Option<svcd::Snapshot>),
+    /// `diff_with B [GLOB...] [OPTIONS]`: the Super-VCD store on screen
+    /// (run A) with store B, B's scopes under the scope `B`, and where the
+    /// runs differ in a pane (`svcd diff A B`'s options)
+    SvcdDiffWith(String),
+    /// The comparison of A with B (the path given) has been made
+    #[cfg(all(not(windows), not(target_arch = "wasm32")))]
+    #[serde(skip)]
+    SvcdDiffDone(camino::Utf8PathBuf, Result<svcd::Diff, String>),
+    /// Go to difference N of the comparison (from 0, in the pane's order)
+    SvcdDiffGo(usize),
+    /// Go to the next (true) or previous difference
+    SvcdDiffStep(bool),
+    /// End the comparison: run A alone again
+    SvcdDiffClose,
     /// Close the '`reload_waveform`' dialog.
     /// The `reload_file` boolean is the return value of the dialog.
     /// If `do_not_show_again` is true, the `reload_file` setting will be persisted.

@@ -190,7 +190,19 @@ pub(crate) fn variable_analog_draw_commands(
     builder.unit = wave_container
         .physical_unit(&displayed_variable.variable_ref)
         .filter(|unit| !unit.trim().is_empty());
-    let analog_commands = builder.build();
+    let mut analog_commands = builder.build();
+    // (the other run's line in this row, when two runs are compared)
+    if let AnalogDrawingCommands::Ready { compare, .. } = &mut analog_commands {
+        *compare = compare_commands(
+            displayed_variable,
+            waves,
+            viewport,
+            range,
+            view_width,
+            render_mode.settings,
+        )
+        .map(Box::new);
+    }
 
     let mut local_commands = HashMap::new();
     local_commands.insert(vec![], DrawingCommands::Analog(analog_commands));
@@ -211,6 +223,40 @@ pub(crate) fn variable_analog_draw_commands(
         local_commands,
         local_msgs,
     })
+}
+
+/// The line of the row this one is compared with (`diff_with`: the same
+/// signal of the other run), from that row's cache, if it has one ready:
+/// drawn over the same viewport, with this row's settings
+fn compare_commands(
+    displayed_variable: &DisplayedVariable,
+    waves: &WaveData,
+    viewport: &Viewport,
+    range: &TimeRange,
+    view_width: f32,
+    settings: AnalogSettings,
+) -> Option<AnalogDrawingCommands> {
+    let other = displayed_variable.compare_with?;
+    let crate::displayed_item::DisplayedItem::Variable(v) = waves.displayed_items.get(&other)?
+    else {
+        return None;
+    };
+    let entry = v.analog.as_ref()?.cache.as_ref()?;
+    if entry.generation != waves.cache_generation {
+        return None;
+    }
+    let cache = entry.get()?;
+    let mut builder = CommandBuilder::new(cache, viewport, range, view_width, settings, None);
+    if entry.signal_generation != waves.signal_generation
+        || waves
+            .inner
+            .as_waves()
+            .is_some_and(crate::wave_container::WaveContainer::signals_behind_time_table)
+    {
+        builder.end_cap = Some(cache.max_timestamp);
+    }
+    let built = builder.build();
+    matches!(built, AnalogDrawingCommands::Ready { .. }).then_some(built)
 }
 
 /// Render analog waveform from pre-computed commands.
@@ -238,20 +284,65 @@ pub fn draw_analog(
         max_valid_pixel,
         analog_settings,
         unit,
+        compare,
     } = analog_commands
     else {
         draw_building_indicator(offset, height_scaling_factor, ctx);
         return;
     };
 
+    // (with the other run's line: one scale for both)
+    let other = match compare.as_deref() {
+        Some(AnalogDrawingCommands::Ready {
+            viewport_min,
+            viewport_max,
+            global_min,
+            global_max,
+            values,
+            min_valid_pixel,
+            max_valid_pixel,
+            ..
+        }) => Some((
+            (*viewport_min, *viewport_max, *global_min, *global_max),
+            values,
+            (*min_valid_pixel, *max_valid_pixel),
+        )),
+        _ => None,
+    };
+    let both = |a: f64, b: Option<f64>, f: fn(f64, f64) -> f64| b.map_or(a, |b| f(a, b));
     let (min_val, max_val) = select_value_range(
-        *viewport_min,
-        *viewport_max,
-        *global_min,
-        *global_max,
+        both(*viewport_min, other.map(|o| o.0.0), f64::min),
+        both(*viewport_max, other.map(|o| o.0.1), f64::max),
+        both(*global_min, other.map(|o| o.0.2), f64::min),
+        both(*global_max, other.map(|o| o.0.3), f64::max),
         *type_limits,
         analog_settings,
     );
+
+    if let Some((_, values, (lo_px, hi_px))) = other {
+        let faint = ctx.theme.foreground.gamma_multiply(0.45);
+        let other_ctx = RenderContext::new(
+            faint,
+            min_val,
+            max_val,
+            lo_px,
+            hi_px,
+            offset,
+            height_scaling_factor,
+            None,
+            ctx,
+        );
+        match analog_settings.render_style {
+            crate::displayed_item::AnalogRenderStyle::Step => {
+                let mut strategy = StepStrategy::default();
+                render_with_strategy(values, &other_ctx, &mut strategy, ctx);
+            }
+            crate::displayed_item::AnalogRenderStyle::Interpolated => {
+                let mut strategy = InterpolatedStrategy::default();
+                render_with_strategy(values, &other_ctx, &mut strategy, ctx);
+            }
+        }
+    }
 
     let render_ctx = RenderContext::new(
         color,
@@ -837,6 +928,7 @@ impl<'a> CommandBuilder<'a> {
             max_valid_pixel: self.max_valid_pixel,
             analog_settings: self.analog_settings,
             unit: self.unit,
+            compare: None,
         }
     }
 
@@ -899,6 +991,7 @@ impl<'a> CommandBuilder<'a> {
             max_valid_pixel: self.max_valid_pixel,
             analog_settings: self.analog_settings,
             unit: self.unit,
+            compare: None,
         }
     }
 }

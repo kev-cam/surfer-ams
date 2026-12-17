@@ -92,6 +92,10 @@ pub enum AnalogDrawingCommands {
         /// The physical unit of the signal ("V", "A", ...), if the waveform
         /// has one for it: the labels of the scale end with it
         unit: Option<String>,
+        /// The line of the same signal of the other run, when two runs are
+        /// shown side by side (`diff_with`): drawn under this one, faintly,
+        /// on one scale with it
+        compare: Option<Box<AnalogDrawingCommands>>,
     },
 }
 #[derive(Clone, PartialEq, Debug)]

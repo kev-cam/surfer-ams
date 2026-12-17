@@ -247,6 +247,12 @@ pub struct DisplayedVariable {
     /// it is not saved: a row of a saved state is what the state says.
     #[serde(skip)]
     pub analog_default_pending: bool,
+    /// The row of the same signal of the other run when two runs are
+    /// shown side by side (`diff_with`): an analog row draws that row's
+    /// line too, faintly, on the same scale.  Not saved: a comparison is
+    /// made again.
+    #[serde(skip)]
+    pub compare_with: Option<DisplayedItemRef>,
 }
 
 impl DisplayedVariable {
@@ -415,6 +421,7 @@ impl DisplayedPlaceholder {
             unfolded_fields: AHashSet::new(),
             // (a row that was there before: it keeps what it was)
             analog_default_pending: false,
+            compare_with: None,
         }
     }
 

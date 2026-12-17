@@ -641,6 +641,7 @@ impl WaveData {
                 // (decided when the signal's data is in: see
                 // `apply_analog_defaults`)
                 analog_default_pending: true,
+                compare_with: None,
             });
 
             indices.push(self.insert_item(new_variable, Some(target_position), true));

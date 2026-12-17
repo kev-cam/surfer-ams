@@ -307,6 +307,42 @@ impl SystemState {
             error!("Waveform file is missing: {filename}");
             return Ok(());
         }
+        // (the comparison of another file ends)
+        #[cfg(all(not(windows), not(target_arch = "wasm32")))]
+        let partner = self.svcd_diff_partner(&filename);
+        #[cfg(all(not(windows), not(target_arch = "wasm32")))]
+        if svcd::is_store(filename.as_std_path())
+            && let Some(b) = partner
+        {
+            // (with the store it is compared with: `diff_with`)
+            perform_work(move || {
+                match svcd::Pair::header(
+                    filename.as_std_path(),
+                    b.as_std_path(),
+                    &WELLEN_SURFER_DEFAULT_OPTIONS,
+                ) {
+                    Ok(header) => checked_send(
+                        &sender,
+                        Message::WaveHeaderLoaded(
+                            start,
+                            source,
+                            load_options,
+                            HeaderResult::SvcdPair(Box::new(header)),
+                        ),
+                    ),
+                    Err(e) => {
+                        // (A alone again)
+                        error!("Failed to open {source} with {b}: {e}");
+                        checked_send(&sender, Message::StopProgressTracker);
+                        checked_send(&sender, Message::SvcdDiffClose);
+                    }
+                }
+            });
+            self.progress_tracker = Some(LoadProgress::new(LoadProgressStatus::ReadingHeader(
+                source_copy,
+            )));
+            return Ok(());
+        }
         #[cfg(all(not(windows), not(target_arch = "wasm32")))]
         if svcd::is_store(filename.as_std_path()) {
             perform_work(move || {
@@ -789,6 +825,39 @@ impl SystemState {
                     );
                 }
                 Err(e) => error!("Failed to read the Super-VCD store {source}: {e}"),
+            }
+        });
+    }
+
+    /// The body of two Super-VCD stores shown as one (`diff_with`): both
+    /// opened, one time table, off the UI thread
+    #[cfg(all(not(windows), not(target_arch = "wasm32")))]
+    pub fn load_svcd_pair_body(
+        &mut self,
+        source: WaveSource,
+        sides: svcd::PairSides,
+        hierarchy: Arc<wellen::Hierarchy>,
+    ) {
+        let start = web_time::Instant::now();
+        let sender = self.channels.msg_sender.clone();
+        self.progress_tracker = Some(LoadProgress::new(LoadProgressStatus::ReadingBody(
+            source.clone(),
+            0,
+            Arc::new(AtomicU64::new(0)),
+        )));
+        perform_work(move || match svcd::Pair::open(sides, hierarchy) {
+            Ok(pair) => {
+                info!("{pair:?}");
+                checked_send(
+                    &sender,
+                    Message::WaveBodyLoaded(start, source, BodyResult::SvcdPair(Arc::new(pair))),
+                );
+            }
+            Err(e) => {
+                // (A alone again)
+                error!("Failed to read {source} with the store it is compared with: {e}");
+                checked_send(&sender, Message::StopProgressTracker);
+                checked_send(&sender, Message::SvcdDiffClose);
             }
         });
     }

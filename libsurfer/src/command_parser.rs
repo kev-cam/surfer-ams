@@ -465,6 +465,14 @@ pub(crate) fn get_parser(state: &SystemState) -> Command<Message> {
     }
     #[cfg(all(not(windows), not(target_arch = "wasm32")))]
     commands.extend(["restore_live_session", "forget_live_session"]);
+    // two runs side by side (a Super-VCD store on screen)
+    #[cfg(all(not(windows), not(target_arch = "wasm32")))]
+    if state.user.waves.is_some() {
+        commands.push("diff_with");
+        if state.svcd_diff.is_some() {
+            commands.extend(["diff_next", "diff_previous", "diff_go", "diff_close"]);
+        }
+    }
     if !surver_file_names.is_empty() {
         commands.push("surver_select_file");
         commands.push("surver_switch_file");
@@ -1495,6 +1503,26 @@ pub(crate) fn get_parser(state: &SystemState) -> Command<Message> {
                     Some(Command::Terminal(Message::RunSimulationToCursor))
                 }
                 "hold_simulation" => Some(Command::Terminal(Message::HoldSimulation)),
+                // B [GLOB...] [OPTIONS]: the store on screen with B
+                "diff_with" => single_word(
+                    vec![],
+                    Box::new(|rest| {
+                        let rest = rest.trim();
+                        (!rest.is_empty())
+                            .then(|| Command::Terminal(Message::SvcdDiffWith(rest.to_string())))
+                    }),
+                ),
+                "diff_next" => Some(Command::Terminal(Message::SvcdDiffStep(true))),
+                "diff_previous" => Some(Command::Terminal(Message::SvcdDiffStep(false))),
+                "diff_close" => Some(Command::Terminal(Message::SvcdDiffClose)),
+                // N: the difference N of the pane, from 1
+                "diff_go" => single_word(
+                    vec![],
+                    Box::new(|word| {
+                        let n: usize = word.trim().parse().ok()?;
+                        Some(Command::Terminal(Message::SvcdDiffGo(n.checked_sub(1)?)))
+                    }),
+                ),
                 "restore_live_session" => Some(Command::Terminal(Message::RestoreLiveSession)),
                 "forget_live_session" => Some(Command::Terminal(Message::ForgetLiveSession)),
                 "stop_simulation" => Some(Command::Terminal(Message::StopSimulation)),

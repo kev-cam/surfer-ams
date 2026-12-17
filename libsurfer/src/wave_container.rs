@@ -1184,6 +1184,17 @@ impl WaveContainer {
         }
     }
 
+    /// A time of two Super-VCD stores shown as one (`diff_with`), in ticks
+    /// of their time table; None when no pair is shown
+    #[cfg(all(not(windows), not(target_arch = "wasm32")))]
+    #[must_use]
+    pub fn svcd_pair_ticks(&self, t: svcd::Time) -> Option<u64> {
+        match self {
+            WaveContainer::Wellen(f) => f.svcd_pair_ticks(t),
+            _ => None,
+        }
+    }
+
     /// Whether the live run writing the store on screen records `var`
     /// (None: no such run, a writer that cannot select, or a variable it
     /// does not have)

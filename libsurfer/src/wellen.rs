@@ -69,6 +69,12 @@ pub struct WellenContainer {
     #[cfg(all(not(windows), not(target_arch = "wasm32")))]
     #[debug(skip)]
     svcd_map: Option<svcd::Snapshot>,
+    /// Two stores shown as one (`diff_with`): for the units of their
+    /// signals and the ticks of their times (`source` is away while
+    /// signals load)
+    #[cfg(all(not(windows), not(target_arch = "wasm32")))]
+    #[debug(skip)]
+    svcd_pair: Option<Arc<svcd::Pair>>,
     /// What a followed store has gained, for the signals loaded: to go out
     /// with the next load (see [`SvcdAppend`])
     #[cfg(all(not(windows), not(target_arch = "wasm32")))]
@@ -164,6 +170,9 @@ pub enum HeaderResult {
     /// The hierarchy of a Super-VCD store (libsvcd).
     #[cfg(all(not(windows), not(target_arch = "wasm32")))]
     Svcd(Box<svcd::Header>),
+    /// The hierarchy of two Super-VCD stores shown as one (`diff_with`)
+    #[cfg(all(not(windows), not(target_arch = "wasm32")))]
+    SvcdPair(Box<svcd::PairHeader>),
 }
 
 /// Where a local waveform's signals come from.
@@ -174,6 +183,9 @@ pub enum Source {
     /// segments when they are asked for
     #[cfg(all(not(windows), not(target_arch = "wasm32")))]
     Svcd(svcd::Snapshot),
+    /// Two stores as one (`diff_with`), as far as each had got
+    #[cfg(all(not(windows), not(target_arch = "wasm32")))]
+    SvcdPair(Arc<svcd::Pair>),
 }
 
 impl Source {
@@ -190,6 +202,11 @@ impl Source {
                 tracing::error!("{e}");
                 Vec::new()
             }),
+            #[cfg(all(not(windows), not(target_arch = "wasm32")))]
+            Source::SvcdPair(pair) => pair.load_signals(ids).unwrap_or_else(|e| {
+                tracing::error!("{e}");
+                Vec::new()
+            }),
         }
     }
 }
@@ -200,6 +217,9 @@ pub enum BodyResult {
     /// A Super-VCD store: its time table now, signals on demand.
     #[cfg(all(not(windows), not(target_arch = "wasm32")))]
     Svcd(svcd::Snapshot),
+    /// Two stores as one (`diff_with`)
+    #[cfg(all(not(windows), not(target_arch = "wasm32")))]
+    SvcdPair(Arc<svcd::Pair>),
     /// Result of querying a remote surfer server (which has used wellen).
     Remote(Vec<wellen::Time>, String),
 }
@@ -357,6 +377,8 @@ impl WellenContainer {
             #[cfg(all(not(windows), not(target_arch = "wasm32")))]
             svcd_map: None,
             #[cfg(all(not(windows), not(target_arch = "wasm32")))]
+            svcd_pair: None,
+            #[cfg(all(not(windows), not(target_arch = "wasm32")))]
             svcd_append: None,
             #[cfg(test)]
             svcd_appends: 0,
@@ -388,6 +410,15 @@ impl WellenContainer {
                 self.time_table = Arc::new(snap.time_table());
                 self.svcd_map = Some(snap.clone());
                 self.source = Some(Source::Svcd(snap));
+            }
+            #[cfg(all(not(windows), not(target_arch = "wasm32")))]
+            BodyResult::SvcdPair(pair) => {
+                self.svcd_view = Some(pair.view_timescale());
+                self.svcd_view_exp = Some(pair.view_exp());
+                self.svcd_view_exact = pair.view_exact();
+                self.time_table = Arc::new(pair.time_table());
+                self.svcd_pair = Some(pair.clone());
+                self.source = Some(Source::SvcdPair(pair));
             }
             BodyResult::Remote(time_table, server) => {
                 if let Some(old) = &self.server {
@@ -571,8 +602,12 @@ impl WellenContainer {
     pub fn physical_unit(&self, var: &VariableRef) -> Option<String> {
         #[cfg(all(not(windows), not(target_arch = "wasm32")))]
         {
+            let signal = self.signal_ref(var).ok()?;
+            if let Some(pair) = &self.svcd_pair {
+                return pair.unit_of_signal(signal);
+            }
             let snap = self.svcd_map.as_ref()?;
-            snap.unit_of_signal(self.signal_ref(var).ok()?)
+            snap.unit_of_signal(signal)
         }
         #[cfg(not(all(not(windows), not(target_arch = "wasm32"))))]
         {
@@ -658,6 +693,14 @@ impl WellenContainer {
             }
             _ => ticks.to_u64(),
         }
+    }
+
+    /// A time of two stores shown as one (`diff_with`), in ticks of their
+    /// time table; None when no pair is shown
+    #[cfg(all(not(windows), not(target_arch = "wasm32")))]
+    pub(crate) fn svcd_pair_ticks(&self, t: svcd::Time) -> Option<u64> {
+        let pair = self.svcd_pair.as_ref()?;
+        Some(pair.to_view(t)).filter(|t| *t != u64::MAX)
     }
 
     /// The time the store shown has reached, in ticks of the time table

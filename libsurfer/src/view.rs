@@ -322,6 +322,8 @@ impl SystemState {
         }
 
         self.add_spectrum_panel(ui, &mut msgs);
+        #[cfg(all(not(windows), not(target_arch = "wasm32")))]
+        self.add_svcd_diff_panel(ui, &mut msgs);
 
         if self.show_hierarchy() {
             Panel::left("variable select left panel")

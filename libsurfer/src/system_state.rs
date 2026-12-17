@@ -144,6 +144,10 @@ pub struct SystemState {
     /// What the spectrum pane keeps between frames (its settings are
     /// `UserState::spectrum`)
     pub(crate) spectrum_view: crate::spectrum::SpectrumView,
+    /// The comparison of the Super-VCD store on screen with another
+    /// (`diff_with`), if there is one
+    #[cfg(all(not(windows), not(target_arch = "wasm32")))]
+    pub(crate) svcd_diff: Option<crate::svcd_diff::DiffView>,
     // Benchmarking stuff
     /// Invalidate draw commands every frame to make performance comparison easier
     pub(crate) continuous_redraw: bool,
@@ -247,6 +251,8 @@ impl SystemState {
             frame_buffer_pixel_cache: None,
             memory_viewer: MemoryViewerState::default(),
             spectrum_view: crate::spectrum::SpectrumView::default(),
+            #[cfg(all(not(windows), not(target_arch = "wasm32")))]
+            svcd_diff: None,
             memory_viewer_cache: None,
             url_callback: None,
             continuous_redraw: false,
