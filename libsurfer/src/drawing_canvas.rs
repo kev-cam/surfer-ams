@@ -152,7 +152,7 @@ pub(crate) struct VariableDrawCommands {
     /// looks for data sampled while it is not stable (`pwl_views`).  A
     /// digital row in the clock format, or a real in the logic view named
     /// as a clock.
-    pub(crate) sample_edges: Vec<(f32, u64)>,
+    pub(crate) sample_edges: Vec<crate::pwl_views::SampleSpan>,
     pub(crate) display_id: DisplayedItemRef,
     pub(crate) local_commands: HashMap<Vec<String>, DrawingCommands>,
     pub(crate) local_msgs: Vec<Message>,
@@ -381,15 +381,28 @@ fn variable_digital_draw_commands(
                     .clone_from(&value);
 
                 if entry.drawing_type == DigitalDrawingType::Clock {
+                    let mut edge = None;
                     match value.as_ref().map(|result| result.value.as_str()) {
                         Some("1") if !is_last_timestep && !is_first_timestep => {
                             clock_edges.push(*pixel);
-                            if let Some(t) = change_time.to_u64() {
-                                sample_edges.push((*pixel, t));
-                            }
+                            edge = change_time.to_u64();
                         }
                         Some(_) => {}
                         None => {}
+                    }
+                    // (the times of the pixel: (the one before, its own])
+                    if !is_last_timestep
+                        && !is_first_timestep
+                        && let (Some(from), Some(to)) = (prev_time.to_u64(), time.to_u64())
+                        && (edge.is_some() || &change_time > prev_time)
+                    {
+                        sample_edges.push(crate::pwl_views::SampleSpan {
+                            px: *pixel,
+                            edge,
+                            from: from + 1,
+                            to,
+                            high: None,
+                        });
                     }
                 }
 
@@ -516,7 +529,7 @@ impl SystemState {
             .collect::<Vec<_>>();
 
         let mut clock_variable_count = 0usize;
-        // (the clock edges a stat-sim row looks at, with the clock's scope)
+        // (the clock pixels a stat-sim row looks at, with the clock)
         let mut sample_edges = vec![];
         for VariableDrawCommands {
             draw_clock_edges,
@@ -534,7 +547,7 @@ impl SystemState {
                 sample_edges.extend(
                     new_sample_edges
                         .into_iter()
-                        .map(|(px, t)| (px, t, v.variable_ref.path.clone())),
+                        .map(|span| (span, v.variable_ref.clone())),
                 );
             }
             for (field, val) in local_commands {

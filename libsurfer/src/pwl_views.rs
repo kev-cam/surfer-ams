@@ -15,7 +15,9 @@
 //!   at the edge.  The edges are the rising ones of the clocks on screen: a
 //!   digital row in the clock format, or a real in the logic view named as a
 //!   clock ([`is_clock_name`]), where its line rises through the high
-//!   threshold.  Each is looked at at its own time, not its pixel's.
+//!   threshold.  Each is looked at at its own time, not its pixel's; where
+//!   a pixel holds more than one edge (zoomed out), the record's changes in
+//!   it are looked at too, so a step at an edge is marked at any zoom.
 
 use std::collections::HashMap;
 
@@ -33,7 +35,6 @@ use crate::drawing_canvas::{
 };
 use crate::message::Message;
 use crate::view::DrawingContext;
-use crate::wave_container::ScopeRef;
 use crate::wave_container::{VariableRef, WaveContainer};
 use crate::wave_data::WaveData;
 
@@ -188,8 +189,10 @@ pub fn is_clock_name(variable: &VariableRef) -> bool {
         let s = s.to_lowercase();
         s.contains("clk") || s.contains("clock")
     };
-    if STATSIM_FIELDS.contains(&variable.name.to_lowercase().as_str()) {
-        variable.path.strs.last().is_some_and(|s| clockish(s))
+    let field = variable.name.to_lowercase();
+    if STATSIM_FIELDS.contains(&field.as_str()) {
+        // (p1 rises with the clock; p0 and px do not)
+        field == "p1" && variable.path.strs.last().is_some_and(|s| clockish(s))
     } else {
         clockish(&variable.name)
     }
@@ -231,23 +234,29 @@ pub(crate) fn logic_draw_commands(
     let thresholds = logic_thresholds(settings, cache);
     let end_px = view_width.floor().max(0.0) + 1.0;
     let changes = logic_changes(cache, thresholds, &time_at, end_px, last_time);
-    // (a rise to 1 that is not a glitch, before the closing change)
+    // (every pixel in which the line changes, before the closing change;
+    // its edge: a rise to 1 that is not a glitch)
     let mut sample_edges = vec![];
     if clock {
         for pair in changes.windows(2) {
             let (before, change) = (pair[0], pair[1]);
-            if change.value == Logic::High
-                && before.value != Logic::High
-                && !change.glitch
-                && change.px < end_px
-            {
-                let t0 = time_at(f64::from(change.px));
-                let t1 = time_at(f64::from(change.px) + 1.0)
-                    .saturating_sub(1)
-                    .max(t0)
-                    .min(last_time);
-                sample_edges.push((change.px, rise_time(cache, thresholds.1, t0, t1)));
+            if change.px >= end_px {
+                continue;
             }
+            let t0 = time_at(f64::from(change.px));
+            let t1 = time_at(f64::from(change.px) + 1.0)
+                .saturating_sub(1)
+                .max(t0)
+                .min(last_time);
+            let rises =
+                change.value == Logic::High && before.value != Logic::High && !change.glitch;
+            sample_edges.push(SampleSpan {
+                px: change.px,
+                edge: rises.then(|| rise_time(cache, thresholds.1, t0, t1)),
+                from: t0,
+                to: t1,
+                high: Some(thresholds.1),
+            });
         }
     }
     let mut commands = DigitalDrawingCommands {
@@ -410,9 +419,10 @@ pub struct StatSimDrawingCommands {
 }
 
 /// Whether the record of `fields` is not stable at `t`: one of them on a
-/// ramp there (the event in force has a slope), changing at `t` itself (a
-/// step at the clock edge: what it samples is the old value or the new),
-/// or px not 0
+/// ramp that began before `t` (a ramp that begins at `t` has its old level
+/// there: a flop's output, scheduled at the edge that samples it), changing
+/// at `t` itself (a step at the clock edge: what it samples is the old
+/// value or the new), or px not 0
 #[must_use]
 pub fn statsim_hazard_at(waves: &WaveContainer, fields: &[VariableRef; 3], t: u64) -> bool {
     let at = BigUint::from(t);
@@ -420,7 +430,10 @@ pub fn statsim_hazard_at(waves: &WaveContainer, fields: &[VariableRef; 3], t: u6
         let Ok(Some(q)) = waves.query_variable(f, &at) else {
             return false;
         };
-        let ramping = q.ramp.as_ref().is_some_and(|(_, slope, _)| *slope != 0.0);
+        let ramping = q
+            .ramp
+            .as_ref()
+            .is_some_and(|(_, slope, began)| *slope != 0.0 && *began < at);
         let value = |q: &crate::wave_container::QueryResult| {
             q.current.as_ref().and_then(|(_, v)| real_of(v))
         };
@@ -443,19 +456,107 @@ pub fn statsim_hazard_at(waves: &WaveContainer, fields: &[VariableRef; 3], t: u6
     })
 }
 
-/// Marks in every stat-sim row of `commands` the clock edges (pixel, time,
-/// the scope of the clock) at which its record is not stable.  The edges of
-/// a record's own fields are not looked at in its row (a clock that is
+/// A pixel of a clock row that a stat-sim row looks at: the pixel, the
+/// rising edge in it (if one is drawn there), the times it covers and, for
+/// a real in the logic view, the high threshold (none: a digital clock,
+/// high when its value is 1)
+#[derive(Clone, Debug, PartialEq)]
+pub struct SampleSpan {
+    pub px: f32,
+    pub edge: Option<u64>,
+    pub from: u64,
+    pub to: u64,
+    pub high: Option<f64>,
+}
+
+/// The changes of one field looked at in one pixel (zoomed out): beyond
+/// them a pixel's other edges are not looked at (its edge is)
+const SPAN_CHANGES: usize = 16;
+
+/// Whether `clock` rises at exactly `t`: a digital clock from 0 to 1, a
+/// real through `high`
+fn clock_rises_at(waves: &WaveContainer, clock: &VariableRef, high: Option<f64>, t: u64) -> bool {
+    if t == 0 {
+        return false;
+    }
+    let at = |t: u64| {
+        waves
+            .query_variable(clock, &BigUint::from(t))
+            .ok()
+            .flatten()
+            .and_then(|q| q.current)
+    };
+    let (Some(now), Some(before)) = (at(t), at(t - 1)) else {
+        return false;
+    };
+    match high {
+        Some(hi) => {
+            real_of(&now.1).is_some_and(|v| v >= hi) && real_of(&before.1).is_some_and(|v| v < hi)
+        }
+        None => {
+            let bit = |v: &VariableValue| match v {
+                VariableValue::BigUint(b) => {
+                    (*b <= BigUint::from(1u8)).then(|| *b == BigUint::from(1u8))
+                }
+                VariableValue::String(s) => match s.as_str() {
+                    "1" => Some(true),
+                    "0" => Some(false),
+                    _ => None,
+                },
+            };
+            now.0 == BigUint::from(t) && bit(&now.1) == Some(true) && bit(&before.1) == Some(false)
+        }
+    }
+}
+
+/// Whether, in a pixel that holds more than its edge, a field of the record
+/// changes at a rising edge of `clock` at which the record is not stable
+fn hazard_in_span(
+    waves: &WaveContainer,
+    fields: &[VariableRef; 3],
+    clock: &VariableRef,
+    span: &SampleSpan,
+) -> bool {
+    fields.iter().any(|f| {
+        let mut t = span.from;
+        let mut seen = 0;
+        while t <= span.to && seen < SPAN_CHANGES {
+            let Ok(Some(q)) = waves.query_variable(f, &BigUint::from(t)) else {
+                return false;
+            };
+            if q.current
+                .as_ref()
+                .is_some_and(|(c, _)| *c == BigUint::from(t))
+            {
+                seen += 1;
+                if Some(t) != span.edge
+                    && clock_rises_at(waves, clock, span.high, t)
+                    && statsim_hazard_at(waves, fields, t)
+                {
+                    return true;
+                }
+            }
+            match q.next.and_then(|n| n.to_u64()) {
+                Some(n) if n > t => t = n,
+                _ => break,
+            }
+        }
+        false
+    })
+}
+
+/// Marks in every stat-sim row of `commands` the clock edges (a pixel of a
+/// clock row, and the clock) at which its record is not stable.  The edges
+/// of a record's own fields are not looked at in its row (a clock that is
 /// itself a stat-sim record ramps at every edge of its own).
 pub(crate) fn mark_hazard_edges(
     waves: &WaveContainer,
     commands: &mut HashMap<DisplayedFieldRef, DrawingCommands>,
-    mut edges: Vec<(f32, u64, ScopeRef)>,
+    spans: Vec<(SampleSpan, VariableRef)>,
 ) {
-    if edges.is_empty() {
+    if spans.is_empty() {
         return;
     }
-    edges.sort_by(|a, b| a.1.cmp(&b.1).then(a.0.total_cmp(&b.0)));
     for command in commands.values_mut() {
         let DrawingCommands::StatSim(row) = command else {
             continue;
@@ -464,12 +565,17 @@ pub(crate) fn mark_hazard_edges(
             continue;
         }
         let record = &row.fields[0].path;
-        let mut marked: Vec<f32> = edges
+        let mut marked: Vec<f32> = spans
             .iter()
-            .filter(|(_, _, clock)| clock != record)
-            .filter(|(_, t, _)| statsim_hazard_at(waves, &row.fields, *t))
-            .map(|(px, _, _)| *px)
+            .filter(|(_, clock)| clock.path != *record)
+            .filter(|(span, clock)| {
+                span.edge
+                    .is_some_and(|t| statsim_hazard_at(waves, &row.fields, t))
+                    || (span.to > span.from && hazard_in_span(waves, &row.fields, clock, span))
+            })
+            .map(|(span, _)| span.px)
             .collect();
+        marked.sort_by(f32::total_cmp);
         marked.dedup();
         row.hazard_edges = marked;
     }
