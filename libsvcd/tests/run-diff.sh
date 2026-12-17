@@ -103,7 +103,7 @@ out=$(cd "$W" && "$svcd" diff base dut --map top=dut 2>&1 | head -n 1)
 # --all: the first divergence of every signal, in time order
 out=$(cd "$W" && "$svcd" diff base drift2 --all 2>&1)
 if [ "$out" = "$(printf '%s\n' '~300.001ns  top.v  A=0.0001  B=0.000101' '307ns  top.cnt  A=b00001111  B=b01100011' \
-                 "open: surfer base -C 'variable_add top.v; cursor_set 300.001ns'")" ]; then
+                 "open: surfer base -C 'diff_with drift2'")" ]; then
     ok "--all"
 else
     bad "--all: $out"
@@ -117,8 +117,16 @@ out=$(cd "$W" && "$svcd" diff base.1 spikejump.1 --all --min-span 20ns 2>&1 | gr
 
 # Surfer is told where to look
 out=$(cd "$W" && "$svcd" diff base edge 2>&1 | tail -n 1)
-[ "$out" = "open: surfer base -C 'variable_add top.clk; cursor_set 500ns'" ] && ok "the Surfer command" ||
+[ "$out" = "open: surfer base -C 'diff_with edge'" ] && ok "the Surfer command" ||
     bad "the Surfer command: $out"
+# ... with the options (but -q, --all, --record), --map as given
+out=$(cd "$W" && "$svcd" diff base dut --all --map top=dut 'v*' --ttol 1ps --record "$W/rec" 2>&1 | tail -n 1)
+[ "$out" = "open: surfer base -C 'diff_with dut --map top=dut v* --ttol 1ps'" ] &&
+    ok "  ... with the options" || bad "the Surfer command with options: $out"
+# ... and the old one where diff_with cannot be given what was
+out=$(cd "$W" && "$svcd" diff base edge 'top.c lk' top.clk 2>&1 | tail -n 1)
+[ "$out" = "open: surfer base -C 'variable_add top.clk; cursor_set 500ns'" ] &&
+    ok "  ... a word with a space: variable_add" || bad "the Surfer command, a space: $out"
 
 # Trouble: exit 2
 (cd "$W" && "$svcd" diff base nowhere >/dev/null 2>&1); [ $? = 2 ] && ok "a store that is not there: exit 2" || bad "a missing store"

@@ -34,10 +34,17 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 pub mod ctl;
+mod diff;
+mod pair;
 mod time;
 #[cfg(any(test, feature = "testing"))]
 pub use ctl::testing;
 pub use ctl::{Cause, Control, Reach, RunState, Status, control};
+pub use diff::{
+    Diff, DiffHit, DiffOptions, DiffWhat, diff, format_axis, glob_matches, parse_axis,
+    store_axis_unit,
+};
+pub use pair::{Pair, PairHeader, PairSides};
 pub use time::Time;
 
 use wellen::{

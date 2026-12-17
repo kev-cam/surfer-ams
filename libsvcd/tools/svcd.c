@@ -1849,7 +1849,19 @@ typedef struct diff_out {
     int quiet;
     char first_path[512], first_time[64];
     int have_first;
+    char with[2048]; /* B and the options for Surfer's diff_with */
 } diff_out;
+
+/* Adds ' ARG' to Surfer's diff_with (false: no room, or a word Surfer
+ * cannot be given: its commands are split at spaces, and the command is
+ * printed in single quotes) */
+static int diff_with_add(diff_out *d, const char *arg)
+{
+    size_t n = strlen(d->with);
+    if (!*arg || strpbrk(arg, " \t\n'") || n + 1 + strlen(arg) + 1 > sizeof d->with) return 0;
+    snprintf(d->with + n, sizeof d->with - n, "%s%s", n ? " " : "", arg);
+    return 1;
+}
 
 static void diff_hit(void *user, const svcd_diff_hit *h)
 {
@@ -1942,6 +1954,7 @@ static int diff_main(int argc, char **argv)
     if (argc < 4) return diff_usage();
     d.a = argv[2];
     d.b = argv[3];
+    int with_ok = diff_with_add(&d, d.b);
     if (!(g.v = (char **)calloc((size_t)argc, sizeof *g.v))) return 2;
     for (int i = 4; i < argc; ++i) {
         const char *a = argv[i];
@@ -1987,6 +2000,25 @@ static int diff_main(int argc, char **argv)
             return 2;
         }
     }
+    /* what Surfer is given: the options, but -q, --all and --record
+     * (Surfer finds every difference; it records nothing) */
+    for (int i = 4; i < argc && with_ok; ++i) {
+        const char *a = argv[i];
+        if (!strcmp(a, "-q") || !strcmp(a, "--all")) continue;
+        if (!strcmp(a, "--record")) {
+            ++i;
+            continue;
+        }
+        if (!strcmp(a, "--map")) {
+            char m[512];
+            snprintf(m, sizeof m, "%s=%s", o.map_a, o.map_b);
+            with_ok = diff_with_add(&d, a) && diff_with_add(&d, m);
+            ++i;
+            continue;
+        }
+        with_ok = diff_with_add(&d, a);
+    }
+    if (!with_ok) d.with[0] = 0;
     if (g.n) {
         o.want = diff_want;
         o.want_user = &g;
@@ -2029,7 +2061,10 @@ static int diff_main(int argc, char **argv)
             }
             printf("open: surfer %s -C 'spectrum_table_add %s; spectrum_column_add %s %.*s'\n",
                    d.a, d.a, d.a, (int)vl, v);
-        } else if (d.have_first)
+        } else if (d.have_first && d.with[0] && !strpbrk(d.a, " \t\n'"))
+            /* both runs, the differences in a pane, the cursor at the first */
+            printf("open: surfer %s -C 'diff_with %s'\n", d.a, d.with);
+        else if (d.have_first)
             printf("open: surfer %s -C 'variable_add %s; cursor_set %s'\n", d.a, d.first_path,
                    d.first_time);
         else if (!n)
