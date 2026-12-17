@@ -31,6 +31,7 @@ static int usage(void)
             "       svcd export-vcd STORE [-o FILE]  (-o needed for an nvc store)\n"
             "       svcd export-events STORE [-o FILE] [--reals] [--parts]  (lossless text, exact times)\n"
             "       svcd export-raw STORE [-o FILE]  (the SPICE3 raw file of a SPICE run's store)\n"
+            "       svcd import-raw RAW [-o STORE] [--plot N|all] [--scope NAME] [--list]  (another simulator's raw file as a store)\n"
             "       svcd eval STORE TIME [GLOB...] [--from-start]  (real variables at TIME, e.g. 15ns)\n"
             "       svcd diff A B [GLOB...] [options]  (where two runs first differ; svcd diff lists the options)\n"
             "       svcd reindex [--clear] [--image IMAGE] PATH...  (every store under the paths)\n"
@@ -1840,6 +1841,108 @@ done:
 }
 
 /*----------------------------------------------------------------------
+ * svcd import-raw RAW: another simulator's raw file as a store
+ * (svcd_spice_import).  Exit 0, 1: not imported, 2: usage.
+ */
+static int import_one(const char *raw, const char *out, int plot, const char *scope, int of)
+{
+    char err[512] = "";
+    struct stat sb;
+    if (lstat(out, &sb) == 0) {
+        fprintf(stderr, "svcd: import-raw: %s is there already (remove it, or -o another)\n", out);
+        return 1;
+    }
+    svcd_spice_import_info in;
+    if (svcd_spice_import(raw, out, plot, scope, &in, err, sizeof err) < 0) {
+        fprintf(stderr, "svcd: import-raw: %s\n", err);
+        return 1;
+    }
+    printf("%s: plot %d of %d of %s (%s, %s): %zu variable%s, %llu point%s, scope %s%s\n", out,
+           in.plot, in.plots, raw, in.plotname, in.dialect, in.nvars, in.nvars == 1 ? "" : "s",
+           in.points, in.points == 1 ? "" : "s", in.scope,
+           in.truncated ? " (cut short: fewer points than its header says)" : "");
+    if (of > 1 && plot == 1)
+        printf("(%d plots: svcd import-raw %s --list; --plot N or --plot all)\n", of, raw);
+    return 0;
+}
+
+static int import_main(int argc, char **argv)
+{
+    const char *raw = NULL, *out = NULL, *which = NULL, *scope = NULL;
+    int list = 0;
+    for (int i = 2; i < argc; ++i) {
+        if (!strcmp(argv[i], "-o") && i + 1 < argc) out = argv[++i];
+        else if (!strcmp(argv[i], "--plot") && i + 1 < argc) which = argv[++i];
+        else if (!strcmp(argv[i], "--list")) list = 1;
+        else if (!strcmp(argv[i], "--scope") && i + 1 < argc) scope = argv[++i];
+        else if (argv[i][0] == '-' || raw) return usage();
+        else raw = argv[i];
+    }
+    if (!raw) return usage();
+    char err[512] = "";
+    svcd_spice_import_info in;
+    if (svcd_spice_import(raw, NULL, 0, NULL, &in, err, sizeof err) < 0) {
+        fprintf(stderr, "svcd: import-raw: %s\n", err);
+        return 1;
+    }
+    const int plots = in.plots;
+    if (list) {
+        printf("%s: %s, %d plot%s\n", raw, in.dialect, plots, plots == 1 ? "" : "s");
+        for (int k = 1; k <= plots; ++k) {
+            if (svcd_spice_import(raw, NULL, k, NULL, &in, err, sizeof err) < 0) {
+                fprintf(stderr, "svcd: import-raw: %s\n", err);
+                return 1;
+            }
+            printf("  %d  %-8s %s: %zu variable%s, %llu point%s%s%s\n", k, in.scope, in.plotname,
+                   in.nvars, in.nvars == 1 ? "" : "s", in.points, in.points == 1 ? "" : "s",
+                   in.complex ? ", complex" : "", in.truncated ? " (cut short)" : "");
+        }
+        return 0;
+    }
+    /* where: -o, else the raw file's name, .raw made .svcd */
+    char base[4096];
+    snprintf(base, sizeof base, "%s", out ? out : raw);
+    size_t bl = strlen(base);
+    const char *drop = out ? ".svcd" : ".raw";
+    if (bl > strlen(drop) && !strcasecmp(base + bl - strlen(drop), drop)) base[bl - strlen(drop)] = 0;
+    if (scope && (!*scope || strpbrk(scope, ". \t"))) {
+        fprintf(stderr, "svcd: import-raw: --scope wants a name (no dots or spaces), not '%s'\n", scope);
+        return 2;
+    }
+    if (which && !strcmp(which, "all")) {
+        if (scope) {
+            fprintf(stderr, "svcd: import-raw: --scope is for one plot (--plot all names each its own)\n");
+            return 2;
+        }
+        int rc = 0;
+        for (int k = 1; k <= plots && !rc; ++k) {
+            if (svcd_spice_import(raw, NULL, k, NULL, &in, err, sizeof err) < 0) {
+                fprintf(stderr, "svcd: import-raw: %s\n", err);
+                return 1;
+            }
+            char path[4200];
+            snprintf(path, sizeof path, "%s.%s.svcd", base, in.scope);
+            rc = import_one(raw, path, k, NULL, 1);
+        }
+        return rc;
+    }
+    int plot = 1;
+    if (which) {
+        char *e;
+        long k = strtol(which, &e, 10);
+        if (*e || k < 1 || k > plots) {
+            fprintf(stderr, "svcd: import-raw: %s has %d plot%s, not a plot %s\n", raw, plots,
+                    plots == 1 ? "" : "s", which);
+            return 2;
+        }
+        plot = (int)k;
+    }
+    char path[4200];
+    snprintf(path, sizeof path, "%s.svcd", base);
+    return import_one(raw, out ? out : path, plot, scope, which ? 1 : plots);
+}
+
+/*----------------------------------------------------------------------
  * svcd diff A B: the first divergence (svcd_diff.h).  Exit 0: the runs
  * agree, 1: they differ, 2: trouble (as diff(1)).
  */
@@ -2229,6 +2332,7 @@ int main(int argc, char **argv)
         return 0;
     }
     if (argc >= 2 && !strcmp(argv[1], "diff")) return diff_main(argc, argv);
+    if (argc >= 2 && !strcmp(argv[1], "import-raw")) return import_main(argc, argv);
     if (argc >= 2 && !strcmp(argv[1], "repack")) return repack_main(argc, argv);
     if (argc >= 2 && is_image_cmd(argv[1])) return image_main(argv);
     if (argc >= 2 && is_ctl_cmd(argv[1])) return ctl_main(argc - 1, argv + 1);

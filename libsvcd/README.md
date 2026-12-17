@@ -203,6 +203,22 @@ The tool:
   replays segment by segment, each from the keyframe before it, as a
   viewer does (the text is the same).  Both take in the committed bytes of
   a segment a running writer still has open.
+- `svcd import-raw RAW [-o STORE] [--plot N|all] [--scope NAME] [--list]`
+  makes a store of another simulator's raw file, as Xyce and VACASK write
+  their runs themselves (`include/svcd_spice.h`, `svcd_spice_import`):
+  SPICE3 raw files, binary or text (ngspice, Xyce, VACASK, `svcd
+  export-raw`; ngspice's several plots in one file: `--list` them, `--plot
+  N` one, `--plot all` each to `STORE.SCOPE.svcd`), and LTspice's (UTF-16
+  header; float32 values with the time a double, `Flags: double`,
+  `fastaccess`; complex).  The store is `RAW` with `.svcd` for `.raw`; its
+  variables are in a scope named as ngspice names plots (`tran1`, `ac1`,
+  `op1`) unless `--scope` names it (`--scope tran`: as Xyce's own stores,
+  for `svcd diff` with one).  A run cut short is imported as far as the
+  file goes.  The header is kept, so `svcd export-raw` of the store gives
+  back a SPICE3 binary raw file: the same bytes for one that was one.
+
+      $ svcd import-raw rc.raw
+      rc.svcd: plot 1 of 1 of rc.raw (Transient Analysis, SPICE3 text): 4 variables, 664 points, scope tran1
 - `svcd eval STORE TIME [GLOB...] [--from-start]` prints the value of each
   real variable at TIME (`15ns`, `1.5us`, `250as`): `path bits value L`,
   `path bits value S count exp` (when its event began), or `path

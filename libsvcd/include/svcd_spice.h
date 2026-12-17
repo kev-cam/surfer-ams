@@ -129,6 +129,32 @@ int svcd_spice_fs_shared(void);
 int svcd_spice_link_raw(const char *dir, const char *raw, const char **how, char *err,
                         size_t errlen);
 
+/* The raw file of another simulator as a store: a SPICE3 raw file (binary
+ * or text, ngspice's of several plots too) or LTspice's (UTF-16 header,
+ * float32 values, fastaccess too), plot number `plot` (from 1) of it into
+ * the store dir, as svcd_spice_open writes them (the header kept, so svcd
+ * export-raw gives back a SPICE3 binary raw file of it).  The variables
+ * are in the scope `scope`, or (NULL) one named as ngspice names plots:
+ * tran1, ac1, op1, ... (Xyce's own stores have tran, ac, ...; VACASK's the
+ * raw file's name, tran1 for its tran1.raw).  dir
+ * NULL: nothing is written, info is filled (plot 0: about the file only).
+ * A run cut short (fewer points than the header says, the last plot of
+ * the file) is imported as far as it got (info->truncated).  0 or -1. */
+typedef struct svcd_spice_import_info {
+    int plots;                 /* in the file */
+    int plot;                  /* the one looked at (0: none) */
+    unsigned long long points; /* its points */
+    size_t nvars;              /* its variables, the axis one of them */
+    int complex;
+    int truncated;             /* fewer points than its header says */
+    char plotname[128];        /* "Transient Analysis" */
+    char scope[64];            /* "tran1" (or the scope given) */
+    const char *dialect;       /* "SPICE3 binary", "SPICE3 text", "LTspice binary", ... */
+} svcd_spice_import_info;
+
+int svcd_spice_import(const char *raw, const char *dir, int plot, const char *scope,
+                      svcd_spice_import_info *info, char *err, size_t errlen);
+
 #ifdef __cplusplus
 }
 #endif
