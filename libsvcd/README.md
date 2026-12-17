@@ -248,7 +248,15 @@ The tool:
   tolerance (the time is then marked `~`, rounded up to A's store unit):
 
       ~305ns  top.v  A=0.5  B=0.505
-      open: surfer A -C 'variable_add top.v; cursor_set 305ns'
+      open: surfer A -C 'diff_with B'
+
+  The `open:` line shows both runs in Surfer (its `diff_with B [GLOB...]
+  [options]`, with the options given here but `-q`, `--all` and
+  `--record`): one waveform, B's scopes under the scope `B`, every
+  difference in a pane under the waves, the cursor at the first, A's row
+  of the signal with B's after it (an analog row draws the other run's line
+  too, faintly); `diff_next`, `diff_previous`, `diff_go N`, `diff_close`.
+  Stores with r1 records cannot be shown together.
 
   `--abstol X --reltol X`: reals differ by more than `abstol + reltol *
   max(|a|, |b|)` (default: exactly).  `--ttol TIME`: a value the other run
