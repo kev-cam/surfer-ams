@@ -200,6 +200,12 @@ impl Signal {
         self.idx
     }
 
+    /// The signal as signal `idx` of another hierarchy (one that has it under another
+    /// number, such as one made of two waveforms)
+    pub fn set_signal_ref(&mut self, idx: SignalRef) {
+        self.idx = idx;
+    }
+
     pub(crate) fn signal_encoding(&self) -> SignalEncoding {
         self.data.signal_encoding()
     }
@@ -216,6 +222,35 @@ impl Signal {
 
     pub fn data(&self) -> &SignalChangeData {
         &self.data
+    }
+
+    /// Moves the signal onto another time table that has every time of its own: the change
+    /// at index `i` of the old table goes to index `map[i]` of the new one.  `map` must be
+    /// strictly increasing (the times keep their order).  The new table's unit is
+    /// `age_mul` times finer than the old one (1: the same unit), so the age of a
+    /// [RealSlope] event, counted in ticks of the table, is multiplied by it; its slope is per
+    /// second and stays as it is.  Between its changes the signal is what it was: a level
+    /// holds, a level and slope goes on along its line, whatever times the new table has
+    /// there.
+    pub fn remap_time(&mut self, map: &[TimeTableIdx], age_mul: u64) {
+        for t in &mut self.time_indices {
+            *t = map[*t as usize];
+        }
+        if age_mul == 1 {
+            return;
+        }
+        if let ChangeData::FixedLength {
+            encoding: FixedWidthEncoding::RealSlope,
+            bytes,
+            ..
+        } = &mut self.data.0
+        {
+            for entry in bytes.chunks_mut(REAL_SLOPE_BYTES) {
+                let at = REAL_SLOPE_BYTES - 8;
+                let age = u64::from_le_bytes(entry[at..].try_into().unwrap());
+                entry[at..].copy_from_slice(&age.saturating_mul(age_mul).to_le_bytes());
+            }
+        }
     }
 
     /// Replaces this signal's changes from its time table index `at` on with those of `more`

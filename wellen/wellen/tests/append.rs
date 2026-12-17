@@ -236,3 +236,58 @@ fn a_signal_of_another_kind_is_not_appended() {
     }
     assert_eq!(format!("{bit:?}"), before);
 }
+
+/// [encode] of the whole run on a table `mul` times finer (time `i * 10 * mul` for step
+/// `i`, ages in its ticks), with an empty step between every two (`i * 10 * mul + 5 *
+/// mul`): another run's steps, in a table of two runs
+fn encode_finer(r: &Run, seg: usize, mul: u64) -> (SignalSource, TimeTable) {
+    let mut enc = Encoder::new(&r.hier);
+    let mut now: Vec<Option<(usize, Val)>> = vec![None; r.ids.len()];
+    let put = |enc: &mut Encoder, s: SignalRef, v: Val, age: u64| match v {
+        Val::Bits(b) => enc.vcd_value_change(s, b.as_bytes()),
+        Val::Str(t) => enc.vcd_value_change(s, format!("s{t}").as_bytes()),
+        Val::Level(l) => enc.real_change(s, l).unwrap(),
+        Val::Slope(l, k) => enc.real_slope_change_aged(s, l, k, age).unwrap(),
+    };
+    for (i, ch) in r.steps.iter().enumerate() {
+        enc.time_change(i as u64 * 10 * mul);
+        if i % seg == 0 {
+            for (k, v) in now.iter().enumerate() {
+                if let Some((at, v)) = v
+                    && k != r.event
+                {
+                    put(&mut enc, r.ids[k], *v, (i - at) as u64 * 10 * mul);
+                }
+            }
+        }
+        for (k, v) in ch {
+            put(&mut enc, r.ids[*k], *v, 0);
+        }
+        for (k, v) in ch {
+            now[*k] = Some((i, *v));
+        }
+        enc.time_change(i as u64 * 10 * mul + 5 * mul);
+    }
+    enc.finish()
+}
+
+#[test]
+fn a_remapped_signal_is_the_one_on_the_finer_table() {
+    for (n, late, seed) in [(60, 30, 1), (60, 0, 2), (45, 20, 4)] {
+        let r = run(n, late, seed);
+        let (mut src, table) = encode(&r, 7, 0, n, false);
+        for mul in [1, 10, 1000] {
+            let (mut fine_src, fine_table) = encode_finer(&r, 7, mul);
+            // step i of the run is entry 2i of the finer table
+            let map: Vec<TimeTableIdx> = (0..table.len() as u32).map(|i| 2 * i).collect();
+            for (i, t) in table.iter().enumerate() {
+                assert_eq!(fine_table[2 * i], t * mul);
+            }
+            let fine = load(&mut fine_src, &r);
+            for (k, mut s) in load(&mut src, &r).into_iter().enumerate() {
+                s.remap_time(&map, mul);
+                assert_eq!(s, fine[k], "n {n} seed {seed} mul {mul} signal {k}");
+            }
+        }
+    }
+}
