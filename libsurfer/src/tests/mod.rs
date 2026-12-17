@@ -7,6 +7,8 @@ pub(crate) mod snapshot;
 #[cfg(all(not(windows), not(target_arch = "wasm32")))]
 mod spectrum;
 #[cfg(all(not(windows), not(target_arch = "wasm32")))]
+mod statsim_hazard;
+#[cfg(all(not(windows), not(target_arch = "wasm32")))]
 mod svcd_diff;
 mod svcd_live;
 mod wcp;

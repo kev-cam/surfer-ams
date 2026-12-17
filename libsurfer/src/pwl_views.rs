@@ -11,7 +11,11 @@
 //! - stat-sim: the probabilities `p0`, `p1` and `px` of the record the signal
 //!   is a field of (stat-sim's `prob_load`), stacked, with the spans where
 //!   the data is not stable highlighted.  A clock edge in such a span samples
-//!   data that is in a ramp, or invalid: a timing hazard.
+//!   data that is in a ramp, or invalid: a timing hazard, marked in the row
+//!   at the edge.  The edges are the rising ones of the clocks on screen: a
+//!   digital row in the clock format, or a real in the logic view named as a
+//!   clock ([`is_clock_name`]), where its line rises through the high
+//!   threshold.  Each is looked at at its own time, not its pixel's.
 
 use std::collections::HashMap;
 
@@ -22,12 +26,14 @@ use num::{BigUint, ToPrimitive};
 use surfer_translation_types::{TranslatedValue, ValueKind, VariableValue};
 
 use crate::analog_signal_cache::{AnalogSignalCache, is_nan_unrecorded};
+use crate::displayed_item::DisplayedFieldRef;
 use crate::displayed_item::{AnalogSettings, DisplayedItemRef, DisplayedVariable};
 use crate::drawing_canvas::{
     DigitalDrawingCommands, DigitalDrawingType, DrawingCommands, DrawnRegion, VariableDrawCommands,
 };
 use crate::message::Message;
 use crate::view::DrawingContext;
+use crate::wave_container::ScopeRef;
 use crate::wave_container::{VariableRef, WaveContainer};
 use crate::wave_data::WaveData;
 
@@ -173,8 +179,45 @@ fn logic_region(change: &LogicChange) -> DrawnRegion {
     DrawnRegion::new(inner, change.glitch)
 }
 
+/// Whether a real signal in the logic view is taken for a clock (its rising
+/// edges are where the stat-sim rows look for hazards): its name, or for a
+/// field of a stat-sim record the record's name, has `clk` or `clock` in it
+#[must_use]
+pub fn is_clock_name(variable: &VariableRef) -> bool {
+    let clockish = |s: &str| {
+        let s = s.to_lowercase();
+        s.contains("clk") || s.contains("clock")
+    };
+    if STATSIM_FIELDS.contains(&variable.name.to_lowercase().as_str()) {
+        variable.path.strs.last().is_some_and(|s| clockish(s))
+    } else {
+        clockish(&variable.name)
+    }
+}
+
+/// The first time in `t0..=t1` at which the line of `cache` is at or above
+/// `hi` (`t1` if it never is: the pixel ends high)
+fn rise_time(cache: &AnalogSignalCache, hi: f64, t0: u64, t1: u64) -> u64 {
+    let high = |t: u64| cache.value_at(t).is_some_and(|v| v >= hi);
+    if high(t0) {
+        return t0;
+    }
+    // (low at `low`, high at `high_t`)
+    let (mut low, mut high_t) = (t0, t1);
+    while high_t - low > 1 {
+        let mid = low + (high_t - low) / 2;
+        if high(mid) {
+            high_t = mid;
+        } else {
+            low = mid;
+        }
+    }
+    high_t
+}
+
 /// The draw commands of the logic view of a signal whose analog cache is
-/// `cache`
+/// `cache`; with `clock`, its rising edges as sample edges
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn logic_draw_commands(
     cache: &AnalogSignalCache,
     settings: &AnalogSettings,
@@ -183,10 +226,30 @@ pub(crate) fn logic_draw_commands(
     last_time: u64,
     display_id: DisplayedItemRef,
     local_msgs: Vec<Message>,
+    clock: bool,
 ) -> VariableDrawCommands {
     let thresholds = logic_thresholds(settings, cache);
     let end_px = view_width.floor().max(0.0) + 1.0;
-    let changes = logic_changes(cache, thresholds, time_at, end_px, last_time);
+    let changes = logic_changes(cache, thresholds, &time_at, end_px, last_time);
+    // (a rise to 1 that is not a glitch, before the closing change)
+    let mut sample_edges = vec![];
+    if clock {
+        for pair in changes.windows(2) {
+            let (before, change) = (pair[0], pair[1]);
+            if change.value == Logic::High
+                && before.value != Logic::High
+                && !change.glitch
+                && change.px < end_px
+            {
+                let t0 = time_at(f64::from(change.px));
+                let t1 = time_at(f64::from(change.px) + 1.0)
+                    .saturating_sub(1)
+                    .max(t0)
+                    .min(last_time);
+                sample_edges.push((change.px, rise_time(cache, thresholds.1, t0, t1)));
+            }
+        }
+    }
     let mut commands = DigitalDrawingCommands {
         drawing_type: DigitalDrawingType::Bool,
         values: vec![],
@@ -199,6 +262,7 @@ pub(crate) fn logic_draw_commands(
     VariableDrawCommands {
         draw_clock_edges: false,
         clock_edges: vec![],
+        sample_edges,
         display_id,
         local_commands,
         local_msgs,
@@ -338,6 +402,77 @@ pub struct StatSimDrawingCommands {
     pub columns: Vec<StatSimColumn>,
     /// The signals of the fields are being loaded
     pub loading: bool,
+    /// p0, px and p1 of the record
+    pub fields: [VariableRef; 3],
+    /// The pixels of the clock edges at which the record is not stable
+    /// ([`mark_hazard_edges`])
+    pub hazard_edges: Vec<f32>,
+}
+
+/// Whether the record of `fields` is not stable at `t`: one of them on a
+/// ramp there (the event in force has a slope), changing at `t` itself (a
+/// step at the clock edge: what it samples is the old value or the new),
+/// or px not 0
+#[must_use]
+pub fn statsim_hazard_at(waves: &WaveContainer, fields: &[VariableRef; 3], t: u64) -> bool {
+    let at = BigUint::from(t);
+    fields.iter().enumerate().any(|(i, f)| {
+        let Ok(Some(q)) = waves.query_variable(f, &at) else {
+            return false;
+        };
+        let ramping = q.ramp.as_ref().is_some_and(|(_, slope, _)| *slope != 0.0);
+        let value = |q: &crate::wave_container::QueryResult| {
+            q.current.as_ref().and_then(|(_, v)| real_of(v))
+        };
+        let stepping = t > 0
+            && q.current
+                .as_ref()
+                .is_some_and(|(changed, _)| *changed == at)
+            && waves
+                .query_variable(f, &BigUint::from(t - 1))
+                .ok()
+                .flatten()
+                .is_some_and(|before| value(&before) != value(&q));
+        // (px: index 1, as STATSIM_FIELDS)
+        let invalid = i == 1
+            && q.current
+                .as_ref()
+                .and_then(|(_, v)| real_of(v))
+                .is_some_and(|v| v > P_EPSILON);
+        ramping || stepping || invalid
+    })
+}
+
+/// Marks in every stat-sim row of `commands` the clock edges (pixel, time,
+/// the scope of the clock) at which its record is not stable.  The edges of
+/// a record's own fields are not looked at in its row (a clock that is
+/// itself a stat-sim record ramps at every edge of its own).
+pub(crate) fn mark_hazard_edges(
+    waves: &WaveContainer,
+    commands: &mut HashMap<DisplayedFieldRef, DrawingCommands>,
+    mut edges: Vec<(f32, u64, ScopeRef)>,
+) {
+    if edges.is_empty() {
+        return;
+    }
+    edges.sort_by(|a, b| a.1.cmp(&b.1).then(a.0.total_cmp(&b.0)));
+    for command in commands.values_mut() {
+        let DrawingCommands::StatSim(row) = command else {
+            continue;
+        };
+        if row.loading {
+            continue;
+        }
+        let record = &row.fields[0].path;
+        let mut marked: Vec<f32> = edges
+            .iter()
+            .filter(|(_, _, clock)| clock != record)
+            .filter(|(_, t, _)| statsim_hazard_at(waves, &row.fields, *t))
+            .map(|(px, _, _)| *px)
+            .collect();
+        marked.dedup();
+        row.hazard_edges = marked;
+    }
 }
 
 pub(crate) fn statsim_draw_commands(
@@ -390,11 +525,17 @@ pub(crate) fn statsim_draw_commands(
     let mut local_commands = HashMap::new();
     local_commands.insert(
         vec![],
-        DrawingCommands::StatSim(StatSimDrawingCommands { columns, loading }),
+        DrawingCommands::StatSim(StatSimDrawingCommands {
+            columns,
+            loading,
+            fields,
+            hazard_edges: vec![],
+        }),
     );
     Some(VariableDrawCommands {
         draw_clock_edges: false,
         clock_edges: vec![],
+        sample_edges: vec![],
         display_id,
         local_commands,
         local_msgs,
@@ -403,12 +544,16 @@ pub(crate) fn statsim_draw_commands(
 
 /// The shade behind the pixels where the data is not stable
 const HAZARD: Color32 = Color32::from_rgba_premultiplied(96, 64, 0, 96);
+/// The mark of a clock edge that samples data that is not stable
+const HAZARD_EDGE: Color32 = Color32::from_rgb(235, 64, 52);
 
 /// Draw a stat-sim row.  Per pixel, from the bottom: p1 (the row's colour),
 /// px (the colour of undefined values) and p0 (the row's colour, faint),
 /// and a line at p1 + px/2: high for a 1, low for a 0, in the middle for an
 /// invalid value, between them as the probabilities are.  The pixels where
-/// the data is not stable (on a ramp, or px not 0) are shaded amber.
+/// the data is not stable (on a ramp, or px not 0) are shaded amber; a clock
+/// edge at which it is not is marked red across the row, with a notch at
+/// its top.
 pub fn draw_statsim(
     commands: &StatSimDrawingCommands,
     color: Color32,
@@ -483,6 +628,23 @@ pub fn draw_statsim(
         line.push((ctx.to_screen)(x1, y));
     }
     draw_line(&mut line, color, ctx);
+
+    for &x in &commands.hazard_edges {
+        let top_px = (ctx.to_screen)(x, offset);
+        let bottom = (ctx.to_screen)(x, offset + row_height);
+        ctx.painter
+            .line_segment([top_px, bottom], Stroke::new(2.0, HAZARD_EDGE));
+        let notch = (row_height * 0.18).clamp(3.0, 6.0);
+        ctx.painter.add(epaint::PathShape::convex_polygon(
+            vec![
+                top_px + emath::vec2(-notch, 0.0),
+                top_px + emath::vec2(notch, 0.0),
+                top_px + emath::vec2(0.0, notch * 1.4),
+            ],
+            HAZARD_EDGE,
+            Stroke::NONE,
+        ));
+    }
 }
 
 fn draw_line(line: &mut Vec<Pos2>, color: Color32, ctx: &mut DrawingContext) {

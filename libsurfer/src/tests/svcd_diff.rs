@@ -59,7 +59,7 @@ impl Runs {
 }
 
 /// The async runtime Surfer's background work runs on
-fn runtime() -> tokio::runtime::EnterGuard<'static> {
+pub(crate) fn runtime() -> tokio::runtime::EnterGuard<'static> {
     let runtime = Box::leak(Box::new(
         tokio::runtime::Builder::new_current_thread()
             .enable_all()

@@ -101,6 +101,7 @@ pub(crate) fn variable_analog_draw_commands(
                 return Some(VariableDrawCommands {
                     draw_clock_edges: false,
                     clock_edges: vec![],
+                    sample_edges: vec![],
                     display_id,
                     local_commands,
                     local_msgs,
@@ -117,6 +118,7 @@ pub(crate) fn variable_analog_draw_commands(
             return Some(VariableDrawCommands {
                 draw_clock_edges: false,
                 clock_edges: vec![],
+                sample_edges: vec![],
                 display_id,
                 local_commands,
                 local_msgs: vec![Message::BuildAnalogCache {
@@ -157,6 +159,7 @@ pub(crate) fn variable_analog_draw_commands(
             last_time,
             display_id,
             local_msgs,
+            crate::pwl_views::is_clock_name(&displayed_variable.variable_ref),
         ));
     }
 
@@ -219,6 +222,7 @@ pub(crate) fn variable_analog_draw_commands(
     Some(VariableDrawCommands {
         draw_clock_edges: false,
         clock_edges: vec![],
+        sample_edges: vec![],
         display_id,
         local_commands,
         local_msgs,

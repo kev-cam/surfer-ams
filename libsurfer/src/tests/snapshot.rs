@@ -4392,7 +4392,10 @@ snapshot_ui! {pwl_view_logic, || {
 
 // The stat-sim view of q, d and clk: p1 filled from the bottom, px above
 // it, the line at p1 + px/2, the spans where the data is not stable (a
-// ramp, or px not 0: the setup violation's invalid capture on q) shaded
+// ramp, or px not 0: the setup violation's invalid capture on q) shaded;
+// with clk.p1 in the logic view (a clock by name), its rising edges at
+// which a record is not stable marked red: q at 3 ns (invalid) and 8 ns,
+// d at 8 ns (it steps with the clock), none on clk's own record
 #[cfg(all(not(windows), not(target_arch = "wasm32")))]
 snapshot_ui! {pwl_view_statsim, || {
     use crate::displayed_item::AnalogView::{Logic, StatSim};

@@ -148,6 +148,11 @@ pub struct TxDrawingCommands {
 pub(crate) struct VariableDrawCommands {
     pub(crate) draw_clock_edges: bool,
     pub(crate) clock_edges: Vec<f32>,
+    /// The rising edges of a clock row (pixel, time): where a stat-sim row
+    /// looks for data sampled while it is not stable (`pwl_views`).  A
+    /// digital row in the clock format, or a real in the logic view named
+    /// as a clock.
+    pub(crate) sample_edges: Vec<(f32, u64)>,
     pub(crate) display_id: DisplayedItemRef,
     pub(crate) local_commands: HashMap<Vec<String>, DrawingCommands>,
     pub(crate) local_msgs: Vec<Message>,
@@ -268,6 +273,7 @@ fn variable_digital_draw_commands(
 ) -> Option<VariableDrawCommands> {
     let range = waves.time_range();
     let mut clock_edges = vec![];
+    let mut sample_edges = vec![];
     let mut local_msgs = vec![];
     let displayed_field_ref: DisplayedFieldRef = display_id.into();
 
@@ -378,6 +384,9 @@ fn variable_digital_draw_commands(
                     match value.as_ref().map(|result| result.value.as_str()) {
                         Some("1") if !is_last_timestep && !is_first_timestep => {
                             clock_edges.push(*pixel);
+                            if let Some(t) = change_time.to_u64() {
+                                sample_edges.push((*pixel, t));
+                            }
                         }
                         Some(_) => {}
                         None => {}
@@ -404,6 +413,7 @@ fn variable_digital_draw_commands(
     Some(VariableDrawCommands {
         draw_clock_edges,
         clock_edges,
+        sample_edges,
         display_id,
         local_commands: local_commands
             .into_iter()
@@ -506,15 +516,27 @@ impl SystemState {
             .collect::<Vec<_>>();
 
         let mut clock_variable_count = 0usize;
+        // (the clock edges a stat-sim row looks at, with the clock's scope)
+        let mut sample_edges = vec![];
         for VariableDrawCommands {
             draw_clock_edges,
             clock_edges: mut new_clock_edges,
+            sample_edges: new_sample_edges,
             display_id,
             local_commands,
             mut local_msgs,
         } in commands
         {
             msgs.append(&mut local_msgs);
+            if !new_sample_edges.is_empty()
+                && let Some(DisplayedItem::Variable(v)) = waves.displayed_items.get(&display_id)
+            {
+                sample_edges.extend(
+                    new_sample_edges
+                        .into_iter()
+                        .map(|(px, t)| (px, t, v.variable_ref.path.clone())),
+                );
+            }
             for (field, val) in local_commands {
                 draw_commands.insert(
                     DisplayedFieldRef {
@@ -536,6 +558,9 @@ impl SystemState {
         }
 
         let clock_edges = self.get_clock_hightlight_data(clock_edges_by_clock);
+        if let Some(container) = waves.inner.as_waves() {
+            crate::pwl_views::mark_hazard_edges(container, &mut draw_commands, sample_edges);
+        }
 
         let ticks = self.get_ticks_for_viewport_idx(waves, viewport_idx, cfg);
 

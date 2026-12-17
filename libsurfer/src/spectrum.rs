@@ -1963,6 +1963,7 @@ pub(crate) fn power_draw_commands(
     Some(crate::drawing_canvas::VariableDrawCommands {
         draw_clock_edges: false,
         clock_edges: vec![],
+        sample_edges: vec![],
         display_id,
         local_commands,
         local_msgs,
