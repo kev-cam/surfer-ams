@@ -63,7 +63,7 @@ eyre = "0.6.12"
 f128 = { git = "https://github.com/jkarns275/f128.git", rev = "7f971c34568dd6ae4e97a602bf15c23137b2cad5" }
 fastrand = "2.3.0"
 filetime = "0.2"
-fst-writer = "0.3"
+fst-writer = "0.3.2"
 ftr_parser = "0.3.0"
 futures = "0.3.32"
 futures-core = "0.3.32"

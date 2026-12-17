@@ -2121,10 +2121,6 @@ fn exported(path: &str, variables: &[&str]) -> (i32, Vec<Vec<(u64, f64)>>) {
 #[test]
 fn fst_export_has_the_value_at_the_time_of_each_change() {
     let _rt = runtime();
-    // (`top.b` is left out for a reason that has nothing to do with slopes:
-    // with it the time table of the FST is 14 bytes raw and 14 bytes
-    // compressed, which fst-writer 0.3.1 writes compressed and every reader
-    // takes for raw -- a file wellen cannot open)
     let (exp, changes) = exported("examples/svcd/ams-select.svcd", &["top.a", "top.c"]);
     // (every step is a multiple of 10 ns, and the exporter folds that in)
     assert_eq!(exp, -8);
@@ -2163,6 +2159,22 @@ fn fst_export_has_the_value_at_the_time_of_each_change() {
     wait_loaded(&mut state);
     state.update(Message::CursorSet(BigInt::from(130)));
     assert_eq!(value_text(&state, "a").as_deref(), Some("13"));
+}
+
+/// An FST whose time table is as long compressed as raw (here 14 bytes
+/// either way) can be read back: fst-writer 0.3.1 wrote such a table
+/// compressed, and readers, which take equal lengths for raw, could not
+/// open the file (fixed in 0.3.2)
+#[test]
+fn fst_export_of_a_time_table_as_long_compressed_as_raw_reads_back() {
+    let _rt = runtime();
+    for vars in [&["top.b"][..], &["top.a", "top.b"]] {
+        let (_, changes) = exported("examples/svcd/ams-select.svcd", vars);
+        assert!(
+            changes.iter().all(|c| !c.is_empty()),
+            "{vars:?}: {changes:?}"
+        );
+    }
 }
 
 /// 8.4 on a store: the value column has the value of the event in force at
