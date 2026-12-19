@@ -34,12 +34,13 @@ use std::sync::Arc;
 use ecolor::Color32;
 use egui::{ColorImage, TextureHandle, TextureOptions, Ui};
 use egui_plot::{
-    HLine, HoverPosition, Legend, Line, Plot, PlotImage, PlotPoint, PlotPoints, Points, Text, VLine,
+    HLine, HoverPosition, Legend, Line, LineStyle, Plot, PlotImage, PlotPoint, PlotPoints, Points,
+    Text, VLine,
 };
 use num::{BigInt, BigUint, ToPrimitive};
 use surfer_translation_types::VariableValue;
 
-use crate::freq_table::{Table, TableKind, unwrap_deg};
+use crate::freq_table::{Plot as TablePlot, Table, TableKind, unwrap_deg};
 use crate::message::Message;
 use crate::system_state::SystemState;
 use crate::time::{TimeFormatter, TimeUnit};
@@ -526,8 +527,16 @@ pub fn fmt_seconds(t: f64) -> String {
 /// A frequency with an SI prefix: 2.402 GHz
 #[must_use]
 pub fn fmt_hz(f: f64) -> String {
+    let (scale, unit) = hz_unit(f);
+    let v = f / scale;
+    let s = format!("{v:.6}");
+    let s = s.trim_end_matches('0').trim_end_matches('.');
+    format!("{s} {unit}")
+}
+
+fn hz_unit(f: f64) -> (f64, &'static str) {
     let a = f.abs();
-    let (scale, unit) = if a >= 1e9 {
+    if a >= 1e9 {
         (1e9, "GHz")
     } else if a >= 1e6 {
         (1e6, "MHz")
@@ -535,11 +544,36 @@ pub fn fmt_hz(f: f64) -> String {
         (1e3, "kHz")
     } else {
         (1.0, "Hz")
-    };
+    }
+}
+
+/// A frequency to 4 significant digits ("784.2 kHz", "3.164 MHz"): one
+/// found between the points of a sweep
+#[must_use]
+pub fn fmt_hz4(f: f64) -> String {
+    let (scale, unit) = hz_unit(f);
     let v = f / scale;
-    let s = format!("{v:.6}");
-    let s = s.trim_end_matches('0').trim_end_matches('.');
-    format!("{s} {unit}")
+    let digits = if v.abs() >= 100.0 {
+        3
+    } else if v.abs() >= 10.0 {
+        2
+    } else {
+        1
+    };
+    format!("{v:.prec$} {unit}", prec = 4 - digits)
+}
+
+/// The grid of a phase axis: steps of 1, 5, 15, 45, 90, 180, 360 ... degrees
+fn degree_steps(input: egui_plot::GridInput) -> [f64; 3] {
+    const LADDER: [f64; 10] = [
+        1.0, 5.0, 15.0, 45.0, 90.0, 180.0, 360.0, 720.0, 1440.0, 2880.0,
+    ];
+    let i = LADDER
+        .iter()
+        .position(|&s| s >= input.base_step_size)
+        .unwrap_or(LADDER.len())
+        .min(LADDER.len() - 3);
+    [LADDER[i], LADDER[i + 1], LADDER[i + 2]]
 }
 
 /// The waterfall of `t0..t1` as an image of `rows` rows, each an equal slice
@@ -746,8 +780,11 @@ pub struct SpectrumPane {
     pub columns: Vec<TableColumn>,
     /// At the cursor: frequency on a log axis
     pub log_f: bool,
-    /// At the cursor: power, or the phase of complex values
+    /// At the cursor: power, or the phase of complex values, or both (Bode)
     pub y: YAxis,
+    /// Bode: read out and draw each curve's gain and phase margins (where
+    /// it crosses 0 dB and -180°), as for a loop gain
+    pub margins: bool,
     /// At the cursor: the marks A and B (a click, and a shift- or
     /// right-click, on the plot), read out with what lies between them
     pub marks: [Option<SpectrumMark>; 2],
@@ -882,13 +919,13 @@ pub fn mark_delta(
     let dy = b.1 - a.1;
     match (y, scale) {
         (YAxis::Phase, _) => out += &format!("  Δ {dy:+.2}°"),
-        (YAxis::Power, PowerScale::Magnitude) => {
+        (YAxis::Power | YAxis::Bode, PowerScale::Magnitude) => {
             out += &format!("  Δ {dy:+.4}");
             if a.1 != 0.0 {
                 out += &format!("  B/A {:.4}", b.1 / a.1);
             }
         }
-        (YAxis::Power, _) => {
+        (YAxis::Power | YAxis::Bode, _) => {
             out += &format!("  Δ {dy:+.2} dB");
             if log_f && a.0 > 0.0 && b.0 > 0.0 && a.0 != b.0 {
                 out += &format!("  {:+.2} dB/dec", dy / (b.0 / a.0).log10());
@@ -898,28 +935,202 @@ pub fn mark_delta(
     out
 }
 
-/// A column of a frequency table
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+/// A column of a frequency table, or the ratio of two of the same plot
+#[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub struct TableColumn {
     /// The table's path
     pub table: String,
     /// Which of its plots (from 0)
     pub plot: usize,
     pub column: String,
+    /// A ratio: `column` over this column of the same plot, Y/X (a
+    /// transfer function)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub over: Option<String>,
+    /// Negated: with `over`, -Y/X, the loop gain measured across an
+    /// injection source in the loop (Middlebrook)
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub negate: bool,
 }
 
 impl TableColumn {
-    /// The column's name with its file's ("OUT (rc_ac.raw)"; the plot's
-    /// number too when the file has several)
+    /// What it shows: the column's name, or the ratio ("-o/f")
+    #[must_use]
+    pub fn name(&self) -> String {
+        let sign = if self.negate { "-" } else { "" };
+        match &self.over {
+            Some(x) => format!("{sign}{}/{x}", self.column),
+            None => format!("{sign}{}", self.column),
+        }
+    }
+
+    /// Its name with its file's ("OUT (rc_ac.raw)"; the plot's number too
+    /// when the file has several)
     #[must_use]
     pub fn label(&self, plots: usize) -> String {
         let file = file_name(&self.table);
         if plots > 1 {
-            format!("{} ({file}, {})", self.column, self.plot + 1)
+            format!("{} ({file}, {})", self.name(), self.plot + 1)
         } else {
-            format!("{} ({file})", self.column)
+            format!("{} ({file})", self.name())
         }
     }
+}
+
+/// What a table column (or ratio) shows at each point of its plot
+#[derive(Debug, Clone, PartialEq)]
+pub struct ColumnValues {
+    /// |X|², or X for a power-like column (a density)
+    pub power: Vec<f64>,
+    /// Degrees, (-180, 180]; `None` for a real column
+    pub phase: Option<Vec<f64>>,
+}
+
+/// The values of `c` in `plot`: the column's, or for a ratio Y/X (and a
+/// negated column) the complex quotient's.  A density has no amplitude, so
+/// it cannot be divided or negated.
+pub fn column_values(plot: &TablePlot, c: &TableColumn) -> Result<ColumnValues, String> {
+    let n = plot.freq.len();
+    let num = plot
+        .column(&c.column)
+        .ok_or_else(|| format!("no column {}", c.column))?;
+    let den = match &c.over {
+        Some(x) => Some(plot.column(x).ok_or_else(|| format!("no column {x}"))?),
+        None => None,
+    };
+    if den.is_none() && !c.negate {
+        return Ok(ColumnValues {
+            power: (0..n).map(|k| num.power(k)).collect(),
+            phase: (0..n).map(|k| num.phase_deg(k)).collect(),
+        });
+    }
+    if let Some(d) = [Some(num), den]
+        .into_iter()
+        .flatten()
+        .find(|d| d.power_like)
+    {
+        return Err(format!(
+            "{} is a power spectral density: it has no amplitude to divide or negate",
+            d.name
+        ));
+    }
+    let sign = if c.negate { -1.0 } else { 1.0 };
+    let mut power = Vec::with_capacity(n);
+    let mut phase = Vec::with_capacity(n);
+    for k in 0..n {
+        let Some([a, b]) = num.value(k) else {
+            unreachable!("not power-like")
+        };
+        let (re, im) = match den.and_then(|d| d.value(k)) {
+            Some([x, y]) => {
+                let m = x * x + y * y;
+                ((a * x + b * y) / m, (b * x - a * y) / m)
+            }
+            None => (a, b),
+        };
+        let (re, im) = (sign * re, sign * im);
+        power.push(re * re + im * im);
+        phase.push(im.atan2(re).to_degrees());
+    }
+    Ok(ColumnValues {
+        power,
+        phase: Some(phase),
+    })
+}
+
+/// Where a loop gain crosses 0 dB and where its phase crosses -180°
+/// (modulo 360°), each in order of frequency
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Margins {
+    /// (Hz, phase margin in degrees: 180° plus the phase there, in
+    /// (-180, 180])
+    pub crossovers: Vec<(f64, f64)>,
+    /// (Hz, gain margin in dB: minus the gain there)
+    pub phase_crossovers: Vec<(f64, f64)>,
+}
+
+/// An angle in degrees brought into (-180, 180]
+#[must_use]
+pub fn wrap_deg(a: f64) -> f64 {
+    let r = a.rem_euclid(360.0);
+    if r > 180.0 { r - 360.0 } else { r }
+}
+
+/// The margins of a loop gain swept in frequency: `db` its gain in dB and
+/// `deg` its phase in degrees, unwrapped, at the frequencies `freq`
+/// (ascending, Hz).  Between points both are linear in log f (in f next to
+/// a point at 0 Hz).
+#[must_use]
+pub fn margins(freq: &[f64], db: &[f64], deg: &[f64]) -> Margins {
+    let mut m = Margins::default();
+    let n = freq.len().min(db.len()).min(deg.len());
+    for i in 0..n.saturating_sub(1) {
+        let (f0, f1) = (freq[i], freq[i + 1]);
+        let (a, b) = (db[i], db[i + 1]);
+        let (p, q) = (deg[i], deg[i + 1]);
+        if ![f0, f1, a, b, p, q].iter().all(|v| v.is_finite()) {
+            continue;
+        }
+        let hz = |t: f64| {
+            if f0 > 0.0 && f1 > 0.0 {
+                10f64.powf(f0.log10() + t * (f1.log10() - f0.log10()))
+            } else {
+                f0 + t * (f1 - f0)
+            }
+        };
+        // (a crossing: from one side to the level or past it, so that a
+        // point on the level is counted once)
+        if (a > 0.0 && b <= 0.0) || (a < 0.0 && b >= 0.0) {
+            let t = a / (a - b);
+            m.crossovers
+                .push((hz(t), wrap_deg(p + t * (q - p) + 180.0)));
+        }
+        // -180° + 360° k: u = phase + 180° through multiples of 360°
+        // (a phase can pass several in one step: in the order it reaches them)
+        let (u, v) = (p + 180.0, q + 180.0);
+        let mut at = vec![];
+        let mut k = (u.min(v) / 360.0).ceil();
+        while k * 360.0 <= u.max(v) {
+            let level = k * 360.0;
+            if (u < level && v >= level) || (u > level && v <= level) {
+                at.push((level - u) / (v - u));
+            }
+            k += 1.0;
+        }
+        at.sort_by(f64::total_cmp);
+        m.phase_crossovers
+            .extend(at.into_iter().map(|t| (hz(t), -(a + t * (b - a)))));
+    }
+    m
+}
+
+/// A one-line readout of the margins of a loop gain
+#[must_use]
+pub fn margins_text(m: &Margins) -> String {
+    let more = |n: usize| {
+        if n > 1 {
+            format!(" (+{} more)", n - 1)
+        } else {
+            String::new()
+        }
+    };
+    let gain = match m.crossovers.first() {
+        Some((f, pm)) => format!(
+            "0 dB at {}, phase margin {pm:.1}°{}",
+            fmt_hz4(*f),
+            more(m.crossovers.len())
+        ),
+        None => "no 0 dB crossing".to_string(),
+    };
+    let phase = match m.phase_crossovers.first() {
+        Some((f, gm)) => format!(
+            "-180° at {}, gain margin {gm:.1} dB{}",
+            fmt_hz4(*f),
+            more(m.phase_crossovers.len())
+        ),
+        None => "the phase does not reach -180°".to_string(),
+    };
+    format!("{gain}; {phase}")
 }
 
 /// What the y axis of the plot at the cursor is
@@ -930,6 +1141,9 @@ pub enum YAxis {
     Power,
     /// The phase of complex table columns, degrees (a sweep unwrapped)
     Phase,
+    /// Table columns as a Bode plot: gain in dB above, phase below, against
+    /// log frequency, with the margins of a loop gain if asked for
+    Bode,
 }
 
 impl YAxis {
@@ -938,6 +1152,7 @@ impl YAxis {
         match s {
             "power" => Some(YAxis::Power),
             "phase" => Some(YAxis::Phase),
+            "bode" => Some(YAxis::Bode),
             _ => None,
         }
     }
@@ -958,6 +1173,7 @@ impl Default for SpectrumPane {
             columns: vec![],
             log_f: false,
             y: YAxis::default(),
+            margins: false,
             marks: [None, None],
         }
     }
@@ -1132,13 +1348,18 @@ impl SystemState {
                 .on_hover_text("click the plot: mark A; shift-click or right-click: mark B");
             ui.selectable_value(&mut pane.mode, SpectrumMode::Waterfall, "Waterfall");
             ui.separator();
-            egui::ComboBox::from_id_salt("spectrum scale")
-                .selected_text(pane.scale.unit())
-                .show_ui(ui, |ui| {
-                    for s in [PowerScale::Dbm, PowerScale::Db, PowerScale::Magnitude] {
-                        ui.selectable_value(&mut pane.scale, s, s.unit());
-                    }
-                });
+            // (Bode: dB always)
+            let bode = pane.mode == SpectrumMode::AtCursor && pane.y == YAxis::Bode;
+            if !bode {
+                egui::ComboBox::from_id_salt("spectrum scale")
+                    .selected_text(pane.scale.unit())
+                    .show_ui(ui, |ui| {
+                        for s in [PowerScale::Dbm, PowerScale::Db, PowerScale::Magnitude] {
+                            ui.selectable_value(&mut pane.scale, s, s.unit());
+                        }
+                    });
+            }
+            if !bode {
             egui::ComboBox::from_id_salt("spectrum order")
                 .selected_text(match pane.order {
                     LineOrder::Fft => "FFT order",
@@ -1150,21 +1371,33 @@ impl SystemState {
                     ui.selectable_value(&mut pane.order, LineOrder::Natural, "natural order")
                         .on_hover_text("line k at the carrier + k spacings");
                 });
+            }
             if pane.mode == SpectrumMode::AtCursor {
-                ui.checkbox(&mut pane.split, "each set")
-                    .on_hover_text("each array of lines (polarisation) on its own");
-                ui.checkbox(&mut pane.log_f, "log f")
-                    .on_hover_text("frequency on a log axis");
+                if !bode {
+                    ui.checkbox(&mut pane.split, "each set")
+                        .on_hover_text("each array of lines (polarisation) on its own");
+                    ui.checkbox(&mut pane.log_f, "log f")
+                        .on_hover_text("frequency on a log axis");
+                }
                 egui::ComboBox::from_id_salt("spectrum y")
                     .selected_text(match pane.y {
                         YAxis::Power => "power",
                         YAxis::Phase => "phase",
+                        YAxis::Bode => "Bode",
                     })
                     .show_ui(ui, |ui| {
                         ui.selectable_value(&mut pane.y, YAxis::Power, "power");
                         ui.selectable_value(&mut pane.y, YAxis::Phase, "phase")
                             .on_hover_text("the phase of complex table columns, degrees");
+                        ui.selectable_value(&mut pane.y, YAxis::Bode, "Bode").on_hover_text(
+                            "table columns: gain in dB above, phase below, against log frequency",
+                        );
                     });
+                if bode {
+                    ui.checkbox(&mut pane.margins, "margins").on_hover_text(
+                        "each curve as a loop gain: where it crosses 0 dB (the phase margin) and -180° (the gain margin)",
+                    );
+                }
             }
             if pane.scale.is_log() && pane.y == YAxis::Power {
                 ui.add(
@@ -1270,6 +1503,7 @@ impl SystemState {
                                                     table: path.clone(),
                                                     plot: pi,
                                                     column: col.name.clone(),
+                                                    ..TableColumn::default()
                                                 });
                                                 ui.close();
                                             }
@@ -1277,6 +1511,60 @@ impl SystemState {
                                     }
                                 });
                                 ui.separator();
+                                // Y/X and -Y/X of two columns of one plot
+                                ui.menu_button("Ratio…", |ui| {
+                                    ui.weak("Y/X: a transfer function; -Y/X: the loop gain across an injection source");
+                                    egui::ScrollArea::vertical().max_height(400.0).show(ui, |ui| {
+                                        for (pi, plot) in t.plots.iter().enumerate() {
+                                            let amplitudes: Vec<&str> = plot
+                                                .columns
+                                                .iter()
+                                                .filter(|c| !c.power_like)
+                                                .map(|c| c.name.as_str())
+                                                .collect();
+                                            if amplitudes.len() < 2 {
+                                                continue;
+                                            }
+                                            if t.plots.len() > 1 {
+                                                ui.weak(format!("{}: {}", pi + 1, plot.title));
+                                            }
+                                            for &y in &amplitudes {
+                                                if ncols > 20
+                                                    && !y.to_lowercase().contains(&filter)
+                                                {
+                                                    continue;
+                                                }
+                                                ui.menu_button(format!("{y} / …"), |ui| {
+                                                    egui::ScrollArea::vertical()
+                                                        .max_height(400.0)
+                                                        .show(ui, |ui| {
+                                                            for &x in amplitudes.iter().filter(|&&x| x != y) {
+                                                                ui.horizontal(|ui| {
+                                                                    for negate in [false, true] {
+                                                                        let c = TableColumn {
+                                                                            table: path.clone(),
+                                                                            plot: pi,
+                                                                            column: y.to_string(),
+                                                                            over: Some(x.to_string()),
+                                                                            negate,
+                                                                        };
+                                                                        let shown = pane.columns.contains(&c);
+                                                                        if ui
+                                                                            .add_enabled(!shown, egui::Button::new(c.name()))
+                                                                            .clicked()
+                                                                        {
+                                                                            add_column = Some(c);
+                                                                            ui.close();
+                                                                        }
+                                                                    }
+                                                                });
+                                                            }
+                                                        });
+                                                });
+                                            }
+                                        }
+                                    });
+                                });
                                 if ui.button("Remove the table").clicked() {
                                     remove_table = Some(path.clone());
                                     ui.close();
@@ -1397,8 +1685,9 @@ impl SystemState {
                         Ok(t) => {
                             let what =
                                 t.plots.get(c.plot).map_or("no such plot".to_string(), |p| {
-                                    let complex =
-                                        p.column(&c.column).is_some_and(|c| c.is_complex());
+                                    let complex = c.over.is_some()
+                                        || c.negate
+                                        || p.column(&c.column).is_some_and(|c| c.is_complex());
                                     format!(
                                         "{}, {} points{}",
                                         p.kind.label(),
@@ -1427,6 +1716,9 @@ impl SystemState {
         }
 
         match pane.mode {
+            SpectrumMode::AtCursor if pane.y == YAxis::Bode => {
+                draw_bode(ui, pane, &columns, records.len());
+            }
             SpectrumMode::AtCursor => {
                 let floor_of = |peak: f64| {
                     if pane.scale.is_log() && pane.y == YAxis::Power {
@@ -1488,18 +1780,16 @@ impl SystemState {
                     let Some(plot) = t.plots.get(c.plot) else {
                         continue;
                     };
-                    let Some(col) = plot.column(&c.column) else {
+                    let Ok(values) = column_values(plot, c) else {
                         continue;
                     };
                     let stems = plot.kind == TableKind::Hb;
-                    let n = plot.freq.len();
                     let ys: Vec<f64> = match pane.y {
-                        YAxis::Power => (0..n).map(|k| pane.scale.of(col.power(k))).collect(),
+                        YAxis::Power | YAxis::Bode => {
+                            values.power.iter().map(|&p| pane.scale.of(p)).collect()
+                        }
                         YAxis::Phase => {
-                            let Some(phases) = (0..n)
-                                .map(|k| col.phase_deg(k))
-                                .collect::<Option<Vec<f64>>>()
-                            else {
+                            let Some(phases) = values.phase else {
                                 continue;
                             };
                             if stems { phases } else { unwrap_deg(&phases) }
@@ -1528,7 +1818,7 @@ impl SystemState {
                 // (the power scale's floor; phases are drawn as they are)
                 let clamp = pane.y == YAxis::Power;
                 let unit = match pane.y {
-                    YAxis::Power => pane.scale.unit(),
+                    YAxis::Power | YAxis::Bode => pane.scale.unit(),
                     YAxis::Phase => "°",
                 };
                 // The marks: on the series as drawn (the floor's clamp too)
@@ -1797,6 +2087,396 @@ impl SystemState {
                 {
                     msgs.push(Message::CursorSet(BigInt::from(h.times[e])));
                 }
+            }
+        }
+    }
+}
+
+// --- the Bode plot ---
+
+/// A curve of the Bode plot: a table column (or ratio) at frequencies above
+/// 0 Hz, x = log10 Hz
+struct BodeCurve {
+    name: String,
+    color: Color32,
+    /// (x, dB)
+    gain: Vec<[f64; 2]>,
+    /// (x, degrees, a sweep unwrapped); empty for a real column
+    phase: Vec<[f64; 2]>,
+    /// The lines of a spectrum (HB): points, not a curve
+    stems: bool,
+    margins: Option<Margins>,
+}
+
+fn bode_curves(
+    pane: &SpectrumPane,
+    columns: &[(TableColumn, Result<Arc<Table>, String>)],
+    first_color: usize,
+) -> Vec<BodeCurve> {
+    let mut curves = vec![];
+    for (i, (c, t)) in columns.iter().enumerate() {
+        let Ok(t) = t else { continue };
+        let Some(plot) = t.plots.get(c.plot) else {
+            continue;
+        };
+        let Ok(values) = column_values(plot, c) else {
+            continue;
+        };
+        let stems = plot.kind == TableKind::Hb;
+        let phases = values.phase.map(|p| if stems { p } else { unwrap_deg(&p) });
+        // (Hz, dB, degrees) of the points that can be drawn
+        let mut points: Vec<(f64, f64, Option<f64>)> = (0..plot.freq.len())
+            .map(|k| {
+                (
+                    plot.freq[k],
+                    10.0 * values.power[k].log10(),
+                    phases.as_ref().map(|p| p[k]),
+                )
+            })
+            .filter(|&(f, db, _)| f > 0.0 && f.is_finite() && db.is_finite())
+            .collect();
+        points.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let gain = points.iter().map(|&(f, db, _)| [f.log10(), db]).collect();
+        let phase: Vec<[f64; 2]> = points
+            .iter()
+            .filter_map(|&(f, _, p)| Some([f.log10(), p.filter(|p| p.is_finite())?]))
+            .collect();
+        let margins = (pane.margins && !stems && phase.len() == points.len() && !phase.is_empty())
+            .then(|| {
+                let f: Vec<f64> = points.iter().map(|p| p.0).collect();
+                let db: Vec<f64> = points.iter().map(|p| p.1).collect();
+                let deg: Vec<f64> = phase.iter().map(|p| p[1]).collect();
+                margins(&f, &db, &deg)
+            });
+        curves.push(BodeCurve {
+            name: c.label(t.plots.len()),
+            color: COLORS[(first_color + i) % COLORS.len()],
+            gain,
+            phase,
+            stems,
+            margins,
+        });
+    }
+    curves
+}
+
+/// Where a mark is on the Bode plot: its series, (x, dB), and the phase
+/// there if the series has one
+type BodeMark = (String, [f64; 2], Option<f64>);
+
+fn bode_label(unit: &'static str) -> impl Fn(&HoverPosition) -> Option<String> {
+    move |pos| match pos {
+        HoverPosition::NearDataPoint {
+            plot_name,
+            position,
+            ..
+        } => Some(format!(
+            "{plot_name}\n{}\n{:.2} {unit}",
+            fmt_hz(10f64.powf(position.x)),
+            position.y
+        )),
+        HoverPosition::Elsewhere { position } => Some(fmt_hz(10f64.powf(position.x))),
+    }
+}
+
+fn draw_bode_curve(plot_ui: &mut egui_plot::PlotUi, c: &BodeCurve, points: &[[f64; 2]]) {
+    if c.stems {
+        plot_ui.points(
+            Points::new(c.name.clone(), PlotPoints::from(points.to_vec()))
+                .color(c.color)
+                .radius(2.5),
+        );
+    } else {
+        plot_ui.line(
+            Line::new(c.name.clone(), PlotPoints::from(points.to_vec()))
+                .color(c.color)
+                .width(1.5),
+        );
+    }
+}
+
+fn draw_bode_marks(plot_ui: &mut egui_plot::PlotUi, marks: &[Option<[f64; 2]>]) {
+    for (k, p) in marks.iter().enumerate() {
+        let Some(p) = p else { continue };
+        let c = MARK_COLORS[k];
+        plot_ui.vline(VLine::new("", p[0]).color(c.gamma_multiply(0.6)).width(1.0));
+        plot_ui.points(
+            Points::new("", PlotPoints::from(vec![*p]))
+                .color(c)
+                .radius(4.0),
+        );
+        plot_ui.text(
+            Text::new(
+                "",
+                PlotPoint::new(p[0], p[1]),
+                egui::RichText::new(format!(" {}", ["A", "B"][k]))
+                    .size(14.0)
+                    .strong(),
+            )
+            .color(c)
+            .anchor(egui::Align2::LEFT_CENTER),
+        );
+    }
+}
+
+/// The margin lines' colour (the 0 dB and -180° levels)
+const LEVEL_COLOR: Color32 = Color32::from_rgb(0x90, 0x90, 0x90);
+
+/// The Bode plot of the table columns shown: gain in dB above, phase below,
+/// one log frequency axis; the marks read both; with margins, each curve's
+/// gain margin is drawn at its -180° crossing and its phase margin at its
+/// 0 dB crossing
+fn draw_bode(
+    ui: &mut Ui,
+    pane: &mut SpectrumPane,
+    columns: &[(TableColumn, Result<Arc<Table>, String>)],
+    first_color: usize,
+) {
+    let curves = bode_curves(pane, columns, first_color);
+    if curves.is_empty() {
+        ui.label(
+            "Bode: of the columns of frequency tables (none shown: Add… → a table → a column, or its Ratio…)",
+        );
+        return;
+    }
+    let show_margins = pane.margins;
+    if show_margins {
+        for c in &curves {
+            ui.horizontal_wrapped(|ui| {
+                ui.colored_label(c.color, &c.name);
+                match &c.margins {
+                    Some(m) => ui.label(margins_text(m)),
+                    None => ui.weak("no phase: no margins"),
+                };
+            });
+        }
+    }
+
+    let gain_series: Vec<MarkSeries> = curves
+        .iter()
+        .map(|c| MarkSeries {
+            name: &c.name,
+            points: &c.gain,
+            stems: c.stems,
+        })
+        .collect();
+    let phase_series: Vec<MarkSeries> = curves
+        .iter()
+        .map(|c| MarkSeries {
+            name: &c.name,
+            points: &c.phase,
+            stems: c.stems,
+        })
+        .collect();
+    // (each mark: its series, (x, dB) and the phase there)
+    let resolved: Vec<Option<BodeMark>> = pane
+        .marks
+        .iter()
+        .map(|m| {
+            let m = m.as_ref().filter(|m| m.hz > 0.0)?;
+            let (name, p) = resolve_mark(&gain_series, m.hz.log10(), m.series.as_deref())?;
+            let ph = phase_series
+                .iter()
+                .find(|s| s.name == name)
+                .and_then(|s| mark_on(s, p[0]))
+                .map(|q| q[1]);
+            Some((name.to_string(), p, ph))
+        })
+        .collect();
+    if pane.marks.iter().any(Option::is_some) {
+        let mut clear = false;
+        ui.horizontal_wrapped(|ui| {
+            for (k, (m, r)) in pane.marks.iter().zip(&resolved).enumerate() {
+                let Some(m) = m else { continue };
+                ui.colored_label(MARK_COLORS[k], ["A", "B"][k]);
+                match r {
+                    Some((series, p, ph)) => ui.label(format!(
+                        "{}  {:.2} dB{}  ({series})",
+                        fmt_hz(10f64.powf(p[0])),
+                        p[1],
+                        ph.map_or(String::new(), |ph| format!("  {ph:.2}°"))
+                    )),
+                    None => ui.label(format!("{}: no value there", fmt_hz(m.hz))),
+                };
+                ui.add_space(12.0);
+            }
+            if let (Some((_, a, pa)), Some((_, b, pb))) = (&resolved[0], &resolved[1]) {
+                let mut d = mark_delta(
+                    (10f64.powf(a[0]), a[1]),
+                    (10f64.powf(b[0]), b[1]),
+                    PowerScale::Db,
+                    YAxis::Bode,
+                    true,
+                );
+                if let (Some(pa), Some(pb)) = (pa, pb) {
+                    d += &format!("  Δ {:+.2}°", pb - pa);
+                }
+                ui.strong(d);
+            }
+            if ui
+                .small_button("× marks")
+                .on_hover_text("remove the marks A and B")
+                .clicked()
+            {
+                clear = true;
+            }
+        });
+        if clear {
+            pane.marks = [None, None];
+        }
+    }
+    let gain_marks: Vec<Option<[f64; 2]>> =
+        resolved.iter().map(|r| r.as_ref().map(|r| r.1)).collect();
+    let phase_marks: Vec<Option<[f64; 2]>> = resolved
+        .iter()
+        .map(|r| r.as_ref().and_then(|r| Some([r.1[0], r.2?])))
+        .collect();
+
+    // the levels the margins are taken from: 0 dB, and the odd multiples of
+    // 180° the phases reach
+    let mut levels: Vec<f64> = vec![];
+    if show_margins {
+        for c in curves.iter().filter(|c| c.margins.is_some()) {
+            let lo = c.phase.iter().map(|p| p[1]).fold(f64::INFINITY, f64::min);
+            let hi = c
+                .phase
+                .iter()
+                .map(|p| p[1])
+                .fold(f64::NEG_INFINITY, f64::max);
+            let mut k = ((lo + 180.0) / 360.0).ceil();
+            while 360.0 * k - 180.0 <= hi {
+                levels.push(360.0 * k - 180.0);
+                k += 1.0;
+            }
+        }
+        levels.sort_by(f64::total_cmp);
+        levels.dedup();
+    }
+
+    let group = ui.scope_id().with("bode frequency");
+    let gap = ui.spacing().item_spacing.y;
+    let avail = ui.available_height() - gap;
+    let h_gain = (avail * 0.55).max(80.0);
+    let h_phase = (avail - h_gain).max(80.0);
+    let hz_axis = |mark: egui_plot::GridMark, _: &std::ops::RangeInclusive<f64>| {
+        fmt_hz(10f64.powf(mark.value))
+    };
+    let gain_response = Plot::new("bode gain")
+        .height(h_gain)
+        .legend(Legend::default())
+        .link_axis(group, [true, false])
+        .link_cursor(group, [true, false])
+        .show_axes([false, true])
+        .y_axis_min_width(56.0)
+        .x_axis_formatter(hz_axis)
+        .y_axis_formatter(|mark, _| format!("{:.0} dB", mark.value))
+        .label_formatter(bode_label("dB"))
+        .show(ui, |plot_ui| {
+            for c in &curves {
+                draw_bode_curve(plot_ui, c, &c.gain);
+            }
+            if show_margins {
+                plot_ui.hline(
+                    HLine::new("", 0.0)
+                        .color(LEVEL_COLOR)
+                        .style(LineStyle::dashed_loose())
+                        .width(1.0),
+                );
+                for c in &curves {
+                    let Some(m) = &c.margins else { continue };
+                    for &(f, gm) in &m.phase_crossovers {
+                        let x = f.log10();
+                        plot_ui.line(
+                            Line::new("", PlotPoints::from(vec![[x, 0.0], [x, -gm]]))
+                                .color(c.color)
+                                .width(3.0),
+                        );
+                        plot_ui.text(
+                            Text::new(
+                                "",
+                                PlotPoint::new(x, -gm / 2.0),
+                                egui::RichText::new(format!(" GM {gm:.1} dB"))
+                                    .size(13.0)
+                                    .strong(),
+                            )
+                            .color(c.color)
+                            .anchor(egui::Align2::LEFT_CENTER),
+                        );
+                    }
+                }
+            }
+            draw_bode_marks(plot_ui, &gain_marks);
+        });
+    let phase_response = Plot::new("bode phase")
+        .height(h_phase)
+        .link_axis(group, [true, false])
+        .link_cursor(group, [true, false])
+        .y_axis_min_width(56.0)
+        .x_axis_formatter(hz_axis)
+        .y_axis_formatter(|mark, _| format!("{:.0}°", mark.value))
+        .y_grid_spacer(egui_plot::uniform_grid_spacer(degree_steps))
+        .label_formatter(bode_label("°"))
+        .show(ui, |plot_ui| {
+            for c in &curves {
+                draw_bode_curve(plot_ui, c, &c.phase);
+            }
+            for &level in &levels {
+                plot_ui.hline(
+                    HLine::new("", level)
+                        .color(LEVEL_COLOR)
+                        .style(LineStyle::dashed_loose())
+                        .width(1.0),
+                );
+            }
+            for (c, s) in curves.iter().zip(&phase_series) {
+                let Some(m) = &c.margins else { continue };
+                for &(f, pm) in &m.crossovers {
+                    let x = f.log10();
+                    let Some([_, ph]) = mark_on(s, x) else {
+                        continue;
+                    };
+                    plot_ui.line(
+                        Line::new("", PlotPoints::from(vec![[x, ph - pm], [x, ph]]))
+                            .color(c.color)
+                            .width(3.0),
+                    );
+                    plot_ui.text(
+                        Text::new(
+                            "",
+                            PlotPoint::new(x, ph - pm / 2.0),
+                            egui::RichText::new(format!(" PM {pm:.1}°"))
+                                .size(13.0)
+                                .strong(),
+                        )
+                        .color(c.color)
+                        .anchor(egui::Align2::LEFT_CENTER),
+                    );
+                }
+            }
+            draw_bode_marks(plot_ui, &phase_marks);
+        });
+
+    // A click on either marks A; a shift-click or a right-click, B
+    for (response, series) in [
+        (&gain_response, &gain_series),
+        (&phase_response, &phase_series),
+    ] {
+        let r = &response.response;
+        let which = if r.secondary_clicked() {
+            Some(1)
+        } else if r.clicked() {
+            Some(usize::from(ui.input(|i| i.modifiers.shift)))
+        } else {
+            None
+        };
+        if let Some(k) = which
+            && let Some(pos) = r.interact_pointer_pos()
+        {
+            let at = response.transform.value_from_position(pos);
+            let hz = 10f64.powf(at.x);
+            if hz.is_finite() {
+                let s = series_at(series, at.x, at.y);
+                pane.marks[k] = Some(SpectrumMark { hz, series: s });
             }
         }
     }
@@ -2085,18 +2765,38 @@ mod pane_tests {
         let pane = SpectrumPane {
             open: true,
             tables: vec!["/x/rc_ac.raw".to_string()],
-            columns: vec![TableColumn {
-                table: "/x/rc_ac.raw".to_string(),
-                plot: 0,
-                column: "OUT".to_string(),
-            }],
+            columns: vec![
+                TableColumn {
+                    table: "/x/rc_ac.raw".to_string(),
+                    plot: 0,
+                    column: "OUT".to_string(),
+                    ..TableColumn::default()
+                },
+                TableColumn {
+                    table: "/x/loop1.raw".to_string(),
+                    plot: 0,
+                    column: "o".to_string(),
+                    over: Some("f".to_string()),
+                    negate: true,
+                },
+            ],
             log_f: true,
-            y: YAxis::Phase,
+            y: YAxis::Bode,
+            margins: true,
             ..SpectrumPane::default()
         };
         let text = ron::to_string(&pane).unwrap();
         let back: SpectrumPane = ron::from_str(&text).unwrap();
         assert_eq!(back, pane);
+        // a plain column is saved as before ratios were
+        assert!(
+            text.contains(r#"(table:"/x/rc_ac.raw",plot:0,column:"OUT")"#),
+            "{text}"
+        );
+        let old: SpectrumPane =
+            ron::from_str(r#"(columns: [(table: "/t.raw", plot: 1, column: "v")])"#).unwrap();
+        assert_eq!(old.columns[0].over, None);
+        assert!(!old.columns[0].negate && !old.margins);
         // a pane saved before tables were kept
         let old: SpectrumPane = ron::from_str("(open: true, range_db: 60.0)").unwrap();
         assert!(old.open && old.columns.is_empty() && old.range_db == 60.0);

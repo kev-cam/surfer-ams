@@ -425,6 +425,25 @@ pub enum Message {
     SpectrumSetLogF(bool),
     /// At the cursor: power or phase
     SpectrumSetY(crate::spectrum::YAxis),
+    /// Show the ratio of two columns of a table's plot, Y/X, or -Y/X (a loop
+    /// gain): of plot PLOT, or of the first plot that has both
+    SpectrumRatioAdd {
+        table: String,
+        num: String,
+        den: String,
+        negate: bool,
+        plot: Option<usize>,
+    },
+    /// Take such a ratio out
+    SpectrumRatioRemove {
+        table: String,
+        num: String,
+        den: String,
+        negate: bool,
+        plot: Option<usize>,
+    },
+    /// Bode: read out and draw the curves' gain and phase margins, or not
+    SpectrumSetMargins(bool),
     /// At the cursor: mark A (0) or B (1) set, or removed
     SpectrumSetMark(usize, Option<crate::spectrum::SpectrumMark>),
     SetMeasureDragStart(Option<Pos2>),

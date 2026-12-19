@@ -11,10 +11,12 @@ use wellen::{
     VarDirection, VarType,
 };
 
+use crate::freq_table::Table;
 use crate::spectrum::{
-    LineOrder, MarkSeries, PowerColumn, PowerScale, SpectrumHistory, SpectrumMark, YAxis,
-    find_spectra, fmt_hz, fmt_seconds, heat, mark_delta, mark_on, parse_hz, power_columns,
-    power_scale, record_of_field, resolve_mark, series_at, spectrum_of, waterfall_image,
+    LineOrder, Margins, MarkSeries, PowerColumn, PowerScale, SpectrumHistory, SpectrumMark,
+    TableColumn, YAxis, column_values, find_spectra, fmt_hz, fmt_hz4, fmt_seconds, heat, margins,
+    margins_text, mark_delta, mark_on, parse_hz, power_columns, power_scale, record_of_field,
+    resolve_mark, series_at, spectrum_of, waterfall_image, wrap_deg,
 };
 use crate::wave_container::{ScopeRef, ScopeRefExt, VariableRef, VariableRefExt, WaveContainer};
 use crate::wellen::{BodyResult, LoadSignalPayload, LoadSignalsResult, WellenContainer};
@@ -490,4 +492,213 @@ fn the_readout_between_the_marks() {
     };
     let back: SpectrumMark = ron::from_str(&ron::to_string(&m).unwrap()).unwrap();
     assert_eq!(back, m);
+}
+
+// --- Bode: ratios and margins ---
+
+/// T(f) = 1000 / ((1 + jf/1k)(1 + jf/1M)(1 + jf/10M)): the loop of
+/// examples/spice/vacask/loop.sim, as (dB, degrees)
+fn three_poles(f: f64) -> (f64, f64) {
+    let poles = [1e3, 1e6, 1e7];
+    let db = 60.0
+        - poles
+            .iter()
+            .map(|p| 10.0 * (1.0 + (f / p).powi(2)).log10())
+            .sum::<f64>();
+    let deg = -poles
+        .iter()
+        .map(|p| (f / p).atan().to_degrees())
+        .sum::<f64>();
+    (db, deg)
+}
+
+/// Its margins, solved to the last digit: (crossover Hz, phase margin °),
+/// (-180° Hz, gain margin dB)
+fn three_poles_margins() -> ((f64, f64), (f64, f64)) {
+    let solve = |g: &dyn Fn(f64) -> f64| {
+        let (mut a, mut b) = (1e3f64, 1e9f64);
+        for _ in 0..200 {
+            let m = (a * b).sqrt();
+            if (g(a) > 0.0) == (g(m) > 0.0) {
+                a = m;
+            } else {
+                b = m;
+            }
+        }
+        (a * b).sqrt()
+    };
+    let fc = solve(&|f| three_poles(f).0);
+    let f180 = solve(&|f| three_poles(f).1 + 180.0);
+    (
+        (fc, 180.0 + three_poles(fc).1),
+        (f180, -three_poles(f180).0),
+    )
+}
+
+fn near(a: f64, b: f64, tol: f64) -> bool {
+    (a - b).abs() <= tol
+}
+
+#[test]
+fn margins_of_a_sampled_loop_gain() {
+    // 20 points a decade from 10 Hz to 100 MHz, as loop.sim sweeps
+    let freq: Vec<f64> = (0..=140)
+        .map(|k| 10f64.powf(1.0 + f64::from(k) / 20.0))
+        .collect();
+    let db: Vec<f64> = freq.iter().map(|&f| three_poles(f).0).collect();
+    let deg: Vec<f64> = freq.iter().map(|&f| three_poles(f).1).collect();
+    let m = margins(&freq, &db, &deg);
+    let ((fc, pm), (f180, gm)) = three_poles_margins();
+    assert_eq!(
+        (m.crossovers.len(), m.phase_crossovers.len()),
+        (1, 1),
+        "{m:?}"
+    );
+    let (c, p) = (m.crossovers[0], m.phase_crossovers[0]);
+    assert!(
+        near(c.0 / fc, 1.0, 2e-3) && near(c.1, pm, 0.1),
+        "{c:?} vs {fc} {pm}"
+    );
+    assert!(
+        near(p.0 / f180, 1.0, 2e-3) && near(p.1, gm, 0.05),
+        "{p:?} vs {f180} {gm}"
+    );
+    assert!(near(pm, 47.477, 1e-3) && near(gm, 20.837, 1e-3));
+    assert_eq!(
+        [fmt_hz4(c.0), fmt_hz4(p.0), fmt_hz4(5.0), fmt_hz4(12.5e3)],
+        ["784.2 kHz", "3.164 MHz", "5.000 Hz", "12.50 kHz"]
+    );
+    assert_eq!(
+        margins_text(&m),
+        format!(
+            "0 dB at {}, phase margin {:.1}°; -180° at {}, gain margin {:.1} dB",
+            fmt_hz4(c.0),
+            c.1,
+            fmt_hz4(p.0),
+            p.1
+        )
+    );
+}
+
+#[test]
+fn margins_count_a_point_on_the_level_once_and_wrap() {
+    // 0 dB exactly at the middle point, -180° exactly at the last
+    let m = margins(
+        &[1.0, 10.0, 100.0],
+        &[20.0, 0.0, -20.0],
+        &[-90.0, -135.0, -180.0],
+    );
+    assert_eq!(m.crossovers, vec![(10.0, 45.0)]);
+    assert_eq!(m.phase_crossovers, vec![(100.0, 20.0)]);
+    // the same loop a turn lower: the same margins
+    let m2 = margins(
+        &[1.0, 10.0, 100.0],
+        &[20.0, 0.0, -20.0],
+        &[-450.0, -495.0, -540.0],
+    );
+    assert_eq!(m2, m);
+    // a phase that falls through -180° and -540°: two gain margins
+    let m3 = margins(&[1.0, 10.0], &[0.0 - 1.0, -2.0], &[0.0, -720.0]);
+    assert_eq!(m3.phase_crossovers.len(), 2);
+    assert!(near(m3.phase_crossovers[0].0, 10f64.powf(0.25), 1e-12));
+    // nothing crosses
+    let none = margins(&[1.0, 10.0], &[-3.0, -6.0], &[-10.0, -20.0]);
+    assert_eq!(none, Margins::default());
+    assert_eq!(
+        margins_text(&none),
+        "no 0 dB crossing; the phase does not reach -180°"
+    );
+    // (−180, 180]
+    assert_eq!(
+        [
+            wrap_deg(180.0),
+            wrap_deg(-180.0),
+            wrap_deg(540.0),
+            wrap_deg(-190.0)
+        ],
+        [180.0, 180.0, 180.0, 170.0]
+    );
+}
+
+fn loop_table() -> Table {
+    let path = project_root::get_project_root()
+        .unwrap()
+        .join("examples/spice/vacask/loop1.raw");
+    Table::parse(&std::fs::read(&path).unwrap(), "loop1.raw").unwrap()
+}
+
+fn loop_gain() -> TableColumn {
+    TableColumn {
+        table: "loop1.raw".to_string(),
+        plot: 0,
+        column: "o".to_string(),
+        over: Some("f".to_string()),
+        negate: true,
+    }
+}
+
+// VACASK's AC of loop.sim: -V(o)/V(f) is the loop gain, and its margins
+// are the circuit's
+#[test]
+fn the_loop_gain_of_an_injection() {
+    let t = loop_table();
+    let plot = &t.plots[0];
+    let c = loop_gain();
+    assert_eq!(c.name(), "-o/f");
+    assert_eq!(c.label(1), "-o/f (loop1.raw)");
+    let v = column_values(plot, &c).unwrap();
+    let phase = v.phase.unwrap();
+    for (k, &f) in plot.freq.iter().enumerate() {
+        let (db, deg) = three_poles(f);
+        assert!(near(10.0 * v.power[k].log10(), db, 1e-6), "{f} Hz");
+        assert!(near(wrap_deg(phase[k] - deg), 0.0, 1e-6), "{f} Hz");
+    }
+    let db: Vec<f64> = v.power.iter().map(|p| 10.0 * p.log10()).collect();
+    let m = margins(&plot.freq, &db, &crate::freq_table::unwrap_deg(&phase));
+    let ((fc, pm), (f180, gm)) = three_poles_margins();
+    assert!(near(m.crossovers[0].0 / fc, 1.0, 2e-3) && near(m.crossovers[0].1, pm, 0.1));
+    assert!(near(m.phase_crossovers[0].0 / f180, 1.0, 2e-3));
+    assert!(near(m.phase_crossovers[0].1, gm, 0.05));
+
+    // Y/X without the sign: half a turn away
+    let plain = TableColumn {
+        negate: false,
+        ..loop_gain()
+    };
+    let p = column_values(plot, &plain).unwrap();
+    assert_eq!(p.power, v.power);
+    assert!(near(
+        wrap_deg(p.phase.unwrap()[0] - phase[0] - 180.0),
+        0.0,
+        1e-9
+    ));
+    // a column that is not there
+    let gone = TableColumn {
+        over: Some("nothing".to_string()),
+        ..loop_gain()
+    };
+    assert_eq!(
+        column_values(plot, &gone),
+        Err("no column nothing".to_string())
+    );
+}
+
+// A noise density has no amplitude: no ratio of it
+#[test]
+fn no_ratio_of_a_density() {
+    let path = project_root::get_project_root()
+        .unwrap()
+        .join("examples/spice/vacask/noise1.raw");
+    let t = Table::parse(&std::fs::read(&path).unwrap(), "noise1.raw").unwrap();
+    let plot = &t.plots[0];
+    let names: Vec<&str> = plot.columns.iter().map(|c| c.name.as_str()).collect();
+    let c = TableColumn {
+        table: "noise1.raw".to_string(),
+        plot: 0,
+        column: names[0].to_string(),
+        over: Some(names[1].to_string()),
+        negate: false,
+    };
+    let e = column_values(plot, &c).unwrap_err();
+    assert!(e.contains("power spectral density"), "{e}");
 }

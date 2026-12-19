@@ -789,6 +789,7 @@ impl SystemState {
                     table,
                     plot,
                     column,
+                    ..Default::default()
                 };
                 if !self.user.spectrum.columns.contains(&c) {
                     self.user.spectrum.columns.push(c);
@@ -807,9 +808,90 @@ impl SystemState {
                     .map(|(base, k)| format!("{base};{k}"));
                 self.user.spectrum.columns.retain(|c| {
                     !(c.table == table
+                        && c.over.is_none()
+                        && !c.negate
                         && (c.column == column || Some(&c.column) == sideband.as_ref())
                         && plot.is_none_or(|p| p == c.plot))
                 });
+            }
+            Message::SpectrumRatioAdd {
+                table,
+                num,
+                den,
+                negate,
+                plot,
+            } => {
+                let table = crate::spectrum::table_path(&table);
+                if !self.user.spectrum.tables.contains(&table) {
+                    self.user.spectrum.tables.push(table.clone());
+                }
+                self.user.spectrum.open = true;
+                let t = match self.spectrum_view.table(&table) {
+                    Ok(t) => t,
+                    Err(e) => {
+                        warn!("{e}");
+                        return None;
+                    }
+                };
+                let has_both = |p: &crate::freq_table::Plot| {
+                    p.column_named(&num).is_some() && p.column_named(&den).is_some()
+                };
+                let Some(plot) = plot.or_else(|| t.plots.iter().position(has_both)) else {
+                    warn!("{table} has no plot with both {num} and {den}");
+                    return None;
+                };
+                let Some(p) = t.plots.get(plot).filter(|p| has_both(p)) else {
+                    warn!("{table} has no {num} and {den} in plot {}", plot + 1);
+                    return None;
+                };
+                let (Some(column), Some(over)) = (p.column_named(&num), p.column_named(&den))
+                else {
+                    return None;
+                };
+                let c = crate::spectrum::TableColumn {
+                    table,
+                    plot,
+                    column,
+                    over: Some(over),
+                    negate,
+                };
+                if let Err(e) = crate::spectrum::column_values(p, &c) {
+                    warn!("{e}");
+                    return None;
+                }
+                if !self.user.spectrum.columns.contains(&c) {
+                    self.user.spectrum.columns.push(c);
+                }
+            }
+            Message::SpectrumRatioRemove {
+                table,
+                num,
+                den,
+                negate,
+                plot,
+            } => {
+                let table = crate::spectrum::table_path(&table);
+                // (X[K] for VACASK's X;K, as when it was added)
+                let named = |c: &str, n: &str| {
+                    c == n
+                        || n.strip_suffix(']')
+                            .and_then(|n| n.rsplit_once('['))
+                            .is_some_and(|(base, k)| c == format!("{base};{k}"))
+                };
+                self.user.spectrum.columns.retain(|c| {
+                    !(c.table == table
+                        && named(&c.column, &num)
+                        && c.over.as_deref().is_some_and(|o| named(o, &den))
+                        && c.negate == negate
+                        && plot.is_none_or(|p| p == c.plot))
+                });
+            }
+            Message::SpectrumSetMargins(on) => {
+                self.user.spectrum.margins = on;
+                if on {
+                    self.user.spectrum.y = crate::spectrum::YAxis::Bode;
+                    self.user.spectrum.mode = crate::spectrum::SpectrumMode::AtCursor;
+                }
             }
             Message::SpectrumSetLogF(on) => self.user.spectrum.log_f = on,
             Message::SpectrumSetY(y) => {

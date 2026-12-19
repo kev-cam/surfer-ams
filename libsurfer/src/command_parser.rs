@@ -287,6 +287,9 @@ pub(crate) fn get_parser(state: &SystemState) -> Command<Message> {
             "spectrum_log_f",
             "spectrum_y",
             "spectrum_mark",
+            "spectrum_ratio_add",
+            "spectrum_ratio_remove",
+            "spectrum_margins",
             "spectrum_close",
             "run_command_file",
             "run_command_file_from_url",
@@ -392,6 +395,9 @@ pub(crate) fn get_parser(state: &SystemState) -> Command<Message> {
             "spectrum_log_f",
             "spectrum_y",
             "spectrum_mark",
+            "spectrum_ratio_add",
+            "spectrum_ratio_remove",
+            "spectrum_margins",
             "pause_simulation",
             "unpause_simulation",
             "undo",
@@ -1248,8 +1254,59 @@ pub(crate) fn get_parser(state: &SystemState) -> Command<Message> {
                         _ => None,
                     }),
                 ),
+                // FILE [-]Y X [PLOT]: Y/X, or -Y/X; the plot from 1
+                "spectrum_ratio_add" | "spectrum_ratio_remove" => {
+                    let add = query == "spectrum_ratio_add";
+                    single_word(
+                        vec![],
+                        Box::new(move |rest| {
+                            let words: Vec<&str> = rest.split_whitespace().collect();
+                            let (table, num, den, plot) = match words.as_slice() {
+                                [t, y, x] => (t, y, x, None),
+                                [t, y, x, p] => {
+                                    (t, y, x, Some(p.parse::<usize>().ok()?.checked_sub(1)?))
+                                }
+                                _ => return None,
+                            };
+                            let (num, negate) = match num.strip_prefix('-') {
+                                Some(n) => (n, true),
+                                None => (*num, false),
+                            };
+                            if num.is_empty() {
+                                return None;
+                            }
+                            let (table, num, den) =
+                                (table.to_string(), num.to_string(), den.to_string());
+                            Some(Command::Terminal(if add {
+                                Message::SpectrumRatioAdd {
+                                    table,
+                                    num,
+                                    den,
+                                    negate,
+                                    plot,
+                                }
+                            } else {
+                                Message::SpectrumRatioRemove {
+                                    table,
+                                    num,
+                                    den,
+                                    negate,
+                                    plot,
+                                }
+                            }))
+                        }),
+                    )
+                }
+                "spectrum_margins" => single_word(
+                    vec!["on".to_string(), "off".to_string()],
+                    Box::new(|word| match word.trim() {
+                        "on" => Some(Command::Terminal(Message::SpectrumSetMargins(true))),
+                        "off" => Some(Command::Terminal(Message::SpectrumSetMargins(false))),
+                        _ => None,
+                    }),
+                ),
                 "spectrum_y" => single_word(
-                    vec!["power".to_string(), "phase".to_string()],
+                    vec!["power".to_string(), "phase".to_string(), "bode".to_string()],
                     Box::new(|word| {
                         crate::spectrum::YAxis::parse(word.trim())
                             .map(|y| Command::Terminal(Message::SpectrumSetY(y)))

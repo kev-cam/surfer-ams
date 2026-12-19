@@ -101,6 +101,18 @@ impl Column {
         }
     }
 
+    /// Point `i` as a complex amplitude (re, im): a real column's value
+    /// with no imaginary part; `None` for a power-like column, which is a
+    /// density, not an amplitude
+    #[must_use]
+    pub fn value(&self, i: usize) -> Option<[f64; 2]> {
+        match &self.values {
+            Values::Real(_) if self.power_like => None,
+            Values::Real(v) => Some([v[i], 0.0]),
+            Values::Complex(v) => Some(v[i]),
+        }
+    }
+
     #[must_use]
     pub fn is_complex(&self) -> bool {
         matches!(self.values, Values::Complex(_))

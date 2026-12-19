@@ -413,10 +413,17 @@ files with a `FREQ` column (`.FD.prn`, `.NOISE.prn`, `.HB.FD.prn`; `Re(X)`/`Im(X
 amplitudes, as VACASK writes it; Xyce's two-sided one is folded.  The power of a point is |X|²
 (dB is then 20 log₁₀|X|: dBV for a voltage), except for the columns of a noise analysis, which
 are power spectral densities (V²/Hz) already.  "log f" puts the frequency on a log axis, and
-the y axis shows the power or the phase of complex columns (degrees, a sweep unwrapped).
-Add… in the pane lists the columns of the tables loaded and opens new ones; a state file keeps
-the tables and columns shown.  examples/spice has the same small circuits run in Xyce and
-VACASK.
+the y axis shows the power or the phase of complex columns (degrees, a sweep unwrapped), or
+both as a Bode plot: the gain in dB above, the phase below, against one log frequency axis.
+Add… in the pane lists the columns of the tables loaded and opens new ones; a table's Ratio…
+adds the quotient of two of its columns, Y/X (a transfer function) or -Y/X: the loop gain
+measured across a voltage source in series with the loop (Middlebrook's injection: X on the
+side the loop is driven from, Y on the side it returns to).  With "margins" the Bode plot
+reads out and draws each curve's phase margin where it crosses 0 dB and its gain margin where
+its phase crosses -180° (modulo 360°), both found between the sweep's points (linear in log
+f).  A state file keeps the tables, columns and ratios shown.  examples/spice has the same
+small circuits run in Xyce and VACASK, and a loop with an injection source
+(vacask/loop.sim).
 
 * ``spectrum_table_add <FILE>``
 
@@ -441,9 +448,24 @@ VACASK.
 
   Frequency on a log axis, or not.
 
-* ``spectrum_y <power|phase>``
+* ``spectrum_y <power|phase|bode>``
 
-  The power (in the pane's scale) or the phase of complex columns.
+  The power (in the pane's scale) or the phase of complex columns, or a Bode plot of both (dB
+  and degrees against log frequency).  In the Bode plot the marks read both.
+
+* ``spectrum_ratio_add <FILE> <[-]Y> <X> [PLOT]``, ``spectrum_ratio_remove <FILE> <[-]Y> <X> [PLOT]``
+
+  Show (or take out) the ratio of two columns of a plot of a table, Y/X, or -Y/X with the
+  `-`: of plot PLOT (from 1), or of the first plot that has both.  `X[K]` names VACASK's
+  sideband `X;K`.  The loop gain of vacask/loop.sim: ``spectrum_ratio_add loop1.raw -o f``.
+  The columns of a noise analysis are densities: they have no ratio.
+
+* ``spectrum_margins <on|off>``
+
+  Each curve of the Bode plot read as a loop gain (on also switches to the Bode plot): the
+  frequency where it crosses 0 dB and its phase margin there (180° plus the phase), and the
+  frequency where its phase crosses -180° and its gain margin there (minus the gain), read out
+  above the plot and drawn as bars from the 0 dB and -180° levels.
 
 * ``spectrum_mark <A|B> <FREQ> [SERIES]``, ``spectrum_mark <A|B> off``
 

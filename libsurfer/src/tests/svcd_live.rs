@@ -455,6 +455,47 @@ fn spectrum_mark_commands_parse() {
 }
 
 #[test]
+fn spectrum_bode_commands_parse() {
+    let _rt = runtime();
+    let f = fixture(&paused(0, 0, Cause::Start));
+    let state = load(&f.store);
+    match parse(&state, "spectrum_ratio_add loop1.raw -o f") {
+        Some(Message::SpectrumRatioAdd {
+            table,
+            num,
+            den,
+            negate: true,
+            plot: None,
+        }) => assert_eq!(
+            (table.as_str(), num.as_str(), den.as_str()),
+            ("loop1.raw", "o", "f")
+        ),
+        m => panic!("{m:?}"),
+    }
+    match parse(&state, "spectrum_ratio_remove pac1.raw out[0] vc[0] 2") {
+        Some(Message::SpectrumRatioRemove {
+            num,
+            den,
+            negate: false,
+            plot: Some(1),
+            ..
+        }) => assert_eq!((num.as_str(), den.as_str()), ("out[0]", "vc[0]")),
+        m => panic!("{m:?}"),
+    }
+    assert!(parse(&state, "spectrum_ratio_add loop1.raw - f").is_none());
+    assert!(parse(&state, "spectrum_ratio_add loop1.raw o").is_none());
+    assert!(parse(&state, "spectrum_ratio_add loop1.raw o f 0").is_none());
+    assert!(matches!(
+        parse(&state, "spectrum_margins on"),
+        Some(Message::SpectrumSetMargins(true))
+    ));
+    assert!(matches!(
+        parse(&state, "spectrum_y bode"),
+        Some(Message::SpectrumSetY(crate::spectrum::YAxis::Bode))
+    ));
+}
+
+#[test]
 fn simulation_commands_parse() {
     let _rt = runtime();
     let f = fixture(&paused(0, 0, Cause::Start));

@@ -4583,6 +4583,40 @@ snapshot_ui!(spectrum_tables_phase, || {
     ])
 });
 
+// ... as a Bode plot: the gain above, the phase below on the same
+// frequency axis; mark A at the corner reads -3 dB and -45° together
+snapshot_ui!(spectrum_tables_bode_view, || {
+    tables_only(vec![
+        column("xyce/rc_ac.raw", "OUT"),
+        column("vacask/ac1.raw", "out"),
+        Message::SpectrumSetY(crate::spectrum::YAxis::Bode),
+        Message::SpectrumSetMark(
+            0,
+            Some(crate::spectrum::SpectrumMark {
+                hz: 159.155e3,
+                series: None,
+            }),
+        ),
+    ])
+});
+
+// A loop gain measured across an injection source, -V(o)/V(f) of
+// vacask/loop.sim (poles at 1 kHz, 1 MHz, 10 MHz), with its margins: 0 dB
+// at 784 kHz with 47.5° of phase margin, -180° at 3.16 MHz with 20.8 dB
+// of gain margin
+snapshot_ui!(spectrum_tables_loop_gain, || {
+    tables_only(vec![
+        Message::SpectrumRatioAdd {
+            table: spice_example("vacask/loop1.raw"),
+            num: "o".to_string(),
+            den: "f".to_string(),
+            negate: true,
+            plot: None,
+        },
+        Message::SpectrumSetMargins(true),
+    ])
+});
+
 // The diode clipper's harmonic balance: the lines of its output, Xyce's
 // two-sided .HB.FD.prn folded to VACASK's one side
 snapshot_ui!(spectrum_tables_hb, || {
