@@ -4,7 +4,7 @@ Surfer's spectrum pane plots the results of SPICE frequency-domain analyses (AC,
 harmonic balance, VACASK's periodic AC) and the ratios of their columns. As a Bode plot it
 shows gain and phase against one log-frequency axis, and it can read a loop gain's phase and
 gain margins off the curve. This page shows how, step by step. The commands are listed in
-[Commands](./commands/README.md#frequency-tables).
+[Commands](./commands/#frequency-tables).
 
 ![The loop gain of a three-pole feedback loop with its margins](images/bode-loop-margins.png)
 
@@ -168,4 +168,4 @@ tables from their files, so a re-run simulation shows its new results.
 | `spectrum_close` | close the pane |
 
 PLOT numbers a file's plots from 1 when it has several (a sweep of sweeps); by default the
-first plot with the column is used. More detail is in [Commands](./commands/README.md#frequency-tables).
+first plot with the column is used. More detail is in [Commands](./commands/#frequency-tables).
