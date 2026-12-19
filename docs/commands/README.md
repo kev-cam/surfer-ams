@@ -424,6 +424,7 @@ its phase crosses -180° (modulo 360°), both found between the sweep's points (
 f).  A state file keeps the tables, columns and ratios shown.  examples/spice has the same
 small circuits run in Xyce and VACASK, and a loop with an injection source
 (vacask/loop.sim).
+A step-by-step guide is [Bode plots and loop gain](../bode.md).
 
 * ``spectrum_table_add <FILE>``
 
