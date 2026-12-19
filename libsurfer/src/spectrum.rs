@@ -2348,6 +2348,18 @@ fn draw_bode(
                 levels.push(360.0 * k - 180.0);
                 k += 1.0;
             }
+            // (and the one each phase margin is measured from, which a
+            // phase that never reaches it does not bring in)
+            let s = MarkSeries {
+                name: &c.name,
+                points: &c.phase,
+                stems: c.stems,
+            };
+            for &(f, pm) in c.margins.iter().flat_map(|m| &m.crossovers) {
+                if let Some([_, ph]) = mark_on(&s, f.log10()) {
+                    levels.push(360.0 * ((ph - pm + 180.0) / 360.0).round() - 180.0);
+                }
+            }
         }
         levels.sort_by(f64::total_cmp);
         levels.dedup();
@@ -2407,7 +2419,12 @@ fn draw_bode(
             }
             draw_bode_marks(plot_ui, &gain_marks);
         });
-    let phase_response = Plot::new("bode phase")
+    let mut phase_plot = Plot::new("bode phase");
+    if let Some(lowest) = levels.first() {
+        // (room below the lowest level, so that it is not the plot's edge)
+        phase_plot = phase_plot.include_y(lowest - 15.0);
+    }
+    let phase_response = phase_plot
         .height(h_phase)
         .link_axis(group, [true, false])
         .link_cursor(group, [true, false])

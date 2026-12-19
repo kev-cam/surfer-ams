@@ -4617,6 +4617,23 @@ snapshot_ui!(spectrum_tables_loop_gain, || {
     ])
 });
 
+// A switching converter's loop gain: VACASK's demo/buck/loop.sim (a
+// 200 kHz buck with a type-III compensator and an injection source),
+// PSS + time-domain PAC, the ratio of the sideband columns out;0 and x;0:
+// 0 dB at 18.4 kHz with 74° of phase margin, the phase never at -180°
+snapshot_ui!(spectrum_tables_buck_loop_gain, || {
+    tables_only(vec![
+        Message::SpectrumRatioAdd {
+            table: spice_example("vacask/buck_loop_pac1.raw"),
+            num: "out[0]".to_string(),
+            den: "x[0]".to_string(),
+            negate: true,
+            plot: None,
+        },
+        Message::SpectrumSetMargins(true),
+    ])
+});
+
 // The diode clipper's harmonic balance: the lines of its output, Xyce's
 // two-sided .HB.FD.prn folded to VACASK's one side
 snapshot_ui!(spectrum_tables_hb, || {
