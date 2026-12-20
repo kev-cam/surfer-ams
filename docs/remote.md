@@ -12,7 +12,7 @@ The recommended way is to use an ssh tunnel to secure the connection. It is desc
 There is a stand-alone binary, *Surver*, that can be compiled, resulting in a much smaller binary and more likely to succeed on systems where Surfer may be hard to install due to GUI dependencies not being installed etc.
 
 > [!tip]
-> There is basically no point in running `surfer server`, as running `surver` does not have any drawbacks. Most likely, support for running Surfer in server mode will be removed and only Surver can be used.</mark>
+> There is basically no point in running `surfer server`, as running `surver` does not have any drawbacks. Most likely, support for running Surfer in server mode will be removed and only Surver can be used.
 
 ## Using remote mode
 
