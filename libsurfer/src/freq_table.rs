@@ -32,6 +32,8 @@ pub enum TableKind {
     Hb,
     /// Anything else against frequency: a curve
     Other,
+    /// The FFT of a stretch of a time signal (the bins): a curve
+    Fft,
 }
 
 impl TableKind {
@@ -55,6 +57,7 @@ impl TableKind {
             TableKind::Noise => "noise",
             TableKind::Hb => "HB",
             TableKind::Other => "table",
+            TableKind::Fft => "FFT",
         }
     }
 }
@@ -565,7 +568,7 @@ pub fn parse_prn(text: &str, name: &str) -> Result<Vec<Plot>, String> {
         TableKind::Hb => "Harmonic Balance (Xyce)",
         TableKind::Noise => "Noise Analysis (Xyce)",
         TableKind::Ac => "AC Analysis (Xyce)",
-        TableKind::Other => "Xyce .prn",
+        TableKind::Other | TableKind::Fft => "Xyce .prn",
     };
     let nruns = runs.len();
     let plots = runs

@@ -446,6 +446,16 @@ pub enum Message {
     SpectrumSetMargins(bool),
     /// At the cursor: mark A (0) or B (1) set, or removed
     SpectrumSetMark(usize, Option<crate::spectrum::SpectrumMark>),
+    /// The FFT of a row (an analog one) added to the spectrum pane
+    SpectrumFftAdd(VariableRef),
+    /// The FFT of a row taken out of the spectrum pane
+    SpectrumFftRemove(VariableRef),
+    /// The window the FFTs are taken with
+    SpectrumFftWindow(crate::fft::FftWindow),
+    /// The number of points of the FFTs (a power of two)
+    SpectrumFftPoints(usize),
+    /// What part of the rows the FFTs are of
+    SpectrumFftSpan(crate::fft::FftSpan),
     SetMeasureDragStart(Option<Pos2>),
     /// Set or clear focus state for a widget identified by id string.
     SetTextEditFocused(String, bool),

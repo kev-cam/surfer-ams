@@ -3893,3 +3893,149 @@ fn an_analog_value_reads_against_the_markers() {
         "{text}"
     );
 }
+
+/// The spectrum pane's FFT of `top.<name>` as it is now (taken again where
+/// what it is of has changed)
+fn fft_of(
+    state: &mut SystemState,
+    name: &str,
+) -> Result<std::sync::Arc<crate::freq_table::Table>, String> {
+    use crate::wave_container::{VariableRef, VariableRefExt};
+    let var = VariableRef::from_hierarchy_string(&format!("top.{name}"));
+    let waves = state.user.waves.as_ref();
+    state.spectrum_view.update_ffts(&state.user.spectrum, waves);
+    state.spectrum_view.table(&crate::fft::fft_key(&var))
+}
+
+/// The FFT of an analog row: two whole periods of `tri` (0 to 1 V and back
+/// every 2 us) between two markers read the triangle's Fourier series, a
+/// cosine of 8·0.5/π² V at 500 kHz starting at its minimum (180°) and
+/// the odd harmonics at 1/k² of it, with its mean at 0 Hz
+#[test]
+fn the_fft_of_a_row_between_two_markers() {
+    use crate::fft::{FftSpan, FftWindow};
+    use crate::wave_container::{VariableRef, VariableRefExt};
+    let _rt = runtime();
+    let mut state = load(&example("examples/svcd/ams-tri.svcd"));
+    waves_only(&mut state);
+    add_analog(&mut state, "tri", AnalogRenderStyle::Step);
+    settle(&mut state);
+    let tri = VariableRef::from_hierarchy_string("top.tri");
+
+    let Some(Message::SpectrumFftAdd(var)) = parse(&state, "spectrum_fft_add top.tri") else {
+        panic!("spectrum_fft_add parses")
+    };
+    assert_eq!(var, tri);
+    state.update(Message::SpectrumFftAdd(var));
+    assert!(state.user.spectrum.open);
+    assert_eq!(state.user.spectrum.ffts, std::slice::from_ref(&tri));
+    assert_eq!(state.user.spectrum.columns.len(), 1);
+    assert_eq!(state.user.spectrum.columns[0].label(1), "top.tri (FFT)");
+    for (cmd, msg) in [
+        (
+            "spectrum_fft_window rectangular",
+            Message::SpectrumFftWindow(FftWindow::Rectangular),
+        ),
+        (
+            "spectrum_fft_span markers",
+            Message::SpectrumFftSpan(FftSpan::Markers),
+        ),
+        (
+            "spectrum_fft_points 16384",
+            Message::SpectrumFftPoints(16384),
+        ),
+    ] {
+        let parsed = parse(&state, cmd).unwrap_or_else(|| panic!("{cmd} parses"));
+        assert_eq!(format!("{parsed:?}"), format!("{msg:?}"));
+        state.update(parsed);
+    }
+    assert!(
+        parse(&state, "spectrum_fft_points 1000").is_none(),
+        "a power of two"
+    );
+    assert!(parse(&state, "spectrum_fft_window kaiser").is_none());
+
+    let err = fft_of(&mut state, "tri").unwrap_err();
+    assert!(err.contains("two markers"), "{err}");
+    for (t, name) in [(0, "a"), (4 * PS_US, "b")] {
+        state.update(Message::AddMarker {
+            time: BigInt::from(t),
+            name: Some(name.to_string()),
+            move_focus: false,
+        });
+    }
+    let table = fft_of(&mut state, "tri").expect("an FFT");
+    let plot = &table.plots[0];
+    assert_eq!(plot.kind, crate::freq_table::TableKind::Fft);
+    assert!(plot.title.contains("16384 points"), "{}", plot.title);
+    assert_eq!(plot.freq.len(), 16384 / 2 + 1);
+    // (bins 1/4 us apart)
+    assert!((plot.freq[1] - 250e3).abs() < 1e-6, "{}", plot.freq[1]);
+    let col = &plot.columns[0];
+    assert_eq!(col.name, "top.tri");
+    let amp = |k: usize| col.power(k).sqrt();
+    let fundamental = 8.0 * 0.5 / (std::f64::consts::PI * std::f64::consts::PI);
+    assert!((amp(0) - 0.5).abs() < 1e-6, "mean {}", amp(0));
+    assert!((amp(2) - fundamental).abs() < 1e-6, "{}", amp(2));
+    assert!((col.phase_deg(2).unwrap().abs() - 180.0).abs() < 1e-3);
+    assert!((amp(6) - fundamental / 9.0).abs() < 1e-6, "{}", amp(6));
+    assert!((amp(10) - fundamental / 25.0).abs() < 1e-6, "{}", amp(10));
+    for k in [1, 3, 4, 5, 8] {
+        assert!(amp(k) < 1e-6, "bin {k}: {}", amp(k));
+    }
+
+    // taken again when what it is of changes: the window
+    state.update(Message::SpectrumFftWindow(FftWindow::Hann));
+    let hann = fft_of(&mut state, "tri").unwrap();
+    assert!(!std::sync::Arc::ptr_eq(&hann, &table));
+    // (and not when nothing has)
+    assert!(std::sync::Arc::ptr_eq(
+        &hann,
+        &fft_of(&mut state, "tri").unwrap()
+    ));
+
+    // the view: what there is of the signal in it
+    state.update(Message::SpectrumFftSpan(FftSpan::View));
+    let view = fft_of(&mut state, "tri").unwrap();
+    assert!(view.plots[0].freq[1] < 250e3);
+
+    // removed with its column, or by command
+    let Some(Message::SpectrumFftRemove(var)) = parse(&state, "spectrum_fft_remove top.tri") else {
+        panic!("spectrum_fft_remove parses")
+    };
+    state.update(Message::SpectrumFftRemove(var));
+    assert!(state.user.spectrum.ffts.is_empty());
+    assert!(state.user.spectrum.columns.is_empty());
+}
+
+/// An FFT of a row that is not an analog one, or not shown, says what to do
+#[test]
+fn the_fft_of_a_row_that_cannot_be_taken_says_why() {
+    use crate::wave_container::{VariableRef, VariableRefExt};
+    let _rt = runtime();
+    let mut state = load(&example("examples/svcd/ams-tri.svcd"));
+    waves_only(&mut state);
+    state.update(Message::SpectrumFftAdd(VariableRef::from_hierarchy_string(
+        "top.tri",
+    )));
+    let err = fft_of(&mut state, "tri").unwrap_err();
+    assert!(err.contains("not shown"), "{err}");
+    state.update(Message::AddVariables(vec![
+        VariableRef::from_hierarchy_string("top.gate"),
+    ]));
+    state.update(Message::SpectrumFftAdd(VariableRef::from_hierarchy_string(
+        "top.gate",
+    )));
+    crate::tests::analog_slope::program::wait_for(
+        &mut state,
+        "gate",
+        SystemState::waves_fully_loaded,
+    );
+    let err = fft_of(&mut state, "gate").unwrap_err();
+    assert!(err.contains("not an analog row"), "{err}");
+    // the column of a table removed: the FFT goes with it
+    let column = state.user.spectrum.columns[0].clone();
+    state.user.spectrum.columns.retain(|c| *c != column);
+    state.user.spectrum.retain_ffts();
+    assert_eq!(state.user.spectrum.ffts.len(), 1);
+}

@@ -290,6 +290,11 @@ pub(crate) fn get_parser(state: &SystemState) -> Command<Message> {
             "spectrum_ratio_add",
             "spectrum_ratio_remove",
             "spectrum_margins",
+            "spectrum_fft_add",
+            "spectrum_fft_remove",
+            "spectrum_fft_window",
+            "spectrum_fft_points",
+            "spectrum_fft_span",
             "spectrum_close",
             "run_command_file",
             "run_command_file_from_url",
@@ -1312,6 +1317,53 @@ pub(crate) fn get_parser(state: &SystemState) -> Command<Message> {
                         }),
                     )
                 }
+                "spectrum_fft_add" | "spectrum_fft_remove" => {
+                    let add = query == "spectrum_fft_add";
+                    single_word(
+                        variables.clone(),
+                        Box::new(move |word| {
+                            let word = word.trim();
+                            if word.is_empty() {
+                                return None;
+                            }
+                            let var = VariableRef::from_hierarchy_string(word);
+                            Some(Command::Terminal(if add {
+                                Message::SpectrumFftAdd(var)
+                            } else {
+                                Message::SpectrumFftRemove(var)
+                            }))
+                        }),
+                    )
+                }
+                "spectrum_fft_window" => single_word(
+                    crate::fft::FftWindow::ALL
+                        .iter()
+                        .map(|w| w.name().to_string())
+                        .collect(),
+                    Box::new(|word| {
+                        crate::fft::FftWindow::parse(word.trim())
+                            .map(|w| Command::Terminal(Message::SpectrumFftWindow(w)))
+                    }),
+                ),
+                "spectrum_fft_points" => single_word(
+                    crate::fft::FFT_POINTS
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect(),
+                    Box::new(|word| {
+                        let n = word.trim().parse::<usize>().ok()?;
+                        crate::fft::FFT_POINTS
+                            .contains(&n)
+                            .then_some(Command::Terminal(Message::SpectrumFftPoints(n)))
+                    }),
+                ),
+                "spectrum_fft_span" => single_word(
+                    vec!["view".to_string(), "markers".to_string()],
+                    Box::new(|word| {
+                        crate::fft::FftSpan::parse(word.trim())
+                            .map(|s| Command::Terminal(Message::SpectrumFftSpan(s)))
+                    }),
+                ),
                 "spectrum_margins" => single_word(
                     vec!["on".to_string(), "off".to_string()],
                     Box::new(|word| match word.trim() {

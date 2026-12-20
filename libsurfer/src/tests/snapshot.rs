@@ -4099,6 +4099,34 @@ fn triangle() -> SystemState {
 #[cfg(all(not(windows), not(target_arch = "wasm32")))]
 snapshot_ui! {analog_slope_triangle, triangle}
 
+// The FFT of the triangle between markers at 0 and 4 us, two whole periods
+// with no jump (rectangular window, log f, dB): the mean at 0 Hz is off
+// the axis, the lines at 500 kHz and its odd harmonics falling 40 dB a
+// decade (8/(pi^2 k^2) of 0.5 V: -7.8 dBV at 500 kHz, -26.9 dBV at 1.5 MHz)
+#[cfg(all(not(windows), not(target_arch = "wasm32")))]
+snapshot_ui!(spectrum_fft_triangle, || {
+    use crate::wave_container::{VariableRef, VariableRefExt};
+    let mut state = triangle();
+    for (t, name) in [(0u64, "a"), (4_000_000, "b")] {
+        state.update(Message::AddMarker {
+            time: BigInt::from(t),
+            name: Some(name.to_string()),
+            move_focus: false,
+        });
+    }
+    for msg in [
+        Message::SpectrumFftAdd(VariableRef::from_hierarchy_string("top.tri")),
+        Message::SpectrumFftWindow(crate::fft::FftWindow::Rectangular),
+        Message::SpectrumFftSpan(crate::fft::FftSpan::Markers),
+        Message::SpectrumFftPoints(1024),
+        Message::SpectrumSetLogF(true),
+    ] {
+        state.update(msg);
+    }
+    state.user.spectrum.scale = crate::spectrum::PowerScale::Db;
+    state
+});
+
 // The same in a narrow window with four times the run in view: less than a
 // pixel per ramp, so bars from the least to the greatest value in each
 // pixel, the tops before the jumps included.

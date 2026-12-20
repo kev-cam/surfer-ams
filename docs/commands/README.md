@@ -484,6 +484,25 @@ A step-by-step guide is [Bode plots and loop gain](../bode.md).
   Δf and the difference in dB (in dB a decade on a log axis), the ratio of
   magnitudes, or the difference of phases in degrees.
 
+* ``spectrum_fft_add <VARIABLE>``, ``spectrum_fft_remove <VARIABLE>``
+
+  The FFT of an analog row in the spectrum pane, or taken out of it (see
+  [The spectrum of a time signal](../fft.md)).
+
+* ``spectrum_fft_window rectangular | hann | blackman-harris``
+
+  The window the FFTs are taken with.
+
+* ``spectrum_fft_points <N>``
+
+  The number of samples of the FFTs: 1024, 4096, 16384, 65536, 262144 or
+  1048576.
+
+* ``spectrum_fft_span view | markers``
+
+  The FFTs of what the waveform view shows, or of the span between the two
+  markers with the lowest numbers.
+
 ## Viewports
 
 * ``viewport_add``

@@ -40,11 +40,15 @@ use egui_plot::{
 use num::{BigInt, BigUint, ToPrimitive};
 use surfer_translation_types::VariableValue;
 
+use crate::fft::{
+    FFT_KEY_PREFIX, FFT_POINTS, FftSettings, FftSource, FftSpan, FftWindow, fft_key, fft_source,
+    take_fft,
+};
 use crate::freq_table::{Plot as TablePlot, Table, TableKind, unwrap_deg};
 use crate::message::Message;
 use crate::system_state::SystemState;
 use crate::time::{TimeFormatter, TimeUnit};
-use crate::wave_container::{ScopeRef, ScopeRefExt, VariableRef, WaveContainer};
+use crate::wave_container::{ScopeRef, ScopeRefExt, VariableRef, VariableRefExt, WaveContainer};
 use crate::wave_data::WaveData;
 
 /// The names a line's two parts go by: (real part, imaginary part)
@@ -788,6 +792,11 @@ pub struct SpectrumPane {
     /// At the cursor: the marks A and B (a click, and a shift- or
     /// right-click, on the plot), read out with what lies between them
     pub marks: [Option<SpectrumMark>; 2],
+    /// The rows whose FFTs are shown (each a table of one column, under
+    /// `fft::fft_key`), in the order they were added
+    pub ffts: Vec<VariableRef>,
+    /// How the FFTs are taken
+    pub fft: FftSettings,
 }
 
 /// A mark on the plot at the cursor: a frequency, and the series it reads
@@ -968,6 +977,9 @@ impl TableColumn {
     /// when the file has several)
     #[must_use]
     pub fn label(&self, plots: usize) -> String {
+        if self.table.starts_with(FFT_KEY_PREFIX) {
+            return format!("{} (FFT)", self.name());
+        }
         let file = file_name(&self.table);
         if plots > 1 {
             format!("{} ({file}, {})", self.name(), self.plot + 1)
@@ -1175,6 +1187,8 @@ impl Default for SpectrumPane {
             y: YAxis::default(),
             margins: false,
             marks: [None, None],
+            ffts: vec![],
+            fft: FftSettings::default(),
         }
     }
 }
@@ -1190,15 +1204,87 @@ pub struct SpectrumView {
     tables: HashMap<String, Result<Arc<Table>, String>>,
     /// The filter of the columns in the Add… menu
     column_filter: String,
+    /// What each FFT in `tables` was taken of, by key: taken again when
+    /// that changes
+    ffts: HashMap<String, FftTaken>,
+}
+
+/// What an FFT was taken of
+struct FftTaken {
+    entry: Arc<crate::analog_signal_cache::AnalogCacheEntry>,
+    t0: u64,
+    t1: u64,
+    interpolated: bool,
+    settings: FftSettings,
 }
 
 impl SpectrumView {
     /// The table at `path`, read the first time it is asked for
     pub fn table(&mut self, path: &str) -> Result<Arc<Table>, String> {
+        if path.starts_with(FFT_KEY_PREFIX) {
+            // (taken by `update_fft`, never read)
+            return self
+                .tables
+                .get(path)
+                .cloned()
+                .unwrap_or_else(|| Err("not taken yet".to_string()));
+        }
         self.tables
             .entry(path.to_string())
             .or_insert_with(|| read_table(path))
             .clone()
+    }
+
+    /// The FFTs of `pane`, each taken again where what it is of has changed
+    /// since (on every frame the pane is drawn)
+    pub fn update_ffts(&mut self, pane: &SpectrumPane, waves: Option<&WaveData>) {
+        for var in &pane.ffts {
+            let src = waves
+                .ok_or_else(|| "no waveform".to_string())
+                .and_then(|w| fft_source(w, var, pane.fft.span));
+            self.update_fft(var, src, pane.fft);
+        }
+    }
+
+    /// The FFT of `var` taken again where what it is of has changed since
+    /// (or the reason there is none)
+    pub fn update_fft(
+        &mut self,
+        var: &VariableRef,
+        src: Result<FftSource, String>,
+        settings: FftSettings,
+    ) {
+        let key = fft_key(var);
+        let src = match src {
+            Ok(src) => src,
+            Err(e) => {
+                self.ffts.remove(&key);
+                self.tables.insert(key, Err(e));
+                return;
+            }
+        };
+        let same = self.ffts.get(&key).is_some_and(|taken| {
+            Arc::ptr_eq(&taken.entry, &src.entry)
+                && taken.t0 == src.t0
+                && taken.t1 == src.t1
+                && taken.interpolated == src.interpolated
+                && taken.settings == settings
+        });
+        if same && self.tables.contains_key(&key) {
+            return;
+        }
+        let table = take_fft(&src, &var.full_path_string(), settings).map(Arc::new);
+        self.tables.insert(key.clone(), table);
+        self.ffts.insert(
+            key,
+            FftTaken {
+                entry: src.entry,
+                t0: src.t0,
+                t1: src.t1,
+                interpolated: src.interpolated,
+                settings,
+            },
+        );
     }
 
     /// The table at `path` read again (when it is added again)
@@ -1284,6 +1370,39 @@ impl SpectrumPane {
     pub fn remove_table(&mut self, path: &str) {
         self.tables.retain(|t| t != path);
         self.columns.retain(|c| c.table != path);
+        self.retain_ffts();
+    }
+
+    /// The FFT of `var` added (its one column shown)
+    pub fn add_fft(&mut self, var: VariableRef) {
+        let column = TableColumn {
+            table: fft_key(&var),
+            plot: 0,
+            column: var.full_path_string(),
+            ..TableColumn::default()
+        };
+        if !self.columns.contains(&column) {
+            self.columns.push(column);
+        }
+        if !self.ffts.contains(&var) {
+            self.ffts.push(var);
+        }
+        self.open = true;
+    }
+
+    /// The FFT of `var` removed
+    pub fn remove_fft(&mut self, var: &VariableRef) {
+        let key = fft_key(var);
+        self.columns.retain(|c| c.table != key);
+        self.retain_ffts();
+    }
+
+    /// Only the FFTs whose column is shown kept (the column is all there is
+    /// of one)
+    pub fn retain_ffts(&mut self) {
+        let columns = &self.columns;
+        self.ffts
+            .retain(|v| columns.iter().any(|c| c.table == fft_key(v)));
     }
 
     pub fn remove(&mut self, scope: &ScopeRef) {
@@ -1342,6 +1461,7 @@ impl SystemState {
         let mut add = None;
         let mut add_column = None;
         let mut remove_table = None;
+        let mut add_fft = None;
         ui.horizontal(|ui| {
             ui.strong("Spectrum");
             ui.selectable_value(&mut pane.mode, SpectrumMode::AtCursor, "At cursor")
@@ -1408,6 +1528,39 @@ impl SystemState {
                 )
                 .on_hover_text("the range shown below the peak");
             }
+            if !pane.ffts.is_empty() {
+                ui.separator();
+                ui.label("FFT");
+                egui::ComboBox::from_id_salt("fft window")
+                    .selected_text(pane.fft.window.label())
+                    .show_ui(ui, |ui| {
+                        for w in FftWindow::ALL {
+                            ui.selectable_value(&mut pane.fft.window, w, w.label());
+                        }
+                    })
+                    .response
+                    .on_hover_text("the window the samples are weighed with");
+                egui::ComboBox::from_id_salt("fft points")
+                    .selected_text(pane.fft.points.to_string())
+                    .show_ui(ui, |ui| {
+                        for n in FFT_POINTS {
+                            ui.selectable_value(&mut pane.fft.points, n, n.to_string());
+                        }
+                    })
+                    .response
+                    .on_hover_text("samples taken evenly over the span");
+                egui::ComboBox::from_id_salt("fft span")
+                    .selected_text(match pane.fft.span {
+                        FftSpan::View => "view",
+                        FftSpan::Markers => "markers",
+                    })
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut pane.fft.span, FftSpan::View, "view")
+                            .on_hover_text("what the waveform view shows");
+                        ui.selectable_value(&mut pane.fft.span, FftSpan::Markers, "markers")
+                            .on_hover_text("between the two markers with the lowest numbers");
+                    });
+            }
             ui.separator();
             ui.menu_button("Add…", |ui| {
                 if let Some(wc) = wc {
@@ -1439,6 +1592,23 @@ impl SystemState {
                         }
                     }
                     ui.separator();
+                }
+                if let Some(waves) = waves {
+                    let rows = analog_rows(waves)
+                        .into_iter()
+                        .filter(|v| !pane.ffts.contains(v))
+                        .collect::<Vec<_>>();
+                    ui.menu_button("FFT of a row", |ui| {
+                        if rows.is_empty() {
+                            ui.label("No analog rows: show a signal as one (Analog → Step or Interpolated in its menu)");
+                        }
+                        for var in rows {
+                            if ui.button(var.full_path_string()).clicked() {
+                                add_fft = Some(var);
+                                ui.close();
+                            }
+                        }
+                    });
                 }
                 #[cfg(not(target_arch = "wasm32"))]
                 if ui
@@ -1589,6 +1759,10 @@ impl SystemState {
         if let Some(path) = remove_table {
             pane.remove_table(&path);
         }
+        if let Some(var) = add_fft {
+            pane.add_fft(var);
+        }
+        view.update_ffts(pane, waves);
 
         // the spectra shown
         let records: Vec<SpectrumRecord> = match wc {
@@ -1695,8 +1869,13 @@ impl SystemState {
                                         if complex { "" } else { ", real" }
                                     )
                                 });
+                            let hover = if c.table.starts_with(FFT_KEY_PREFIX) {
+                                t.plots.first().map_or(String::new(), |p| p.title.clone())
+                            } else {
+                                c.table.clone()
+                            };
                             ui.colored_label(color, c.label(t.plots.len()))
-                                .on_hover_text(c.table.as_str());
+                                .on_hover_text(hover);
                             ui.label(what);
                         }
                         Err(e) => {
@@ -1713,6 +1892,7 @@ impl SystemState {
         }
         if let Some(column) = remove_column {
             pane.columns.retain(|c| *c != column);
+            pane.retain_ffts();
         }
 
         match pane.mode {
@@ -2772,6 +2952,21 @@ pub fn power_text(waves: &WaveData, variable: &VariableRef, t: u64) -> Option<St
     })
 }
 
+/// The variables shown as analog rows, in the order of the rows (each once)
+fn analog_rows(waves: &WaveData) -> Vec<VariableRef> {
+    let mut vars: Vec<VariableRef> = vec![];
+    for node in waves.items_tree.iter_visible() {
+        if let Some(crate::displayed_item::DisplayedItem::Variable(v)) =
+            waves.displayed_items.get(&node.item_ref)
+            && v.analog.is_some()
+            && !vars.contains(&v.variable_ref)
+        {
+            vars.push(v.variable_ref.clone());
+        }
+    }
+    vars
+}
+
 #[cfg(test)]
 mod pane_tests {
     use super::*;
@@ -2817,6 +3012,19 @@ mod pane_tests {
         // a pane saved before tables were kept
         let old: SpectrumPane = ron::from_str("(open: true, range_db: 60.0)").unwrap();
         assert!(old.open && old.columns.is_empty() && old.range_db == 60.0);
+        // (and before FFTs)
+        assert!(old.ffts.is_empty() && old.fft == FftSettings::default());
+        // FFTs and their settings kept
+        let mut pane = SpectrumPane::default();
+        pane.add_fft(VariableRef::from_hierarchy_string("top.out"));
+        pane.fft = FftSettings {
+            window: FftWindow::BlackmanHarris,
+            points: 65536,
+            span: FftSpan::Markers,
+        };
+        let back: SpectrumPane = ron::from_str(&ron::to_string(&pane).unwrap()).unwrap();
+        assert_eq!(back, pane);
+        assert_eq!(back.columns[0].table, "fft:top.out");
     }
 
     fn ac_store() -> std::path::PathBuf {

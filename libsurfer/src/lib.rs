@@ -22,6 +22,7 @@ pub mod dialog;
 pub mod displayed_item;
 pub mod displayed_item_tree;
 pub mod drawing_canvas;
+pub mod fft;
 pub mod file_dialog;
 pub mod file_history;
 pub mod file_watcher;
@@ -885,6 +886,29 @@ impl SystemState {
                         && c.negate == negate
                         && plot.is_none_or(|p| p == c.plot))
                 });
+            }
+            Message::SpectrumFftAdd(var) => {
+                self.user.spectrum.add_fft(var);
+                self.user.spectrum.mode = crate::spectrum::SpectrumMode::AtCursor;
+            }
+            Message::SpectrumFftRemove(var) => {
+                self.user.spectrum.remove_fft(&var);
+            }
+            Message::SpectrumFftWindow(window) => {
+                self.user.spectrum.fft.window = window;
+            }
+            Message::SpectrumFftPoints(points) => {
+                if crate::fft::FFT_POINTS.contains(&points) {
+                    self.user.spectrum.fft.points = points;
+                } else {
+                    warn!(
+                        "FFT points: one of {}",
+                        crate::fft::FFT_POINTS.iter().join(", ")
+                    );
+                }
+            }
+            Message::SpectrumFftSpan(span) => {
+                self.user.spectrum.fft.span = span;
             }
             Message::SpectrumSetMargins(on) => {
                 self.user.spectrum.margins = on;

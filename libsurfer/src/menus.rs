@@ -984,6 +984,17 @@ impl SystemState {
         {
             msgs.push(Message::SetAnalogPoints(group_target, points));
         }
+        if current.is_some()
+            && ui
+                .button("FFT")
+                .on_hover_text(
+                    "Its spectrum in the spectrum pane, over the view or between two markers",
+                )
+                .clicked()
+        {
+            msgs.push(Message::SpectrumFftAdd(variable.variable_ref.clone()));
+            ui.close();
+        }
 
         ui.separator();
 

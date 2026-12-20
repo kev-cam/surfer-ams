@@ -615,6 +615,46 @@ impl AnalogSignalCache {
         }
     }
 
+    /// The time of the first sample (a cache has one at least)
+    #[must_use]
+    pub fn first_time(&self) -> u64 {
+        self.rmq.timestamps[0]
+    }
+
+    /// [`Self::shown_value_at`] at `t + frac` ticks, `frac` in `0..1`: the
+    /// value between two ticks, along the slope of a level + slope event, or
+    /// on the line between two samples where `interpolated`
+    #[must_use]
+    pub fn shown_value_at_frac(&self, t: u64, frac: f64, interpolated: bool) -> Option<f64> {
+        if frac <= 0.0 {
+            return self.shown_value_at(t, interpolated);
+        }
+        let piece = self.piece_at(t)?;
+        let ticks = (t - piece.t0) as f64 + frac;
+        if self.has_slopes() {
+            if piece.slope == 0.0 {
+                return Some(piece.v0);
+            }
+            return Some(piece.v0 + piece.slope * ticks * self.rmq.tick_seconds);
+        }
+        match piece.t1 {
+            Some(t1) if interpolated && t1 > piece.t0 => {
+                let v1 = self.value_at(t1)?;
+                if !(piece.v0.is_finite() && v1.is_finite()) {
+                    return Some(piece.v0);
+                }
+                Some(piece.v0 + (v1 - piece.v0) * (ticks / (t1 - piece.t0) as f64))
+            }
+            _ => Some(piece.v0),
+        }
+    }
+
+    /// A cache of these samples (levels), for tests elsewhere
+    #[cfg(test)]
+    pub(crate) fn of_samples(samples: Vec<(u64, f64)>, max_timestamp: u64) -> Self {
+        Self::from_rmq(SignalRMQ::new(samples, 4), max_timestamp).expect("samples")
+    }
+
     /// The samples whose times are in `start..=end`, as (time, value), in
     /// order; `None` where there are more than `most` of them
     #[must_use]
@@ -1646,5 +1686,20 @@ mod shown_value_tests {
         // (the last sample holds)
         assert_eq!(c.shown_value_at(99, true), Some(5.0));
         assert_eq!(c.shown_value_at(5, true), None);
+    }
+
+    #[test]
+    fn shown_value_between_ticks() {
+        let c = cache(&[(10, 1.0), (20, 3.0), (30, 5.0)]);
+        assert_eq!(c.shown_value_at_frac(15, 0.5, false), Some(1.0));
+        assert_eq!(c.shown_value_at_frac(15, 0.5, true), Some(2.1));
+        assert_eq!(c.shown_value_at_frac(15, 0.0, true), Some(2.0));
+        assert_eq!(c.shown_value_at_frac(9, 0.5, true), None);
+        // along the slope of a level + slope event (2 per second, a tick a
+        // quarter second)
+        let rmq = SignalRMQ::from_arrays(vec![0, 10], vec![1.0, 7.0], vec![2.0, 0.0], 0.25, 4);
+        let c = AnalogSignalCache::from_rmq(rmq, 100).unwrap();
+        assert_eq!(c.shown_value_at_frac(2, 0.5, false), Some(2.25));
+        assert_eq!(c.shown_value_at_frac(12, 0.5, true), Some(7.0));
     }
 }

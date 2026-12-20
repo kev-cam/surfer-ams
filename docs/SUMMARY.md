@@ -4,6 +4,7 @@
 - [Commands](./commands/README.md)
 - [Cursors and markers](cursors.md)
 - [Bode plots and loop gain](bode.md)
+- [The spectrum of a time signal (FFT)](fft.md)
 - [Mouse gestures](mousegestures.md)
 - [Remote file access](remote.md)
 - [Translators](./plugins/README.md)
