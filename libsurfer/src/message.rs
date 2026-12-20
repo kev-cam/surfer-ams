@@ -599,6 +599,9 @@ pub enum Message {
         MessageTarget<VisibleItemIndex>,
         crate::displayed_item::AnalogView,
     ),
+    /// A dot at each data point of the rows, or none (making them analog
+    /// rows if they are not), their other analog settings kept
+    SetAnalogPoints(MessageTarget<VisibleItemIndex>, bool),
     /// The thresholds (low, high) of the logic view of the rows; `None`:
     /// 30 % and 70 % of each signal's range
     SetLogicThresholds(MessageTarget<VisibleItemIndex>, Option<(f64, f64)>),

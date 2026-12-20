@@ -155,6 +155,12 @@ Not all commands are available unless a file is loaded. Also, some commands are 
   data is not stable highlighted) or as the power of the spectrum record the
   signal is a field of (see Spectra).
 
+* ``item_set_analog_points on | off``
+
+  A dot at each data point of the selected analog rows, where the samples
+  in view are far enough apart to be seen, or none.  The rows that are not
+  analog yet become analog rows.
+
 * ``item_set_logic_thresholds auto | <LEVEL> | <LOW> <HIGH>``
 
   The thresholds of the logic view of the selected signals: below LOW is

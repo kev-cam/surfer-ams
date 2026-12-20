@@ -18,6 +18,7 @@ use emath::{Align2, Pos2, Rect, Vec2};
 use epaint::{CornerRadius, PathShape, Stroke};
 use num::{BigInt, ToPrimitive};
 use std::collections::HashMap;
+use std::fmt::Write as _;
 use surfer_translation_types::NumericRange;
 
 pub enum AnalogDrawingCommand {
@@ -194,6 +195,14 @@ pub(crate) fn variable_analog_draw_commands(
         .physical_unit(&displayed_variable.variable_ref)
         .filter(|unit| !unit.trim().is_empty());
     let mut analog_commands = builder.build();
+    // (the dots of the data points, where they are asked for)
+    if render_mode.settings.show_points
+        && let AnalogDrawingCommands::Ready { points, .. } = &mut analog_commands
+    {
+        let cap =
+            (rebuild || wave_container.signals_behind_time_table()).then_some(cache.max_timestamp);
+        *points = data_points(cache, viewport, range, view_width, cap);
+    }
     // (the other run's line in this row, when two runs are compared)
     if let AnalogDrawingCommands::Ready { compare, .. } = &mut analog_commands {
         *compare = compare_commands(
@@ -263,6 +272,46 @@ fn compare_commands(
     matches!(built, AnalogDrawingCommands::Ready { .. }).then_some(built)
 }
 
+/// Data points closer together than this, pixels on average, are not
+/// dotted: the dots would be one line
+const POINTS_MIN_SPACING: f32 = 4.0;
+
+/// The data points of `cache` in view, as (pixel, value), drawn no further
+/// than `cap` (an out-of-date cache's end); none where there are more than
+/// one per `POINTS_MIN_SPACING` pixels
+fn data_points(
+    cache: &AnalogSignalCache,
+    viewport: &Viewport,
+    range: &TimeRange,
+    view_width: f32,
+    cap: Option<u64>,
+) -> Vec<(f32, f64)> {
+    let time_at = |px: f64| {
+        viewport
+            .as_absolute_time(px, view_width, range)
+            .0
+            .to_u64()
+            .unwrap_or(0)
+    };
+    let start = time_at(0.0);
+    let mut end = time_at(f64::from(view_width));
+    if let Some(cap) = cap {
+        end = end.min(cap);
+    }
+    let most = (view_width / POINTS_MIN_SPACING).max(0.0) as usize;
+    cache
+        .samples_in(start, end, most)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(t, v)| {
+            (
+                viewport.pixel_from_time(&BigInt::from(t), view_width, range),
+                v,
+            )
+        })
+        .collect()
+}
+
 /// Render analog waveform from pre-computed commands.
 pub fn draw_analog(
     analog_commands: &AnalogDrawingCommands,
@@ -289,6 +338,7 @@ pub fn draw_analog(
         analog_settings,
         unit,
         compare,
+        points,
     } = analog_commands
     else {
         draw_building_indicator(offset, height_scaling_factor, ctx);
@@ -323,6 +373,23 @@ pub fn draw_analog(
         analog_settings,
     );
 
+    let render_ctx = RenderContext::new(
+        color,
+        min_val,
+        max_val,
+        *min_valid_pixel,
+        *max_valid_pixel,
+        offset,
+        height_scaling_factor,
+        brightness_shift,
+        ctx,
+    );
+    // (the grid of the scale goes under the lines)
+    let ticks = scale_ticks(&render_ctx, ctx);
+    if let Some((ticks, _)) = &ticks {
+        draw_grid(&render_ctx, ticks, ctx);
+    }
+
     if let Some((_, values, (lo_px, hi_px))) = other {
         let faint = ctx.theme.foreground.gamma_multiply(0.45);
         let other_ctx = RenderContext::new(
@@ -348,18 +415,6 @@ pub fn draw_analog(
         }
     }
 
-    let render_ctx = RenderContext::new(
-        color,
-        min_val,
-        max_val,
-        *min_valid_pixel,
-        *max_valid_pixel,
-        offset,
-        height_scaling_factor,
-        brightness_shift,
-        ctx,
-    );
-
     // Use the appropriate strategy based on settings
     match analog_settings.render_style {
         crate::displayed_item::AnalogRenderStyle::Step => {
@@ -372,7 +427,30 @@ pub fn draw_analog(
         }
     }
 
-    draw_amplitude_labels(&render_ctx, unit.as_deref(), ctx);
+    draw_points(&render_ctx, points, ctx);
+
+    match &ticks {
+        Some((ticks, step_exp)) => {
+            draw_tick_labels(&render_ctx, ticks, *step_exp, unit.as_deref(), ctx);
+        }
+        None => draw_amplitude_labels(&render_ctx, unit.as_deref(), ctx),
+    }
+}
+
+/// The radius of the dot at a data point, points
+const POINT_RADIUS: f32 = 2.5;
+
+/// The dots of the data points (`AnalogSettings::show_points`): one at each
+/// sample, where its value is.  The builder leaves `points` empty where
+/// they are too close together to be told apart.
+fn draw_points(render_ctx: &RenderContext, points: &[(f32, f64)], ctx: &mut DrawingContext) {
+    for &(px, value) in points {
+        if value.is_finite() {
+            let at = render_ctx.to_screen(px, value, ctx);
+            ctx.painter
+                .circle_filled(at, POINT_RADIUS, render_ctx.stroke.color);
+        }
+    }
 }
 
 /// Draw a building indicator with animated dots while analog cache is being built.
@@ -933,6 +1011,7 @@ impl<'a> CommandBuilder<'a> {
             analog_settings: self.analog_settings,
             unit: self.unit,
             compare: None,
+            points: vec![],
         }
     }
 
@@ -996,6 +1075,7 @@ impl<'a> CommandBuilder<'a> {
             analog_settings: self.analog_settings,
             unit: self.unit,
             compare: None,
+            points: vec![],
         }
     }
 }
@@ -1729,6 +1809,243 @@ fn draw_amplitude_labels(render_ctx: &RenderContext, unit: Option<&str>, ctx: &m
             .rect_filled(min_rect, CornerRadius::same(2), bg_color);
         ctx.painter
             .text(min_pos, Align2::LEFT_BOTTOM, min_text, font, text_color);
+    }
+}
+
+/// A quantity to four significant digits, with the SI prefix of its unit
+/// where the unit takes one ("134.0 mV", "2.500 V"; "1.234e7" without a
+/// unit): how a value read off a row is said
+pub(crate) fn format_quantity(value: f64, unit: Option<&str>) -> String {
+    if !value.is_finite() {
+        return format!("{value}");
+    }
+    let range_exp = if value == 0.0 {
+        0
+    } else {
+        Decimal::of(value).exp - 2
+    };
+    let (number, after) = amplitude_label(value, range_exp, unit);
+    format!("{number}{after}")
+}
+
+/// What a row reads at the cursor against each marker: the value at each,
+/// and the difference with the slope between them.  `cursor`: the cursor's
+/// time as text and the value there; `markers`: each marker's name, time as
+/// text, value there and time from it to the cursor in seconds.
+pub(crate) fn marker_delta_text(
+    cursor: (&str, f64),
+    markers: &[(String, String, f64, f64)],
+    unit: Option<&str>,
+) -> String {
+    let mut text = format!("Cursor ({}): {}", cursor.0, format_quantity(cursor.1, unit));
+    for (name, time, value, dt) in markers {
+        let dy = cursor.1 - value;
+        let _ = write!(
+            text,
+            "\n{name} ({time}): {}\n    Δ cursor − marker: {}{}",
+            format_quantity(*value, unit),
+            if dy > 0.0 { "+" } else { "" },
+            format_quantity(dy, unit)
+        );
+        if *dt != 0.0 && dy.is_finite() {
+            let _ = write!(text, ", slope {}/s", format_quantity(dy / dt, unit));
+        }
+    }
+    text
+}
+
+/// The height a row has for each tick of its scale, in lines of text: no
+/// more ticks than leave this much room for each
+const TICK_SPACING_LINES: f32 = 2.2;
+/// The most ticks a scale has, however tall its row
+const MOST_TICKS: usize = 7;
+
+/// The values of the ticks of a scale from `min` to `max`, at most `most`
+/// of them: the multiples, between the two, of a step of 1, 2 or 5 times a
+/// power of ten, the smallest such step that leaves no more than `most`.
+/// Returned with the power of ten of the step.  `None` where not two fit:
+/// bounds that are no numbers, or not in order, or too few ticks asked for.
+fn tick_values(min: f64, max: f64, most: usize) -> Option<(Vec<f64>, i32)> {
+    if !(min.is_finite() && max.is_finite()) || max <= min || most < 2 {
+        return None;
+    }
+    let raw = (max - min) / (most - 1) as f64;
+    if !(raw.is_finite() && raw > 0.0) {
+        return None;
+    }
+    // (log10 can be a hair off at a power of ten: the next mantissa up
+    // covers it)
+    let mut exp = raw.log10().floor() as i32;
+    let (step, step_exp) = loop {
+        let power = 10f64.powi(exp);
+        if let Some(m) = [1.0, 2.0, 5.0]
+            .into_iter()
+            .find(|m| m * power >= raw * (1.0 - 1e-9))
+        {
+            break (m * power, exp);
+        }
+        exp += 1;
+    };
+    if !(step.is_finite() && step > 0.0) {
+        return None;
+    }
+    let first = (min / step - 1e-9).ceil();
+    let last = (max / step + 1e-9).floor();
+    if !(first.is_finite() && last.is_finite()) || last < first + 1.0 {
+        return None;
+    }
+    // (k times the step, not a sum, so that no error builds up; a tick a
+    // rounding away from zero is zero)
+    let ticks: Vec<f64> = (first as i64..=last as i64)
+        .map(|k| k as f64 * step)
+        .map(|v| if v.abs() < step * 1e-9 { 0.0 } else { v })
+        .collect();
+    (ticks.len() <= most).then_some((ticks, step_exp))
+}
+
+/// The labels of the ticks `ticks`, whose step is a power of ten times 1, 2
+/// or 5 with `step_exp` its power (see [`tick_values`]), each as (number,
+/// what follows it).  All of them are written alike, with the decimals that
+/// tell one tick from the next and no more: with one SI prefix of the unit
+/// where it takes one, written out where the largest is from 0.001 to
+/// 9999, and with one exponent elsewhere.
+fn tick_labels(ticks: &[f64], step_exp: i32, unit: Option<&str>) -> Vec<(String, String)> {
+    let plain_unit = unit.map_or_else(String::new, |unit| format!(" {unit}"));
+    let largest = ticks.iter().fold(0.0f64, |a, v| a.max(v.abs()));
+    let largest_exp = if largest > 0.0 {
+        Decimal::of(largest).exp
+    } else {
+        step_exp
+    };
+    let prefixed = unit.is_some_and(takes_si_prefix);
+    let prefix_shift = largest_exp.div_euclid(3) * 3;
+    // (the power of ten the numbers are divided by, what follows each
+    // number, and whether that power is written as an exponent)
+    let (shift, after, exponent) = match (prefixed, si_prefix(prefix_shift)) {
+        (true, Some(prefix)) => (
+            prefix_shift,
+            format!(" {prefix}{}", unit.unwrap_or_default()),
+            false,
+        ),
+        _ if largest == 0.0
+            || (SCIENTIFIC_THRESHOLD_LOW..SCIENTIFIC_THRESHOLD_HIGH).contains(&largest) =>
+        {
+            (0, plain_unit.clone(), false)
+        }
+        _ => (largest_exp, plain_unit.clone(), true),
+    };
+    let decimals = usize::try_from(shift - step_exp).unwrap_or(0);
+    ticks
+        .iter()
+        .map(|&value| {
+            // (zero is zero in any prefix: it has the unit as it is)
+            if value == 0.0 {
+                let number = if exponent || shift != 0 {
+                    "0".to_string()
+                } else {
+                    Decimal {
+                        digits: vec![0],
+                        exp: 0,
+                    }
+                    .fixed(0, decimals)
+                };
+                return (number, plain_unit.clone());
+            }
+            let number = {
+                let fixed = Decimal::of(value).fixed(shift, decimals);
+                // (a number that rounds to nothing has no sign)
+                let sign = if value < 0.0 && fixed.bytes().any(|b| (b'1'..=b'9').contains(&b)) {
+                    "-"
+                } else {
+                    ""
+                };
+                if exponent {
+                    format!("{sign}{fixed}e{shift}")
+                } else {
+                    format!("{sign}{fixed}")
+                }
+            };
+            (number, after.clone())
+        })
+        .collect()
+}
+
+/// The ticks of the scale of a row, as [`tick_values`] has them, where the
+/// row is tall enough for a scale of two or more (`None`: it has only the
+/// labels of its two ends, [`draw_amplitude_labels`])
+fn scale_ticks(render_ctx: &RenderContext, ctx: &DrawingContext) -> Option<(Vec<f64>, i32)> {
+    const SPLIT_LABEL_HEIGHT_THRESHOLD: f32 = 2.0;
+    if render_ctx.height_scale < SPLIT_LABEL_HEIGHT_THRESHOLD {
+        return None;
+    }
+    let height = render_ctx.line_height * render_ctx.height_scale;
+    let per_tick = ctx.cfg.text_size * TICK_SPACING_LINES;
+    if !(height.is_finite() && per_tick > 0.0) {
+        return None;
+    }
+    let most = ((height / per_tick).floor() as usize).min(MOST_TICKS);
+    tick_values(render_ctx.min_val, render_ctx.max_val, most)
+}
+
+/// The lines of the grid of a row's scale, faint, across the canvas
+fn draw_grid(render_ctx: &RenderContext, ticks: &[f64], ctx: &mut DrawingContext) {
+    const GRID_OPACITY: f32 = 0.15;
+    let stroke = Stroke::new(1.0, ctx.theme.foreground.gamma_multiply(GRID_OPACITY));
+    for &tick in ticks {
+        let left = render_ctx.to_screen(0.0, tick, ctx);
+        let right = render_ctx.to_screen(ctx.cfg.canvas_size.x, tick, ctx);
+        ctx.painter.line_segment([left, right], stroke);
+    }
+}
+
+/// The labels of the ticks of a row's scale, at the right edge of the
+/// canvas, each on its line of the grid (the two at the ends kept inside the
+/// row)
+fn draw_tick_labels(
+    render_ctx: &RenderContext,
+    ticks: &[f64],
+    step_exp: i32,
+    unit: Option<&str>,
+    ctx: &mut DrawingContext,
+) {
+    const BACKGROUND_ALPHA: u8 = 200;
+    let canvas_bg = ctx.theme.canvas_colors.background;
+    let text_color = ctx.theme.canvas_colors.foreground;
+    let bg_color = Color32::from_rgba_unmultiplied(
+        canvas_bg.r(),
+        canvas_bg.g(),
+        canvas_bg.b(),
+        BACKGROUND_ALPHA,
+    );
+    let font = egui::FontId::monospace(ctx.cfg.text_size);
+    let top = (ctx.to_screen)(0.0, render_ctx.offset).y;
+    let bottom = (ctx.to_screen)(
+        0.0,
+        render_ctx.offset + render_ctx.line_height * render_ctx.height_scale,
+    )
+    .y;
+    let right = ctx.cfg.canvas_size.x - 5.0;
+    for (&tick, (number, after)) in ticks.iter().zip(tick_labels(ticks, step_exp, unit)) {
+        let text = format!("{number}{after}");
+        let galley = ctx
+            .painter
+            .layout_no_wrap(text.clone(), font.clone(), text_color);
+        let size = galley.size();
+        let at = render_ctx.to_screen(right, tick, ctx);
+        let y = (at.y - size.y * 0.5)
+            .min(bottom - size.y - 1.0)
+            .max(top + 1.0);
+        let min = Pos2::new(at.x - size.x, y);
+        ctx.painter.rect_filled(
+            Rect::from_min_size(
+                Pos2::new(min.x - 2.0, min.y - 1.0),
+                Vec2::new(size.x + 4.0, size.y + 2.0),
+            ),
+            CornerRadius::same(2),
+            bg_color,
+        );
+        ctx.painter
+            .text(min, Align2::LEFT_TOP, text, font.clone(), text_color);
     }
 }
 
@@ -2818,5 +3135,135 @@ mod tests {
         assert_eq!(si_prefix(33), None);
         assert_eq!(si_prefix(-33), None);
         assert_eq!(si_prefix(4), None);
+    }
+}
+
+#[cfg(test)]
+mod scale_tests {
+    use super::*;
+
+    fn labels(min: f64, max: f64, most: usize, unit: Option<&str>) -> Vec<String> {
+        let (ticks, exp) = tick_values(min, max, most).expect("ticks");
+        tick_labels(&ticks, exp, unit)
+            .into_iter()
+            .map(|(n, a)| format!("{n}{a}"))
+            .collect()
+    }
+
+    #[test]
+    fn ticks_are_multiples_of_1_2_5() {
+        assert_eq!(
+            tick_values(0.0, 1.0, 6),
+            Some((vec![0.0, 0.2, 0.4, 0.6000000000000001, 0.8, 1.0], -1))
+        );
+        assert_eq!(
+            tick_values(0.0, 1.0, 3).map(|t| t.0),
+            Some(vec![0.0, 0.5, 1.0])
+        );
+        assert_eq!(tick_values(-3.0, 7.0, 3).map(|t| t.0), Some(vec![0.0, 5.0]));
+        assert_eq!(
+            tick_values(-3.0, 7.0, 6).map(|t| t.0),
+            Some(vec![-2.0, 0.0, 2.0, 4.0, 6.0])
+        );
+        // (a tick on each bound, and none past them)
+        let (t, _) = tick_values(0.13, 0.97, 6).unwrap();
+        assert!(t.iter().all(|v| (0.13..=0.97).contains(v)), "{t:?}");
+        assert_eq!(t.len(), 4, "{t:?}");
+    }
+
+    #[test]
+    fn no_ticks_without_room_or_range() {
+        assert_eq!(tick_values(0.0, 1.0, 1), None);
+        assert_eq!(tick_values(1.0, 1.0, 5), None);
+        assert_eq!(tick_values(2.0, 1.0, 5), None);
+        assert_eq!(tick_values(f64::NAN, 1.0, 5), None);
+        assert_eq!(tick_values(0.0, f64::INFINITY, 5), None);
+    }
+
+    #[test]
+    fn never_more_ticks_than_asked_for() {
+        for (min, max) in [
+            (0.0, 1.0),
+            (-1.7, 3.3),
+            (1e-9, 3e-9),
+            (12345.0, 12346.0),
+            (-1e6, 1e6),
+        ] {
+            for most in 2..=8 {
+                if let Some((t, _)) = tick_values(min, max, most) {
+                    assert!(t.len() <= most, "{min}..{max} most {most}: {t:?}");
+                    assert!(t.windows(2).all(|w| w[0] < w[1]), "{t:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn tick_labels_share_a_prefix_and_decimals() {
+        assert_eq!(
+            labels(0.0, 1.0, 6, Some("V")),
+            ["0.0 V", "0.2 V", "0.4 V", "0.6 V", "0.8 V", "1.0 V"]
+        );
+        assert_eq!(
+            labels(0.0, 0.5, 6, Some("V")),
+            ["0 V", "100 mV", "200 mV", "300 mV", "400 mV", "500 mV"]
+        );
+        assert_eq!(
+            labels(-0.002, 0.002, 5, Some("A")),
+            ["-2 mA", "-1 mA", "0 A", "1 mA", "2 mA"]
+        );
+        assert_eq!(
+            labels(0.0, 3e-6, 4, Some("V")),
+            ["0 V", "1 \u{3bc}V", "2 \u{3bc}V", "3 \u{3bc}V"]
+        );
+        assert_eq!(
+            labels(1.2e9, 1.5e9, 4, Some("Hz")),
+            ["1.2 GHz", "1.3 GHz", "1.4 GHz", "1.5 GHz"]
+        );
+        // (no unit: written out, or one exponent for all)
+        assert_eq!(labels(0.0, 1.0, 3, None), ["0.0", "0.5", "1.0"]);
+        assert_eq!(
+            labels(0.0, 50000.0, 6, None),
+            ["0", "1e4", "2e4", "3e4", "4e4", "5e4"]
+        );
+        // (a unit that takes no prefix keeps an exponent)
+        assert_eq!(
+            labels(0.0, 2e-6, 3, Some("dB")),
+            ["0 dB", "1e-6 dB", "2e-6 dB"]
+        );
+        // (a narrow range around a large value: the decimals tell them apart)
+        assert_eq!(
+            labels(1.0, 1.00003, 4, Some("V")),
+            ["1.00000 V", "1.00001 V", "1.00002 V", "1.00003 V"]
+        );
+    }
+
+    #[test]
+    fn quantities_have_four_digits_and_a_prefix() {
+        assert_eq!(format_quantity(0.134, Some("V")), "0.1340 V");
+        assert_eq!(format_quantity(1.34e-4, Some("V")), "134.00 \u{3bc}V");
+        assert_eq!(format_quantity(2.5, Some("V")), "2.500 V");
+        assert_eq!(format_quantity(-58.26e6, Some("V")), "-58.26 MV");
+        assert_eq!(format_quantity(0.0, Some("V")), "0.00 V");
+        assert_eq!(format_quantity(12345.0, None), "1.235e4");
+        assert_eq!(format_quantity(f64::NAN, Some("V")), "NaN");
+    }
+
+    #[test]
+    fn marker_deltas_read_value_difference_and_slope() {
+        let text = marker_delta_text(
+            ("12.3 ns", 1.234),
+            &[
+                ("Marker 1".into(), "10 ns".into(), 1.1, 2.3e-9),
+                ("2: edge".into(), "12.3 ns".into(), 1.234, 0.0),
+            ],
+            Some("V"),
+        );
+        assert_eq!(
+            text,
+            "Cursor (12.3 ns): 1.234 V\n\
+             Marker 1 (10 ns): 1.100 V\n    Δ cursor − marker: +0.1340 V, slope 58.26 MV/s\n\
+             2: edge (12.3 ns): 1.234 V\n    Δ cursor − marker: 0.00 V"
+        );
     }
 }

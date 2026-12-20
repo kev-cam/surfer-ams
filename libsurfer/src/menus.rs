@@ -976,6 +976,15 @@ impl SystemState {
             }
         }
 
+        let mut points = current.is_some_and(|s| s.show_points);
+        if ui
+            .checkbox(&mut points, "Data points")
+            .on_hover_text("A dot at each sample, where they are far enough apart to be seen")
+            .clicked()
+        {
+            msgs.push(Message::SetAnalogPoints(group_target, points));
+        }
+
         ui.separator();
 
         ui.label("Y-axis scale");

@@ -33,15 +33,32 @@ This is decided when the values of the added variable are loaded, and it is only
 Reals of levels only and all other signals are added as before.
 A real signal of a store that has only levels so far (a run followed from its start, where a signal has just its initial level) is a row of texts until its first slope arrives; the row becomes an analog one then, unless you have chosen a style for it, or **Off**, in the meantime.
 
-### Amplitude Labels
+### The scale
 
-Min and max value labels are displayed at the right edge of the waveform area, showing the current Y-axis range. These update based on the selected scaling mode:
-- In Viewport mode: shows the visible min/max
-- In Global mode: shows the overall signal min/max
+A row at least twice as high as a line of text has a scale at its right edge: ticks at multiples of 1, 2 or 5 times a power of ten, each with a faint line across the row, as many as fit with room for their labels (up to seven).
+The ticks follow the selected scaling mode:
+- In Viewport mode: the visible range
+- In Global mode: the overall signal range
 
-The labels have two decimals where that says both bounds exactly. Otherwise they have as many as it takes to read a tenth of the range shown (`1.000000` and `1.000017`, not `1.00` twice), each bound rounded as a decimal number.
-Values of 10000 and more, or below 0.001, are written with an exponent (`6.55e4`).
-Where the waveform has a physical unit for the signal (a Super-VCD store can), the labels end with it, and such values have its SI prefix instead of an exponent (`2.50 μA`, `-1.00 GV`).
+The labels of a scale are written alike, with the decimals that tell one tick from the next (`0.0 V`, `0.2 V`, ... ; `1.000000` to `1.000015`).
+Where the waveform has a physical unit for the signal (a Super-VCD store can), the labels end with it, all in the one SI prefix that suits the largest (`0 V`, `100 mV`, `200 mV`); zero has the unit as it is.
+Without a unit, values from 0.001 to 9999 are written out and others have one exponent for the scale (`1e4`, `2e4`).
+
+A lower row, or one where not two ticks fit, has the two ends of its range as labels instead: in one label (`[0.00, 10.63] V`) where the row is too low for two.
+These have two decimals where that says both bounds exactly. Otherwise they have as many as it takes to read a tenth of the range shown (`1.000000` and `1.000017`, not `1.00` twice), each bound rounded as a decimal number.
+Values of 10000 and more, or below 0.001, are written with an exponent (`6.55e4`), or with the SI prefix of the signal's unit (`2.50 μA`, `-1.00 GV`).
+
+### Data points
+
+*Data points* in the row's *Analog* menu, or `item_set_analog_points on`, puts a dot at each sample of the signal: where a solver took its time steps, or where an event changed a slope.
+The dots are drawn only where the samples in view are at least 4 pixels apart on average; zoom in to see them.
+`item_set_analog_points off` takes them away.
+
+### Reading against markers
+
+With markers placed, hovering over the value of an analog row (Voltage view) shows the row's value at the cursor and at each marker, the difference (cursor minus marker), and the slope between them per second.
+The values are those the row draws: in Interpolated style, on the line between two samples.
+Hovering over a marker's own value (its time from the cursor, `Δ`) shows that time with 1/Δt, the frequency of a period that long.
 
 ### Views: voltage, logic, stat-sim
 

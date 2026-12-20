@@ -592,6 +592,46 @@ impl AnalogSignalCache {
         }
     }
 
+    /// The value at `t` as the row draws it: with `interpolated`, a signal
+    /// without slopes is the line from each sample to the next (the
+    /// Interpolated style); otherwise the sample in force, moved along its
+    /// slope ([`Self::value_at`]).  `None` before the first sample.
+    #[must_use]
+    pub fn shown_value_at(&self, t: u64, interpolated: bool) -> Option<f64> {
+        if !interpolated || self.has_slopes() {
+            return self.value_at(t);
+        }
+        let piece = self.piece_at(t)?;
+        match piece.t1 {
+            Some(t1) if t1 > piece.t0 && t > piece.t0 => {
+                let v1 = self.value_at(t1)?;
+                if !(piece.v0.is_finite() && v1.is_finite()) {
+                    return Some(piece.v0);
+                }
+                let f = (t - piece.t0) as f64 / (t1 - piece.t0) as f64;
+                Some(piece.v0 + (v1 - piece.v0) * f)
+            }
+            _ => Some(piece.v0),
+        }
+    }
+
+    /// The samples whose times are in `start..=end`, as (time, value), in
+    /// order; `None` where there are more than `most` of them
+    #[must_use]
+    pub fn samples_in(&self, start: u64, end: u64, most: usize) -> Option<Vec<(u64, f64)>> {
+        let times = &self.rmq.timestamps;
+        let first = times.partition_point(|&t| t < start);
+        let past = times.partition_point(|&t| t <= end);
+        if past.saturating_sub(first) > most {
+            return None;
+        }
+        Some(
+            (first..past)
+                .map(|i| (times[i], self.rmq.values[i]))
+                .collect(),
+        )
+    }
+
     /// The sample in force at `time` (its own time and its value there) and
     /// the time of the next one
     #[must_use]
@@ -1572,5 +1612,39 @@ mod tests {
         let cache = cache_of_events(seconds(), &events, None);
         assert!(cache.has_slopes());
         assert_eq!(cache.value_at(5), Some(11.0));
+    }
+}
+
+#[cfg(test)]
+mod shown_value_tests {
+    use super::*;
+
+    fn cache(samples: &[(u64, f64)]) -> AnalogSignalCache {
+        AnalogSignalCache::from_rmq(SignalRMQ::new(samples.to_vec(), 4), 1000).unwrap()
+    }
+
+    #[test]
+    fn samples_in_a_range_or_none_when_too_many() {
+        let c = cache(&[(10, 1.0), (20, 2.0), (30, 3.0), (40, 4.0)]);
+        assert_eq!(c.samples_in(15, 35, 10), Some(vec![(20, 2.0), (30, 3.0)]));
+        assert_eq!(c.samples_in(10, 40, 4).map(|s| s.len()), Some(4));
+        assert_eq!(c.samples_in(10, 40, 3), None);
+        assert_eq!(c.samples_in(41, 99, 3), Some(vec![]));
+        assert_eq!(c.samples_in(0, 9, 3), Some(vec![]));
+    }
+
+    #[test]
+    fn shown_value_steps_or_interpolates() {
+        let c = cache(&[(10, 1.0), (20, 3.0), (30, f64::NAN), (40, 5.0)]);
+        // step: the sample in force
+        assert_eq!(c.shown_value_at(15, false), Some(1.0));
+        // interpolated: on the line to the next sample
+        assert_eq!(c.shown_value_at(15, true), Some(2.0));
+        assert_eq!(c.shown_value_at(20, true), Some(3.0));
+        // (no line to or from a value that is no number)
+        assert_eq!(c.shown_value_at(25, true), Some(3.0));
+        // (the last sample holds)
+        assert_eq!(c.shown_value_at(99, true), Some(5.0));
+        assert_eq!(c.shown_value_at(5, true), None);
     }
 }

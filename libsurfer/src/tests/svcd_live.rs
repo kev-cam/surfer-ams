@@ -3041,6 +3041,7 @@ const ANALOG_DEFAULT: AnalogSettings = AnalogSettings {
     y_axis_scale: AnalogYAxisScale::Viewport,
     view: crate::displayed_item::AnalogView::Voltage,
     logic_thresholds: None,
+    show_points: false,
 };
 
 /// The rows of `top.<name>`, from the top of the screen
@@ -3472,33 +3473,46 @@ fn the_scale_of_an_analog_row_has_its_digits_and_its_unit() {
         assert!(!texts.iter().any(|t| t == label), "{label} in {texts:?}");
     };
 
-    // `tri` is in volts and its last ramp ends at 10.625 V: 10.63, not the
-    // 10.62 of the binary number rounded to even
+    // A row as high as an analog row is when added has a scale: ticks at
+    // multiples of 1, 2 or 5 times a power of ten, written alike, with one
+    // prefix of the unit.  `tri` is in volts and runs from 0 to 10.625 V.
     let tri = labels_of("examples/svcd/ams-tri.svcd", "tri", None);
-    has(&tri, "10.63 V");
-    has(&tri, "0.00 V");
-    has_not(&tri, "10.62");
-    // (in a row too low for two labels: both in one, the unit once)
+    for label in ["0 V", "5 V", "10 V"] {
+        has(&tri, label);
+    }
+    has_not(&tri, "10.62 V");
+    // `saw` has no unit: the numbers alone
+    let saw = labels_of("examples/svcd/ams-tri.svcd", "saw", None);
+    for label in ["0", "5", "10"] {
+        has(&saw, label);
+    }
+    // the integrator goes from 1 to 1.0000174975: the ticks have the
+    // digits that tell them apart
+    let integ = labels_of("examples/svcd/ams-integ.svcd", "x", None);
+    for label in ["1.000000", "1.000005", "1.000010", "1.000015"] {
+        has(&integ, label);
+    }
+    // the whole burst run: a ramp left behind runs to -1e9 V, which with a
+    // unit is a prefix and not an exponent
+    let burst = labels_of("examples/svcd/ams-burst.svcd", "v", None);
+    has(&burst, "-500 MV");
+    has(&burst, "0 V");
+
+    // In a row too low for a scale: the two ends in one label, the unit
+    // once, with the digits the range needs, each bound rounded as a
+    // decimal number.  `tri`'s last ramp ends at 10.625 V: 10.63, not the
+    // 10.62 of the binary number rounded to even.
     let tri = labels_of("examples/svcd/ams-tri.svcd", "tri", Some(1.0));
     has(&tri, "[0.00, 10.63] V");
-    // `saw` has no unit (its last tooth runs on to 10): the numbers alone,
-    // which two decimals say exactly
-    let saw = labels_of("examples/svcd/ams-tri.svcd", "saw", None);
-    has(&saw, "10.00");
-    has(&saw, "0.00");
-
-    // the integrator goes from 1 to 1.0000174975: two decimals are "1.00"
-    // twice
-    let integ = labels_of("examples/svcd/ams-integ.svcd", "x", None);
-    has(&integ, "1.000000");
-    has(&integ, "1.000017");
-    has_not(&integ, "1.00");
-
-    // the whole burst run: a ramp left behind runs to -1e9 V, which with
-    // a unit is a prefix and not an exponent; the top is 2.9375 V
-    let burst = labels_of("examples/svcd/ams-burst.svcd", "v", None);
-    has(&burst, "-1.00 GV");
-    has(&burst, "2.94 V");
+    // (`saw`'s last tooth runs on to 10, which two decimals say exactly)
+    let saw = labels_of("examples/svcd/ams-tri.svcd", "saw", Some(1.0));
+    has(&saw, "[0.00, 10.00]");
+    // (two decimals of the integrator are "1.00" twice)
+    let integ = labels_of("examples/svcd/ams-integ.svcd", "x", Some(1.0));
+    has(&integ, "[1.000000, 1.000017]");
+    // (the burst's top is 2.9375 V; its two ends are in two prefixes)
+    let burst = labels_of("examples/svcd/ams-burst.svcd", "v", Some(1.0));
+    has(&burst, "[-1.00 GV, 2.94 V]");
 }
 
 /// Handles messages until `done` holds (or fails the test after 10 s)
@@ -3748,4 +3762,134 @@ fn signal_bits(s: &wellen::Signal) -> Vec<(u32, String)> {
             (i, v)
         })
         .collect()
+}
+
+/// The dots of the data points of the (one) analog row, as the draw just
+/// done made them
+fn analog_points(state: &SystemState) -> Vec<(f32, f64)> {
+    use crate::drawing_canvas::{AnalogDrawingCommands, DrawingCommands};
+    let draw_data = state.draw_data.borrow();
+    let Some(Some(crate::CachedDrawData::WaveDrawData(data))) = draw_data.first() else {
+        panic!("nothing drawn")
+    };
+    data.draw_commands
+        .values()
+        .find_map(|c| match c {
+            DrawingCommands::Analog(AnalogDrawingCommands::Ready { points, .. }) => {
+                Some(points.clone())
+            }
+            _ => None,
+        })
+        .expect("an analog row that is ready")
+}
+
+/// Data points: a dot at each sample of an analog row in view, asked for
+/// from the row's menu or with `item_set_analog_points`; none by default,
+/// and none when switched off again
+#[test]
+fn data_points_are_the_samples_in_view() {
+    let _rt = runtime();
+    let mut state = load(&example("examples/svcd/ams-tri.svcd"));
+    waves_only(&mut state);
+    let item = add_analog(&mut state, "tri", AnalogRenderStyle::Step);
+    settle(&mut state);
+    assert!(analog_points(&state).is_empty(), "no dots by default");
+
+    assert!(matches!(
+        parse(&state, "item_set_analog_points on"),
+        Some(Message::SetAnalogPoints(
+            MessageTarget::CurrentSelection,
+            true
+        ))
+    ));
+    assert!(matches!(
+        parse(&state, "item_set_analog_points off"),
+        Some(Message::SetAnalogPoints(
+            MessageTarget::CurrentSelection,
+            false
+        ))
+    ));
+
+    let row = MessageTarget::Explicit(crate::displayed_item_tree::VisibleItemIndex(0));
+    state.update(Message::SetAnalogPoints(row, true));
+    settle(&mut state);
+    let points = analog_points(&state);
+    let entry = entry_of(&state, item).unwrap();
+    let cache = entry.get().unwrap();
+    let end = num::ToPrimitive::to_u64(&max_time(&state).unwrap()).unwrap();
+    let samples = cache.samples_in(0, end, usize::MAX).unwrap();
+    assert!(!samples.is_empty());
+    assert_eq!(points.len(), samples.len(), "{points:?}");
+    for (&(_, v), (_, sv)) in points.iter().zip(&samples) {
+        assert_eq!(v.to_bits(), sv.to_bits());
+    }
+    assert!(points.windows(2).all(|w| w[0].0 <= w[1].0), "in time order");
+    // (its other settings kept)
+    let waves = state.user.waves.as_ref().unwrap();
+    let crate::displayed_item::DisplayedItem::Variable(var) = &waves.displayed_items[&item] else {
+        panic!("a variable")
+    };
+    let settings = var.analog.as_ref().unwrap().settings;
+    assert!(settings.show_points);
+    assert_eq!(settings.render_style, AnalogRenderStyle::Step);
+
+    state.update(Message::SetAnalogPoints(row, false));
+    settle(&mut state);
+    assert!(analog_points(&state).is_empty(), "switched off");
+}
+
+/// Hovering over an analog row's value reads the row at the cursor against
+/// each marker: the value at each, the difference and the slope
+#[test]
+fn an_analog_value_reads_against_the_markers() {
+    let _rt = runtime();
+    let mut state = load(&example("examples/svcd/ams-tri.svcd"));
+    waves_only(&mut state);
+    let item = add_analog(&mut state, "tri", AnalogRenderStyle::Step);
+    settle(&mut state);
+    let field = crate::displayed_item::DisplayedFieldRef {
+        item,
+        field: vec![],
+    };
+    let cursor = BigUint::from(3 * PS_US);
+    state.update(Message::CursorSet(BigInt::from(3 * PS_US)));
+    let deltas = |state: &SystemState| {
+        state.analog_marker_deltas(state.user.waves.as_ref().unwrap(), &field, &cursor)
+    };
+    assert_eq!(deltas(&state), None, "no marker, nothing to read against");
+
+    state.update(Message::AddMarker {
+        time: BigInt::from(PS_US),
+        name: Some("start".to_string()),
+        move_focus: false,
+    });
+    let text = deltas(&state).expect("a marker");
+    let entry = entry_of(&state, item).unwrap();
+    let cache = entry.get().unwrap();
+    let at_cursor = cache.shown_value_at(3 * PS_US, false).unwrap();
+    let at_marker = cache.shown_value_at(PS_US, false).unwrap();
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 3, "{text}");
+    assert!(lines[0].starts_with("Cursor ("), "{text}");
+    assert!(
+        lines[0].ends_with(&crate::analog_renderer::format_quantity(
+            at_cursor,
+            Some("V")
+        )),
+        "{text}"
+    );
+    assert!(lines[1].starts_with("0: start ("), "{text}");
+    let dy = at_cursor - at_marker;
+    assert!(
+        lines[2].contains(&crate::analog_renderer::format_quantity(dy, Some("V"))),
+        "{text}"
+    );
+    // (over 2 us)
+    assert!(
+        lines[2].contains(&format!(
+            "slope {}/s",
+            crate::analog_renderer::format_quantity(dy / 2e-6, Some("V"))
+        )),
+        "{text}"
+    );
 }

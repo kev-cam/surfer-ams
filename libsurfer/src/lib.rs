@@ -1441,6 +1441,22 @@ impl SystemState {
                     }
                 }
             }
+            Message::SetAnalogPoints(target, on) => {
+                self.save_current_canvas("Set analog data points".into());
+                self.invalidate_draw_commands();
+                let multiplier = self.user.config.layout.analog_waveform_multiplier;
+                let waves = self.user.waves.as_mut()?;
+                waves.update_targets(target, |var| {
+                    var.analog_default_pending = false;
+                    if var.analog.is_none() {
+                        var.height_scaling_factor = var.height_scaling_factor.or(Some(multiplier));
+                    }
+                    let analog = var
+                        .analog
+                        .get_or_insert_with(|| AnalogVarState::new(AnalogSettings::default()));
+                    analog.settings.show_points = on;
+                });
+            }
             Message::SetLogicThresholds(target, thresholds) => {
                 self.save_current_canvas("Set logic thresholds".into());
                 self.invalidate_draw_commands();

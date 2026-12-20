@@ -163,6 +163,10 @@ pub struct AnalogSettings {
     /// of the signal's range
     #[serde(default)]
     pub logic_thresholds: Option<(f64, f64)>,
+    /// A dot at each data point (to see where a solver took its steps),
+    /// where they are far enough apart to be told apart
+    #[serde(default)]
+    pub show_points: bool,
 }
 
 impl AnalogSettings {

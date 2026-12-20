@@ -1947,17 +1947,28 @@ impl SystemState {
                                     FontSelection::Default,
                                     Align::Center,
                                 );
-                            ui.label(WidgetText::LayoutJob(value_layout_job.into()))
-                                .context_menu(|ui| {
-                                    self.item_context_menu(
-                                        Some(&variable_info.field_ref),
-                                        msgs,
-                                        ui,
-                                        variable_info.vidx,
-                                        true,
-                                        crate::message::MessageTarget::CurrentSelection,
-                                    );
-                                });
+                            let mut response =
+                                ui.label(WidgetText::LayoutJob(value_layout_job.into()));
+                            // (an analog row read against the markers)
+                            if let Some(ucursor) = ucursor.as_ref()
+                                && let Some(deltas) = self.analog_marker_deltas(
+                                    waves,
+                                    &variable_info.displayed_field_ref,
+                                    ucursor,
+                                )
+                            {
+                                response = response.on_hover_text(deltas);
+                            }
+                            response.context_menu(|ui| {
+                                self.item_context_menu(
+                                    Some(&variable_info.field_ref),
+                                    msgs,
+                                    ui,
+                                    variable_info.vidx,
+                                    true,
+                                    crate::message::MessageTarget::CurrentSelection,
+                                );
+                            });
                         }
                     }
 
@@ -1970,8 +1981,16 @@ impl SystemState {
                                 &self.get_time_format(),
                             );
 
+                            // (on hover, the frequency whose period that is)
+                            let dt = num::ToPrimitive::to_f64(
+                                &(waves.numbered_marker_time(numbered_cursor.idx) - cursor),
+                            )
+                            .zip(tick_seconds(&waves.inner.metadata().timescale))
+                            .map(|(ticks, tick)| ticks.abs() * tick)
+                            .filter(|dt| *dt > 0.0 && dt.is_finite());
+
                             ui.add_space(self.user.config.layout.waveforms_gap);
-                            ui.label(
+                            let mut response = ui.label(
                                 RichText::new(format!("Δ: {delta}"))
                                     .color(
                                         self.user.config.theme.get_best_text_color(backgroundcolor),
@@ -1979,8 +1998,14 @@ impl SystemState {
                                     .line_height(Some(
                                         self.user.config.layout.waveforms_line_height.max(1.0),
                                     )),
-                            )
-                            .context_menu(|ui| {
+                            );
+                            if let Some(dt) = dt {
+                                response = response.on_hover_text(format!(
+                                    "Δt {delta}, 1/Δt {}",
+                                    crate::spectrum::fmt_hz4(1.0 / dt)
+                                ));
+                            }
+                            response.context_menu(|ui| {
                                 self.item_context_menu(
                                     None,
                                     msgs,
@@ -2010,6 +2035,80 @@ impl SystemState {
                     + 2.0 * self.user.config.layout.waveforms_gap,
             );
         });
+    }
+
+    /// The hover text of an analog row's value: the value at the cursor and
+    /// at each marker, with the difference and the slope between them, as
+    /// the row draws the signal (`None`: not an analog row drawn as a
+    /// voltage, no marker, or the row's cache is not built yet)
+    pub(crate) fn analog_marker_deltas(
+        &self,
+        waves: &WaveData,
+        displayed_field_ref: &DisplayedFieldRef,
+        ucursor: &num::BigUint,
+    ) -> Option<String> {
+        if !displayed_field_ref.field.is_empty() || waves.markers.is_empty() {
+            return None;
+        }
+        let DisplayedItem::Variable(variable) =
+            waves.displayed_items.get(&displayed_field_ref.item)?
+        else {
+            return None;
+        };
+        let analog = variable.analog.as_ref()?;
+        if analog.settings.view != crate::displayed_item::AnalogView::Voltage {
+            return None;
+        }
+        let cache = analog.cache.as_ref()?.get()?;
+        let interpolated =
+            analog.settings.render_style == crate::displayed_item::AnalogRenderStyle::Interpolated;
+        let cursor_t = num::ToPrimitive::to_u64(ucursor)?;
+        let cursor_v = cache.shown_value_at(cursor_t, interpolated)?;
+        let timescale = &waves.inner.metadata().timescale;
+        let formatter = TimeFormatter::new(
+            timescale,
+            &self.user.wanted_timeunit,
+            &self.get_time_format(),
+        );
+        let tick = tick_seconds(timescale);
+        let names: std::collections::HashMap<u8, Option<String>> = waves
+            .displayed_items
+            .values()
+            .filter_map(|item| match item {
+                DisplayedItem::Marker(marker) => Some((marker.idx, marker.name.clone())),
+                _ => None,
+            })
+            .collect();
+        let rows: Vec<(String, String, f64, f64)> = waves
+            .markers
+            .iter()
+            .sorted_by_key(|(idx, _)| **idx)
+            .filter_map(|(idx, time)| {
+                let marker_t = num::ToPrimitive::to_u64(time)?;
+                let value = cache.shown_value_at(marker_t, interpolated)?;
+                let dt = tick.map_or(0.0, |tick| {
+                    (i128::from(cursor_t) - i128::from(marker_t)) as f64 * tick
+                });
+                let name = match names.get(idx).cloned().flatten() {
+                    Some(name) => format!("{idx}: {name}"),
+                    None => format!("Marker {idx}"),
+                };
+                Some((name, formatter.format(time), value, dt))
+            })
+            .collect();
+        if rows.is_empty() {
+            return None;
+        }
+        let unit = waves
+            .inner
+            .as_waves()?
+            .physical_unit(&variable.variable_ref)
+            .filter(|unit| !unit.trim().is_empty());
+        Some(crate::analog_renderer::marker_delta_text(
+            (&formatter.format(&num::BigInt::from(cursor_t)), cursor_v),
+            &rows,
+            unit.as_deref(),
+        ))
     }
 
     pub fn get_variable_value(
@@ -2344,4 +2443,17 @@ pub fn draw_true_name(
             );
         }
     }
+}
+
+/// The seconds one tick of a waveform's time is (`None`: it names no unit)
+#[must_use]
+pub fn tick_seconds(timescale: &crate::time::TimeScale) -> Option<f64> {
+    use crate::time::TimeUnit;
+    if matches!(timescale.unit, TimeUnit::None | TimeUnit::Auto) {
+        return None;
+    }
+    Some(
+        f64::from(timescale.multiplier.unwrap_or(1))
+            * 10f64.powi(i32::from(timescale.unit.exponent())),
+    )
 }

@@ -96,6 +96,10 @@ pub enum AnalogDrawingCommands {
         /// shown side by side (`diff_with`): drawn under this one, faintly,
         /// on one scale with it
         compare: Option<Box<AnalogDrawingCommands>>,
+        /// The data points in view, as (pixel, value), where they are shown
+        /// (`AnalogSettings::show_points`) and far enough apart to be told
+        /// apart; empty elsewhere
+        points: Vec<(f32, f64)>,
     },
 }
 #[derive(Clone, PartialEq, Debug)]

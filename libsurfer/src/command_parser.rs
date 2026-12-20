@@ -303,6 +303,7 @@ pub(crate) fn get_parser(state: &SystemState) -> Command<Message> {
             "item_set_height",
             "item_set_analog",
             "item_set_analog_view",
+            "item_set_analog_points",
             "item_set_logic_thresholds",
             "item_unset_color",
             "item_unset_background_color",
@@ -911,6 +912,20 @@ pub(crate) fn get_parser(state: &SystemState) -> Command<Message> {
                         Some(Command::Terminal(Message::SetAnalogView(
                             MessageTarget::CurrentSelection,
                             view,
+                        )))
+                    }),
+                ),
+                "item_set_analog_points" => single_word(
+                    vec!["on".to_string(), "off".to_string()],
+                    Box::new(|word| {
+                        let on = match word {
+                            "on" => true,
+                            "off" => false,
+                            _ => return None,
+                        };
+                        Some(Command::Terminal(Message::SetAnalogPoints(
+                            MessageTarget::CurrentSelection,
+                            on,
                         )))
                     }),
                 ),
