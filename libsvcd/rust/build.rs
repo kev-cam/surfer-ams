@@ -8,6 +8,7 @@ fn main() {
         "src/svcd_ctl.c",
         "src/svcd_reader.c",
         "src/svcd_nvc.c",
+        "src/svcd_vlt.c",
         "src/svcd_spice_raw.c",
         "src/svcd_diff.c",
     ] {
@@ -16,6 +17,7 @@ fn main() {
     for f in [
         "include/svcd.h",
         "include/svcd_nvc.h",
+        "include/svcd_vlt.h",
         "include/svcd_spice.h",
         "include/svcd_diff.h",
         "src/svcd_internal.h",
@@ -30,6 +32,7 @@ fn main() {
                 "src/svcd_ctl.c",
                 "src/svcd_reader.c",
                 "src/svcd_nvc.c",
+                "src/svcd_vlt.c",
                 "src/svcd_spice_raw.c",
                 "src/svcd_diff.c",
             ]

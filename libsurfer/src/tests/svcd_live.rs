@@ -4039,3 +4039,65 @@ fn the_fft_of_a_row_that_cannot_be_taken_says_why() {
     state.user.spectrum.retain_ffts();
     assert_eq!(state.user.spectrum.ffts.len(), 1);
 }
+
+/// A store the Verilator drop-in wrote opens as the VCD the stock runtime
+/// wrote for the same run (libsvcd/tests/make-vlt-fixture.sh): the same
+/// rows, and at every dump the same value and time of the last change
+#[test]
+fn a_verilator_store_shows_what_its_vcd_shows() {
+    let _rt = runtime();
+    let data = get_project_root().unwrap().join("libsvcd/rust/tests/data");
+    let rows = [
+        "TOP.vlt_types.bitv",
+        "TOP.vlt_types.cnt",
+        "TOP.vlt_types.s5",
+        "TOP.vlt_types.q33",
+        "TOP.vlt_types.q64",
+        "TOP.vlt_types.w100",
+        "TOP.vlt_types.r",
+        "TOP.vlt_types.ev",
+        "TOP.vlt_types.quiet",
+        "TOP.vlt_types.u2.y",
+    ];
+    let open = |name: &str| {
+        let mut state = load(&data.join(name));
+        state.update(Message::AddVariables(rows.iter().map(|r| var(r)).collect()));
+        wait_loaded(&mut state);
+        state
+    };
+    let values = |state: &SystemState| -> Vec<String> {
+        let waves = state.user.waves.as_ref().unwrap();
+        let c = waves.inner.as_waves().unwrap();
+        assert!(c.is_fully_loaded());
+        let mut out = Vec::new();
+        // tb.cpp dumps every 250 ticks of 10 ps to 150 750
+        for t in (0..=151_000u64).step_by(250) {
+            for r in rows {
+                let q = c.query_variable(&var(r), &BigUint::from(t)).unwrap();
+                out.push(format!("{r} at {t}: {:?}", q.and_then(|q| q.current)));
+            }
+        }
+        out
+    };
+    let vcd = values(&open("vlt-types.vcd"));
+    for r in rows {
+        assert!(
+            vcd.iter()
+                .any(|v| v.starts_with(&format!("{r} at")) && !v.ends_with("None")),
+            "{r} has values"
+        );
+    }
+    for store in [
+        "vlt-types.svcd",
+        "vlt-types-mt.svcd",
+        "vlt-types-defer.svcd",
+    ] {
+        let state = open(store);
+        assert_eq!(
+            state.user.waves.as_ref().unwrap().displayed_items.len(),
+            rows.len(),
+            "{store}: every row is there"
+        );
+        assert_eq!(values(&state), vcd, "{store}");
+    }
+}

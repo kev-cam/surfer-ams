@@ -580,3 +580,256 @@ int svcd_vlt_count(svcd_store *s, svcd_vlt_counts *c, char *err, size_t errlen)
     }
     return 0;
 }
+
+/*----------------------------------------------------------------------
+ * Replay for readers: the records as VCD value tokens, trace code as the
+ * handle.  Verilator's records are what it would have printed (changes,
+ * and everything at a full dump), so a segment replays on its own: no
+ * keyframe, no state carried from the segment before.
+ */
+int svcd_vlt_header(svcd_store *s, char **text, size_t *len, uint32_t *next_code, char *err,
+                    size_t errlen)
+{
+    svcd_vlt_schema sc;
+    *text = NULL;
+    *len = 0;
+    *next_code = 0;
+    if (svcd_vlt_parse(s, &sc, err, errlen)) return -1;
+    if (sc.st.next_code > (uint64_t)SVCD_VLT_CODE_MAX + 1) {
+        svcd_seterr(err, errlen, "svcd: verilator schema: %llu codes, more than a tag holds",
+                    (unsigned long long)sc.st.next_code);
+        return -1;
+    }
+    const size_t n = sc.flushed_len + sc.pending_len;
+    char *t = (char *)malloc(n + 1);
+    if (!t) {
+        svcd_seterr(err, errlen, "svcd: out of memory");
+        return -1;
+    }
+    if (sc.flushed_len) memcpy(t, sc.flushed, sc.flushed_len);
+    if (sc.pending_len) memcpy(t + sc.flushed_len, sc.pending, sc.pending_len);
+    t[n] = 0;
+    *text = t;
+    *len = n;
+    *next_code = (uint32_t)sc.st.next_code;
+    return 0;
+}
+
+typedef struct vlt_play {
+    const svcd_vlt_schema *sc;
+    const uint8_t *want;
+    size_t nwant;
+    svcd_vlt_time_fn time;
+    svcd_vlt_value_fn value;
+    void *user;
+    int started;      /* a dump has been passed */
+    uint64_t last;    /* its time */
+    int pending;      /* a dump whose time is not passed yet */
+    uint64_t pending_t;
+    char *tok;
+    size_t tokcap;
+} vlt_play;
+
+/* The token of one value record; its length, or -1 if malformed */
+static long vlt_token(vlt_play *p, uint32_t kind, uint32_t code, const unsigned char *v)
+{
+    const svcd_vlt_schema *sc = p->sc;
+    char *w = p->tok;
+    switch (kind) {
+    case SVCD_VLT_K_BIT: *w++ = (char)('0' | (v[0] & 1)); break;
+    case SVCD_VLT_K_EV: *w++ = '1'; break;
+    case SVCD_VLT_K_D: {
+        double d;
+        memcpy(&d, v, 8);
+        /* (as VerilatedVcdBuffer::emitDouble) */
+        w += snprintf(w, p->tokcap, "r%.16g", d);
+        break;
+    }
+    default: {
+        if (code >= sc->nbits || !sc->bits[code]) return -1;
+        const uint32_t bits = sc->bits[code];
+        if ((size_t)bits + 2 > p->tokcap) {
+            size_t cap = (size_t)bits + 64;
+            char *nt = (char *)realloc(p->tok, cap);
+            if (!nt) return -1;
+            p->tok = nt;
+            p->tokcap = cap;
+            w = nt;
+        }
+        *w++ = 'b';
+        if (kind == SVCD_VLT_K_W) {
+            for (int b = (int)bits - 1; b >= 0; --b) {
+                uint32_t word;
+                memcpy(&word, v + 4 * (b / 32), 4);
+                *w++ = (char)('0' | ((word >> (b % 32)) & 1));
+            }
+        } else {
+            const size_t bytes = kind == SVCD_VLT_K_C   ? 1
+                                 : kind == SVCD_VLT_K_S ? 2
+                                 : kind == SVCD_VLT_K_I ? 4
+                                                        : 8;
+            if (bits > 8 * bytes) return -1;
+            uint64_t x = 0;
+            memcpy(&x, v, bytes);
+            for (int b = (int)bits - 1; b >= 0; --b) *w++ = (char)('0' | ((x >> b) & 1));
+        }
+        break;
+    }
+    }
+    return (long)(w - p->tok);
+}
+
+static void vlt_pass_time(vlt_play *p)
+{
+    if (!p->pending) return;
+    if (p->time) p->time(p->user, p->pending_t);
+    p->last = p->pending_t;
+    p->started = 1;
+    p->pending = 0;
+}
+
+static int vlt_play_log(vlt_play *p, const unsigned char *log, size_t n, size_t seg, char *err,
+                        size_t errlen)
+{
+    size_t off = 0;
+    while (off < n) {
+        const size_t at = off;
+        if (n - off < 4) {
+            svcd_seterr(err, errlen, "replay: segment %zu: truncated record at %zu", seg, at);
+            return -1;
+        }
+        uint32_t tag;
+        memcpy(&tag, log + off, 4);
+        off += 4;
+        const uint32_t kind = tag >> 28, code = tag & SVCD_VLT_CODE_MAX;
+        const long sz = kind == SVCD_VLT_K_MARK ? svcd_vlt_msize(code) : svcd_vlt_vsize(p->sc, kind, code);
+        if (sz < 0 || (size_t)sz > n - off) {
+            svcd_seterr(err, errlen, "replay: segment %zu: malformed record at %zu", seg, at);
+            return -1;
+        }
+        const unsigned char *v = log + off;
+        off += (size_t)sz;
+        if (kind == SVCD_VLT_K_MARK) {
+            switch (code) {
+            case SVCD_VLT_M_TIME_CHG:
+            case SVCD_VLT_M_TIME_FULL: {
+                /* A timestamp nothing was written after is rewound by the
+                 * next (emitTimeChange), so its time is passed only once
+                 * a value follows (or the buffer is written out first) */
+                uint64_t t;
+                memcpy(&t, v, 8);
+                p->pending = !p->started || t > p->last;
+                p->pending_t = t;
+                break;
+            }
+            case SVCD_VLT_M_FLUSH:
+            case SVCD_VLT_M_OPENNEXT:
+            case SVCD_VLT_M_CLOSE: vlt_pass_time(p); break;
+            default: break;
+            }
+            continue;
+        }
+        vlt_pass_time(p);
+        if (!p->value || (p->want && (code >= p->nwant || !p->want[code]))) continue;
+        if (!p->started && seg == 0) {
+            svcd_seterr(err, errlen, "replay: segment 0: a value before the first dump (at %zu)", at);
+            return -1;
+        }
+        const long len = vlt_token(p, kind, code, v);
+        if (len < 0) {
+            svcd_seterr(err, errlen, "replay: segment %zu: bad value for code %u at %zu", seg, code, at);
+            return -1;
+        }
+        p->value(p->user, code, p->tok, (size_t)len);
+    }
+    return 0;
+}
+
+static int vlt_play_init(vlt_play *p, svcd_store *s, svcd_vlt_schema *sc, const uint8_t *want,
+                         size_t nwant, svcd_vlt_time_fn time, svcd_vlt_value_fn value, void *user,
+                         char *err, size_t errlen)
+{
+    memset(p, 0, sizeof *p);
+    if (svcd_vlt_parse(s, sc, err, errlen)) return -1;
+    p->sc = sc;
+    p->want = want;
+    p->nwant = want ? nwant : 0;
+    p->time = time;
+    p->value = value;
+    p->user = user;
+    p->tokcap = (size_t)sc->st.max_signal_bytes + 64;
+    p->tok = (char *)malloc(p->tokcap);
+    if (!p->tok) {
+        svcd_seterr(err, errlen, "svcd: out of memory");
+        return -1;
+    }
+    return 0;
+}
+
+int svcd_vlt_replay_segments(svcd_store *s, size_t first, size_t count, const uint8_t *want,
+                             size_t nwant, svcd_vlt_time_fn time, svcd_vlt_value_fn value,
+                             void *user, char *err, size_t errlen)
+{
+    svcd_vlt_schema sc;
+    vlt_play p;
+    if (vlt_play_init(&p, s, &sc, want, nwant, time, value, user, err, errlen)) return -1;
+    const size_t nsegs = svcd_store_nsegs(s);
+    int rc = 0;
+    if (first > nsegs || count > nsegs - first) {
+        svcd_seterr(err, errlen, "replay: no such segment");
+        rc = -1;
+    }
+    for (size_t i = first; !rc && i < first + count; ++i) {
+        const void *log;
+        size_t len;
+        svcd_view *v;
+        if (svcd_store_map(s, i, &log, &len, NULL, NULL, &v, err, errlen)) {
+            rc = -1;
+            break;
+        }
+        rc = vlt_play_log(&p, (const unsigned char *)log, len, i, err, errlen);
+        svcd_view_release(v);
+    }
+    free(p.tok);
+    return rc;
+}
+
+int svcd_vlt_replay_tail(svcd_store *s, size_t seg, size_t len, const uint8_t *want,
+                         size_t nwant, svcd_vlt_time_fn time, svcd_vlt_value_fn value,
+                         void *user, char *err, size_t errlen)
+{
+    svcd_vlt_schema sc;
+    vlt_play p;
+    if (vlt_play_init(&p, s, &sc, want, nwant, time, value, user, err, errlen)) return -1;
+    const void *log = NULL;
+    size_t have = 0;
+    svcd_view *v = NULL;
+    int rc = 0;
+    if (seg > svcd_store_nsegs(s)) {
+        svcd_seterr(err, errlen, "replay: no such segment");
+        rc = -1;
+    } else if (seg < svcd_store_nsegs(s)) {
+        /* saved meanwhile */
+        if (svcd_store_map(s, seg, &log, &have, NULL, NULL, &v, err, errlen)) rc = -1;
+    } else {
+        uint64_t seq;
+        const volatile uint64_t *committed;
+        const volatile uint32_t *state;
+        if (svcd_store_map_open(s, &seq, &log, &have, &committed, &state, &v)) {
+            svcd_seterr(err, errlen, "replay: the open segment is gone");
+            v = NULL;
+            rc = 1;
+        } else if (seq != seg || __atomic_load_n((const uint64_t *)committed, __ATOMIC_ACQUIRE) < len) {
+            svcd_seterr(err, errlen, "replay: the open segment is not the one asked for");
+            rc = 1;
+        }
+    }
+    if (!rc && have < len) {
+        svcd_seterr(err, errlen, "replay: the open segment is shorter than asked for");
+        rc = 1;
+    }
+    if (!rc) rc = vlt_play_log(&p, (const unsigned char *)log, len, seg, err, errlen);
+    if (v) svcd_view_release(v);
+    free(p.tok);
+    return rc;
+}

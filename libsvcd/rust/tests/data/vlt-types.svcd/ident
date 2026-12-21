@@ -1,0 +1,11 @@
+run vlt-types@clevo-lx:3824274
+slice 0
+host clevo-lx
+pid 3824274
+dialect verilator
+state done
+start 1797824021
+end 1797824021
+path /tmp/tmp.CJtEsg69jB/st/vlt-types.svcd
+cwd /usr/local/src/surfer-ams/libsvcd
+command /tmp/tmp.CJtEsg69jB/obj-svcd/Vvlt_types /tmp/tmp.CJtEsg69jB/st/vlt-types.vcd

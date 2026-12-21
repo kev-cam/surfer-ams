@@ -37,6 +37,7 @@ pub mod ctl;
 mod diff;
 mod pair;
 mod time;
+mod vlt;
 #[cfg(any(test, feature = "testing"))]
 pub use ctl::testing;
 pub use ctl::{Cause, Control, Reach, RunState, Status, control};
@@ -140,6 +141,7 @@ const KIND_END: c_int = 2;
 const F_ANALOG: u32 = 8;
 
 type TimeFn = extern "C" fn(*mut c_void, u64, c_int);
+type VltTimeFn = extern "C" fn(*mut c_void, u64);
 type ValueFn = extern "C" fn(*mut c_void, u32, *const c_char, usize);
 type NameFn = extern "C" fn(*mut c_void, *const c_char, u32, u32);
 type XTimeFn = extern "C" fn(*mut c_void, *const RawTime, c_int);
@@ -254,6 +256,30 @@ unsafe extern "C" {
         want: *const u8,
         nwant: usize,
         event: EventFn,
+        user: *mut c_void,
+        err: *mut c_char,
+        errlen: usize,
+    ) -> c_int;
+    fn svcd_vlt_replay_segments(
+        s: *mut RawStore,
+        first: usize,
+        count: usize,
+        want: *const u8,
+        nwant: usize,
+        time: VltTimeFn,
+        value: ValueFn,
+        user: *mut c_void,
+        err: *mut c_char,
+        errlen: usize,
+    ) -> c_int;
+    fn svcd_vlt_replay_tail(
+        s: *mut RawStore,
+        seg: usize,
+        len: usize,
+        want: *const u8,
+        nwant: usize,
+        time: VltTimeFn,
+        value: ValueFn,
         user: *mut c_void,
         err: *mut c_char,
         errlen: usize,
@@ -417,6 +443,8 @@ pub enum Record<'a> {
 pub struct Store {
     raw: *mut RawStore,
     path: PathBuf,
+    /// A Verilator store's header and handles, when first needed
+    vlt: std::cell::OnceCell<vlt::View>,
 }
 
 // The C store is only read, and each Store is used by one thread at a time.
@@ -438,7 +466,11 @@ impl Store {
         if raw.is_null() {
             return Err(Error(err_string(&err)));
         }
-        Ok(Self { raw, path })
+        Ok(Self {
+            raw,
+            path,
+            vlt: std::cell::OnceCell::new(),
+        })
     }
 
     /// The segment files the library lists now, and how many of them are
@@ -546,6 +578,9 @@ impl Store {
     /// [`Store::vcd_header`] without a copy of the text (which is the
     /// store's own, there while the store is open)
     fn header(&self) -> Result<(&[u8], u32)> {
+        if let Some(v) = self.vlt_view()? {
+            return Ok((&v.header, v.max_handle()));
+        }
         self.need_nvc()?;
         let mut text: *const c_char = std::ptr::null();
         let mut len = 0usize;
@@ -591,6 +626,10 @@ impl Store {
     /// `max_handle` is the caller's: the largest handle of the store is
     /// [`Store::vcd_header`]'s.
     pub fn var_of_handles(&self, max_handle: u32) -> Result<Vec<Option<u32>>> {
+        // (a Verilator run has no selecting of variables)
+        if self.vlt_view()?.is_some() {
+            return Ok(vec![None; max_handle as usize + 1]);
+        }
         // (the schema's own handles are checked there)
         self.header()?;
         let n = max_handle as usize + 1;
@@ -711,6 +750,10 @@ impl Store {
     /// (exact time, real signals as events).  Not the store format: a
     /// format 2 store can hold records 1.
     pub fn records(&self) -> Result<u32> {
+        // (a Verilator store's dumps are 64-bit times of its $timescale)
+        if self.vlt_view()?.is_some() {
+            return Ok(1);
+        }
         self.need_nvc()?;
         let mut records = 0u32;
         let mut err = [0u8; 512];
@@ -800,6 +843,30 @@ impl Store {
         want: Option<&[bool]>,
         mut f: impl FnMut(Record<'_>),
     ) -> Result<()> {
+        if let Some(v) = self.vlt_view()? {
+            self.check_job(job)?;
+            let (mul, exp) = v.tick;
+            let mut kind = if matches!(job, Job::Sealed(0, _)) {
+                StepKind::First
+            } else {
+                StepKind::Step
+            };
+            let f = std::cell::RefCell::new(&mut f);
+            return self.vlt_replay(
+                v,
+                job,
+                want,
+                &mut |t| {
+                    let t = Time {
+                        count: u128::from(t) * u128::from(mul),
+                        exp,
+                    };
+                    (f.borrow_mut())(Record::Time { t, kind });
+                    kind = StepKind::Step;
+                },
+                &mut |handle, token| (f.borrow_mut())(Record::Value { handle, token }),
+            );
+        }
         self.need_nvc()?;
         self.check_job(job)?;
         struct Ctx<'a> {
@@ -937,6 +1004,9 @@ impl Store {
     /// is stored as binary32.  The unit ("V", "A", ...) is data, free
     /// text; empty if the store has none.
     pub fn analog_vars(&self) -> Result<Vec<(u32, u32, String)>> {
+        if self.vlt_view()?.is_some() {
+            return Ok(Vec::new());
+        }
         self.need_nvc()?;
         extern "C" fn on_var(
             user: *mut c_void,
@@ -984,6 +1054,10 @@ impl Store {
         mut time: impl FnMut(u64),
         mut value: impl FnMut(u32, &[u8]),
     ) -> Result<()> {
+        if let Some(v) = self.vlt_view()? {
+            self.check_job(job)?;
+            return self.vlt_replay(v, job, want, &mut time, &mut value);
+        }
         self.need_nvc()?;
         self.check_job(job)?;
         struct Ctx<'a> {
@@ -1028,13 +1102,111 @@ impl Store {
         Ok(())
     }
 
+    /// The header and handles of a Verilator store (the dialect
+    /// "verilator"), made the first time they are asked for; None for a
+    /// store of another dialect
+    fn vlt_view(&self) -> Result<Option<&vlt::View>> {
+        if let Some(v) = self.vlt.get() {
+            return Ok(Some(v));
+        }
+        if self.dialect() != vlt::DIALECT {
+            return Ok(None);
+        }
+        let v = vlt::View::of(self.raw)?;
+        Ok(Some(self.vlt.get_or_init(|| v)))
+    }
+
+    /// A Verilator store's replay ([`vlt`]): `time(t)` for each dump, in
+    /// the header's `$timescale`, then `value(handle, token)` for each of
+    /// its values that is wanted (`want` by handle)
+    fn vlt_replay(
+        &self,
+        v: &vlt::View,
+        job: Job,
+        want: Option<&[bool]>,
+        time: &mut dyn FnMut(u64),
+        value: &mut dyn FnMut(u32, &[u8]),
+    ) -> Result<()> {
+        struct Ctx<'a> {
+            v: &'a vlt::View,
+            time: &'a mut dyn FnMut(u64),
+            value: &'a mut dyn FnMut(u32, &[u8]),
+            // a panic must not unwind through the C frames (as in
+            // replay_job_records)
+            panic: Option<Box<dyn std::any::Any + Send>>,
+        }
+        extern "C" fn on_time(user: *mut c_void, t: u64) {
+            let ctx = unsafe { &mut *user.cast::<Ctx>() };
+            if ctx.panic.is_some() {
+                return;
+            }
+            let f = &mut ctx.time;
+            if let Err(p) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(t))) {
+                ctx.panic = Some(p);
+            }
+        }
+        extern "C" fn on_value(user: *mut c_void, code: u32, tok: *const c_char, len: usize) {
+            let ctx = unsafe { &mut *user.cast::<Ctx>() };
+            // (a code no $var declares is not in the VCD either)
+            let Some(handle) = ctx.v.handle(code) else {
+                return;
+            };
+            if ctx.panic.is_some() {
+                return;
+            }
+            let token = if len == 0 {
+                &[][..]
+            } else {
+                unsafe { std::slice::from_raw_parts(tok.cast::<u8>(), len) }
+            };
+            let f = &mut ctx.value;
+            if let Err(p) =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(handle, token)))
+            {
+                ctx.panic = Some(p);
+            }
+        }
+        let want_codes = want.map(|w| v.want_codes(w));
+        // (an empty want list is a valid pointer with no codes: times only)
+        let (wp, wn) = match &want_codes {
+            Some(w) => (w.as_ptr(), w.len()),
+            None => (std::ptr::null(), 0),
+        };
+        let mut ctx = Ctx {
+            v,
+            time,
+            value,
+            panic: None,
+        };
+        let user = (&mut ctx as *mut Ctx).cast();
+        let mut err = [0u8; 512];
+        let (ep, el) = (err.as_mut_ptr().cast(), err.len());
+        let rc = unsafe {
+            match job {
+                Job::Sealed(first, count) => svcd_vlt_replay_segments(
+                    self.raw, first, count, wp, wn, on_time, on_value, user, ep, el,
+                ),
+                Job::Tail(seg, len) => svcd_vlt_replay_tail(
+                    self.raw, seg, len, wp, wn, on_time, on_value, user, ep, el,
+                ),
+            }
+        };
+        if let Some(p) = ctx.panic.take() {
+            std::panic::resume_unwind(p);
+        }
+        if rc != 0 {
+            return Err(Error(err_string(&err)));
+        }
+        Ok(())
+    }
+
     fn need_nvc(&self) -> Result<()> {
         let d = self.dialect();
         if d == DIALECT_NVC {
             Ok(())
         } else {
             Err(Error(format!(
-                "{}: dialect '{d}' cannot be read yet (only '{DIALECT_NVC}')",
+                "{}: dialect '{d}': this cannot be read from it (only from '{DIALECT_NVC}')",
                 self.path.display()
             )))
         }

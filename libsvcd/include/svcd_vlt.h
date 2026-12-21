@@ -94,6 +94,42 @@ typedef struct svcd_vlt_counts {
 } svcd_vlt_counts;
 int svcd_vlt_count(svcd_store *s, svcd_vlt_counts *c, char *err, size_t errlen);
 
+/* For readers (Surfer).  The VCD header Verilator printed during open():
+ * the schema's FLUSHED bytes, then its PENDING ones, malloc'ed (free()
+ * it); *next_code is the codes in use (trace codes are 1 .. next_code-1;
+ * a value wider than 32 bits takes one code per 32 bits, the first of
+ * them is the one declared). */
+int svcd_vlt_header(svcd_store *s, char **text, size_t *len, uint32_t *next_code, char *err,
+                    size_t errlen);
+
+/* Replay with values formatted as VCD tokens.  time() for every dump in
+ * order that the VCD keeps a timestamp of (t in the header's $timescale,
+ * as its "#t"): one with values, or the last one before a flush, the
+ * next file or the close -- an empty one the next timestamp overwrites;
+ * a dump at a time not later than the one passed before it in the same
+ * replay is folded into that one.  Then value() for each record of the
+ * dump: handle = the trace code, the token as the VCD line has it
+ * without its identifier ("1", "b0101", "r0.5"; an event is "1").  The records are what Verilator
+ * emitted: changes, and every value at a full dump (the first one, and
+ * after a gap).  A replay needs no keyframe, so segments can be replayed
+ * one by one in parallel (each caller with its own svcd_store) and fed on
+ * in order.  Only codes c with want[c] != 0 (c < nwant) are passed; want
+ * = NULL passes all.  Dumps lost by deferred tracing (a GAP marker)
+ * leave the values as they were until the full dump after it. */
+typedef void (*svcd_vlt_time_fn)(void *user, uint64_t t);
+typedef void (*svcd_vlt_value_fn)(void *user, uint32_t code, const char *tok, size_t len);
+int svcd_vlt_replay_segments(svcd_store *s, size_t first, size_t count, const uint8_t *want,
+                             size_t nwant, svcd_vlt_time_fn time, svcd_vlt_value_fn value,
+                             void *user, char *err, size_t errlen);
+/* The same for segment seg, the one after the last saved (svcd_store_tail):
+ * its first len committed bytes (a writer commits whole dumps).  If the
+ * writer has saved it meanwhile, its saved log is used, to the same
+ * length.  Returns 1 (and err) when the open segment is not there as
+ * asked for: the writer has moved on since the caller looked. */
+int svcd_vlt_replay_tail(svcd_store *s, size_t seg, size_t len, const uint8_t *want,
+                         size_t nwant, svcd_vlt_time_fn time, svcd_vlt_value_fn value,
+                         void *user, char *err, size_t errlen);
+
 #ifdef __cplusplus
 }
 #endif

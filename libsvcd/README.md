@@ -545,6 +545,30 @@ the reading half of this library and gives Surfer what it needs:
   VCD value tokens go into a wellen encoder that builds just those
   signals (`Snapshot::load_signals`).
 
+A Verilator store (dialect `verilator`) opens the same way.  Its schema
+has the header Verilator printed; the crate gives wellen that header
+with each identifier renumbered (each trace code, in the order the header
+first declares it, becomes handle 1, 2, ... with identifier `!`, `"`,
+...: the layout of an nvc store's FST handles), and nothing else in it
+changes.  A trace code is a word of Verilator's value store, so a value
+wider than 32 bits takes several and the codes a header declares have
+gaps; signals Verilator traces under one code share one signal, as in
+its VCD.  `svcd_vlt_replay_segments()` formats each record as the VCD
+line would have it, without the identifier.  The records are what
+Verilator would have printed (changes, and every value at a full dump),
+so a segment needs no keyframe: segments are replayed in parallel, each
+on its own.  A dump's time is passed once a value follows it, or when a
+flush, the next file or the close comes first, which is where the stock
+writer keeps a timestamp (it overwrites one nothing was written after).
+The time table, the values and their repeats are those of the VCD the
+stock runtime writes (`rust/tests/verilator.rs`, fixtures from
+`tests/make-vlt-fixture.sh`: in-process, `--threads 2` with parallel
+trace buffers, and deferred tracing).  Times are the header's
+`$timescale`.  Dumps that deferred tracing lost (a GAP marker) leave the
+values as they were until the full dump after the gap.  The drop-in
+records every traced signal (it has no SELECT), so no row of a Verilator
+store can be switched off from Surfer.
+
 The segments are mapped from the cache of decompressed segments (below),
 so a replay walks memory that is already there.  wellen 0.25 does not
 export `SignalSourceImplementation`, so Surfer's wellen container takes
@@ -1170,10 +1194,17 @@ variables (`scope_add`):
 | FST, whole run | 437 MB | 0.45 s | 0.45 s | 0.55 / 0.55 s | 0.50 / 0.50 s | 0.33-0.38 GB |
 | VCD, 50,000 cycles | 3.7 GB | 4.9 s | 4.0 s | 5.7 / 4.1 s | 4.8 / 4.0 s | 1.03 GB |
 | VCD, whole run | 15.0 GB | 27.2 s (cold) | 16.3 s | 18.3 / 16.9 s | 17.9 / 15.6 s | 2.85 GB |
+| Verilator svcd store, whole run | 937 MB (5.35 GB raw) | - | 1.7 s | - / 2.7 s | - / 2.7 s | 0.75-0.96 GB |
 
 The two read FST alike; surfer-ams reads VCD 10-25% faster with the
-same memory.  Neither reads a Verilator store: Surfer opens only nvc
-stores (`dialect 'verilator' cannot be read yet`).  Viewing one now
-takes `svcd export-vcd` (21.6 s for this run's 15.7 GB VCD, piped) and
-then the VCD's open.  Harness: `measure.py` and `runall.sh` in
-`~/build/svcd-bench/vortex/view` (not in the repository).
+same memory.  Upstream Surfer does not read stores.  surfer-ams reads a
+Verilator store directly since its Verilator reader (Surfer, above; after
+85a90428): the whole run opens in 1.7 s and a row is shown 1.0 s later
+(every segment is decompressed and replayed for it; this store has no
+cache in `/dev/shm`, so every run starts cold), against 16.3 s for the
+VCD and an `svcd export-vcd` of 21.6 s before it.  Its time table and
+`tb.clk` are those of the exported VCD (333,003 steps, 0 .. 1,665,010;
+333,003 changes).  End to end for this run, tracing and opening: FST
+242 s + 0.5 s, VCD 104 s + 16 s, deferred svcd tracing 40 s + 1.7 s.
+Harness: `measure.py` and `runall.sh` in `~/build/svcd-bench/vortex/view`
+(not in the repository).
