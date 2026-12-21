@@ -2,8 +2,43 @@
 
 Status: written 2026-12-06 from the architecture notes of that day. Named
 Super-VCD (`libsvcd`, tool `svcd`, store `<name>.svcd/`), GPL, in this
-repository under `libsvcd/`. Built so far: the library core and the
-Verilator VCD drop-in with byte-exact VCD export (see `libsvcd/README.md`).
+repository under `libsvcd/` (format, tools and results: `libsvcd/README.md`).
+Updated 2026-12-20: phases 1 to 7 are built, phase 8 is under way (see
+`AMS-RF-PLAN.md`), and the decisions below were all settled by what was
+built. What is left is in "Still open".
+
+## Where it stands (2026-12-20)
+
+| # | Phase | State |
+|---|---|---|
+| 0 | Spec and spike | Done (fork-per-segment and saver-process both kept) |
+| 1 | Library core | Done: writer, reader, `svcd` tool, deferred tracing (59206155, 419e6e08) |
+| 2 | nvc writer | Done: `nvc --format=svcd` (nvc f7e18fa02), on the in-line taps (nvc 23458f4c2) |
+| 3 | Surfer reader | Done: Surfer opens stores (f22e5473) |
+| 4 | Index | Done: Valkey or Redis (3fbc391c); `svcd-index` runs the machine's server (eb6934a8); sv2ghdl `regress` records runs and results when `SVCD_INDEX` is set |
+| 5 | Live | Done: following a store (c1b2294f, 70b914e2), mmappable cache (7f9a46c7), control channel with pause, step, run-until and select-what-is-recorded (through 81fb5d1e) |
+| 6 | Verilator | Done: drop-in runtime in libsvcd; preload for stock binaries in ldx (`simulators/verilator/svcd-preload`, ldx 2c502ce, d3aa5b3); benchmarks in `libsvcd/README.md` |
+| 7 | Images | Done 2026-12-15 (c6f61584): see the phase table |
+| 8 | AMS / RF | Under way: PWL, Xyce and VACASK stores (tran, AC, noise, HB), spectra, `svcd diff`, Bode view, FFT |
+
+Later writers: Xyce and VACASK write stores (2026-12-15). iverilog does not.
+
+### Still open
+
+- Per-signal hashes in the segment directories, so the first divergence of
+  two runs is found without decompressing equal data (`svcd diff` replays
+  the segments today).
+- The regression queue in the index (tests of a gate pulled by several
+  hosts): not built.
+- Surfer recording a live link that writes no store (CXXRTL) as its own
+  slice: not built.
+- A reader for the web build: not built (stores are native-only).
+- Verilator: deferred tracing on VeeR-EH1 is slower than VCD because it
+  copies the whole 1.2 MB state per dump (next: copy only the byte ranges
+  the trace reads); on Vortex it does not get faster from 4 to 8 threads
+  (not profiled).
+- A slice that rewinds time (optimistic federation): not supported in
+  version 1, by design.
 
 ## What this is
 
@@ -319,18 +354,14 @@ must be clean. Phase 6: faster than both `--trace-vcd` and `--trace-fst`.
 | Index down or lost | Never the truth; writers continue without it; `reindex` |
 | A slice that rewinds time (optimistic federation) | Not supported in version 1; would need a per-segment epoch |
 
-## Decisions needed
+## Decisions (settled by what was built)
 
-1. Name and home: a new repository (for example `kev-cam/svcd`, checked out
-   in `/usr/local/src`).
-2. Licence. The library is linked into nvc (GPL-3), Surfer (EUPL-1.2),
-   Verilator models and possibly closed simulators. The PolyForm Noncommercial
-   plus `COMMERCIAL.md` scheme of ldx and stat-sim does not combine with GPL
-   code that is distributed.
-3. Redis or Valkey, and how it is installed (package as root, or built from
-   source under `~/.local`). Valkey is BSD; Redis 8 is AGPL or source-available.
-4. `results.db`: keep as the history with the index as the live layer
-   (recommended), or move regression history into the index.
-5. Filesystem inside images: ext4 for live images and squashfs for archives
-   (recommended), which needs `fuse2fs` and `squashfuse` for access without
-   root.
+1. Name and home: `libsvcd` in this repository (surfer-ams), not a
+   repository of its own.
+2. Licence: GPL-3.0-or-later. The Verilator preload for stock binaries lives
+   in ldx, outside the library.
+3. Valkey (Debian's 8.1.1 package unpacked under `~/.local`, no root);
+   Redis works too (RESP2). `svcd-index` starts and checks the server.
+4. `results.db` stays the history and the index the live layer.
+5. Images: ext4 for live images, squashfs for archives, opened without root
+   through `fuse2fs`, `squashfuse` and `qemu-storage-daemon`.
