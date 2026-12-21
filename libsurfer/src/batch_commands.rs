@@ -18,7 +18,10 @@ impl SystemState {
         // we only execute commands while we aren't waiting for background operations to complete
         while self.can_start_batch_command() {
             if let Some(cmd) = self.batch_messages.pop_front() {
-                if matches!(cmd, Message::Exit) {
+                // (a command file's lines come as ExecuteBatchCommand: their
+                // `exit` is parsed only when it is applied, to a Message::Exit
+                // that `update` ignores, so it is recognised here)
+                if is_exit(&cmd) {
                     should_exit = true;
                 }
                 info!("Applying batch command: {cmd:?}");
@@ -190,4 +193,52 @@ pub fn read_command_bytes(bytes: Vec<u8>) -> Vec<String> {
         .ok()
         .map(|file_content| file_content.lines().map(str::to_string).collect())
         .unwrap_or_default()
+}
+
+/// A batch message that ends the batch with an exit: `Message::Exit`, or a
+/// command file's `exit`
+fn is_exit(cmd: &Message) -> bool {
+    match cmd {
+        Message::Exit => true,
+        Message::ExecuteBatchCommand { command, .. } => command.trim() == "exit",
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod exit_tests {
+    use super::*;
+    use crate::StartupParams;
+
+    /// `exit` in a command file (or after `-c`) exits once the commands
+    /// before it are done: an Exit goes to the UI, which closes the window
+    #[test]
+    fn a_command_files_exit_exits() {
+        let mut state = SystemState::new_default_config()
+            .unwrap()
+            .with_params(StartupParams::default());
+        // (what -c FILE adds: lines of the file, each an ExecuteBatchCommand)
+        state.add_batch_commands(["toggle_menu".to_string(), " exit ".to_string()]);
+        assert!(matches!(
+            state.batch_messages.back(),
+            Some(Message::ExecuteBatchCommand { .. })
+        ));
+        state.handle_batch_commands();
+        let sent: Vec<Message> = state.channels.msg_receiver.try_iter().collect();
+        assert!(
+            sent.iter().any(|m| matches!(m, Message::Exit)),
+            "no Exit sent: {sent:?}"
+        );
+    }
+
+    #[test]
+    fn other_commands_do_not_exit() {
+        let mut state = SystemState::new_default_config()
+            .unwrap()
+            .with_params(StartupParams::default());
+        state.add_batch_commands(["toggle_menu".to_string(), "exit_fullscreen".to_string()]);
+        state.handle_batch_commands();
+        let sent: Vec<Message> = state.channels.msg_receiver.try_iter().collect();
+        assert!(!sent.iter().any(|m| matches!(m, Message::Exit)), "{sent:?}");
+    }
 }
