@@ -589,8 +589,13 @@ keyframe, each page aligned, so a reader maps it and uses it in place
   and the file stays as the segment's cached copy.  Nothing is copied.
 - A reader that finds a segment missing decompresses it into a new cache
   file and maps that.  A store written without a cache gets a reader's
-  own.  Readers that cannot write the cache (another user's) read into
-  memory.
+  own, and so does one whose writer's cache directory is gone (a reboot,
+  a clean-up of `/dev/shm`): it is made again, with the writer's nonce.
+  Readers that cannot write the cache (another user's) read into
+  memory.  The first reader of a big store pays for the filling: a
+  process looks over the whole cache for eviction at most once a second
+  (sooner when what it has made since nears the limit), so filling costs
+  the writes to tmpfs, not a look at every file per segment.
 - The newest segments are the ones a running simulation has just
   written; they stay until the cache is full.  Then the least recently
   mapped saved segments are unlinked (`SVCD_CACHE`, default a quarter of
@@ -1194,15 +1199,20 @@ variables (`scope_add`):
 | FST, whole run | 437 MB | 0.45 s | 0.45 s | 0.55 / 0.55 s | 0.50 / 0.50 s | 0.33-0.38 GB |
 | VCD, 50,000 cycles | 3.7 GB | 4.9 s | 4.0 s | 5.7 / 4.1 s | 4.8 / 4.0 s | 1.03 GB |
 | VCD, whole run | 15.0 GB | 27.2 s (cold) | 16.3 s | 18.3 / 16.9 s | 17.9 / 15.6 s | 2.85 GB |
-| Verilator svcd store, whole run | 937 MB (5.35 GB raw) | - | 1.7 s | - / 2.7 s | - / 2.7 s | 0.75-0.96 GB |
+| Verilator svcd store, whole run, no cache | 937 MB (5.35 GB raw) | - | 1.7 s | - / 2.7 s | - / 2.7 s | 0.75-0.96 GB |
+| ... cache in `/dev/shm` filled (2026-12-21) | + 5.1 GB tmpfs | - | 1.2-1.3 s | - / 1.8-1.9 s | - / 1.8 s | 0.75-0.97 GB |
 
 The two read FST alike; surfer-ams reads VCD 10-25% faster with the
 same memory.  Upstream Surfer does not read stores.  surfer-ams reads a
 Verilator store directly since its Verilator reader (Surfer, above; after
 85a90428): the whole run opens in 1.7 s and a row is shown 1.0 s later
-(every segment is decompressed and replayed for it; this store has no
-cache in `/dev/shm`, so every run starts cold), against 16.3 s for the
-VCD and an `svcd export-vcd` of 21.6 s before it.  Its time table and
+(every segment is decompressed and replayed for it).  These first runs
+had no cache in `/dev/shm`: the writer's cache directory had been
+removed, and readers did not make it again until 2026-12-21.  Now the
+first open fills it (4.5-5.9 s, against 1.9 s without a cache on the
+same day) and the runs after it open in 1.2-1.3 s and show a row 0.6 s
+later.  Either way against 16.3 s for the VCD and an `svcd export-vcd`
+of 21.6 s before it.  Its time table and
 `tb.clk` are those of the exported VCD (333,003 steps, 0 .. 1,665,010;
 333,003 changes).  End to end for this run, tracing and opening: FST
 242 s + 0.5 s, VCD 104 s + 16 s, deferred svcd tracing 40 s + 1.7 s.

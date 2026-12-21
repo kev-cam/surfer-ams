@@ -54,6 +54,14 @@ check "rerun: only the new run's files" 3 "$(nraw "$(cdir "$W/a.svcd")")"
 cp "$W/stale.raw" "$(cdir "$W/a.svcd")/000002.raw"
 check "rerun: a stale file is decompressed over" "2 1 0" "$(stats "$W/a.svcd")"
 
+# The writer's cache directory gone (a reboot, a clean-up of /dev/shm):
+# readers make it again and keep the cache in it
+rm -rf "$(cdir "$W/a.svcd")"
+check "cache dir gone: decompressed into a new one" "0 3 0" "$(stats "$W/a.svcd")"
+check "cache dir gone: then all from it" "3 0 0" "$(stats "$W/a.svcd")"
+check "cache dir gone: it names the store" "$W/a.svcd" "$(cat "$(cdir "$W/a.svcd")/store" 2>/dev/null)"
+check "cache dir gone: a rerun's files are its own" 2 "$("$W/index_writer" "$W/a.svcd" 2 && nraw "$(cdir "$W/a.svcd")")"
+
 # Without a cache the store has none; readers keep their own
 SVCD_CACHE=0 "$W/index_writer" "$W/b.svcd" 4 || exit 1
 check "SVCD_CACHE=0: no cache file" no "$([ -e "$W/b.svcd/cache" ] && echo yes || echo no)"

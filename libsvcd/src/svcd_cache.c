@@ -13,6 +13,8 @@
  * quarter of RAM, over all of a user's stores) the least recently mapped
  * DONE files are unlinked; a reader that has one mapped keeps it until it
  * lets go.  Files of a writer that died (OPEN or SAVING, pid gone) go too.
+ * (A process looks at the whole cache at most once a second, sooner when
+ * what it has made since nears the limit.)
  * Nothing here is ever the only copy except a FAILED segment, which stays.
  *
  * The store names its cache in a file `cache`: "DIR NONCE".  The nonce is
@@ -300,6 +302,13 @@ int svcd_cache_reader_open(svcd_cache *c, int store_dirfd, const char *store_dir
         return c->dirfd < 0 ? -1 : 0;
     }
     c->dirfd = open(c->dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (c->dirfd < 0 && errno == ENOENT)
+        /* The writer's cache directory is gone (a reboot, a clean-up of
+         * /dev/shm, an rm), and every file the writer left in it: readers
+         * keep the cache again where they would for this store (under
+         * their own root), with the writer's nonce, which a later run of
+         * the writer replaces */
+        c->dirfd = svcd_cache_mkdirs_owned(store_dir, c->dir, sizeof c->dir, NULL, 0);
     return c->dirfd < 0 ? -1 : 0;
 }
 
@@ -361,7 +370,23 @@ static int svcd_cache_evictable(int dirfd, const char *name, const struct stat *
 void svcd_cache_evict(svcd_cache *c, uint64_t need)
 {
     char root[PATH_MAX];
-    if (c->dirfd < 0 || svcd_cache_root(root, sizeof root)) return;
+    if (c->dirfd < 0) return;
+    /* A full pass reads every file of every store's cache: once per
+     * segment that is quadratic in the segments a reader fills (5,645 of
+     * them: 16 million stats).  Between passes, at most a second apart,
+     * the bytes this process makes are counted on what the last pass
+     * found; a pass comes sooner when that is near the limit (the last
+     * eighth is left for what other processes make meanwhile). */
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    uint64_t now = (uint64_t)ts.tv_sec * 1000000000u + (uint64_t)ts.tv_nsec + 1;
+    uint64_t at = __atomic_load_n(&c->pass_ns, __ATOMIC_ACQUIRE);
+    if (at && now - at < 1000000000u) {
+        uint64_t added = __atomic_add_fetch(&c->pass_added, need, __ATOMIC_RELAXED);
+        uint64_t held = __atomic_load_n(&c->pass_total, __ATOMIC_RELAXED);
+        if (held + added <= c->limit - c->limit / 8) return;
+    }
+    if (svcd_cache_root(root, sizeof root)) return;
     int rfd = open(root, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (rfd < 0) return;
     DIR *rd = fdopendir(rfd);
@@ -454,6 +479,9 @@ void svcd_cache_evict(svcd_cache *c, uint64_t need)
             if (unlinkat(x->dirfd, x->name, 0) == 0) total -= x->bytes;
         }
     }
+    __atomic_store_n(&c->pass_total, total, __ATOMIC_RELAXED);
+    __atomic_store_n(&c->pass_added, need, __ATOMIC_RELAXED);
+    __atomic_store_n(&c->pass_ns, now, __ATOMIC_RELEASE);
     for (size_t i = 0; i < ndirs; ++i) close(dirs[i]);
     free(dirs);
     free(ents);

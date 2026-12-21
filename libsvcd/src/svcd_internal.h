@@ -152,6 +152,11 @@ typedef struct svcd_cache {
     char dir[3800];
     uint64_t nonce;
     uint64_t limit;
+    /* The last full eviction pass of this process (svcd_cache_evict): the
+     * bytes in the cache after it, the bytes made since, and when it was
+     * (CLOCK_MONOTONIC ns; 0: none yet).  Atomic: a reader's threads share
+     * the cache. */
+    uint64_t pass_total, pass_added, pass_ns;
 } svcd_cache;
 
 uint64_t svcd_cache_limit(void);
