@@ -1155,3 +1155,25 @@ environment, and the generated Vsim.mk overrides that, so both builds got
 the drop-in.  The bench now passes it on the make command line and checks
 each binary for the drop-in.  The true stock numbers are close to the old
 ones (227.1 s and 104.2 s).
+
+Opening the traces in Surfer (2026-12-20): Vortex sane, saxpy, 4 threads,
+in upstream Surfer (55124fa8) and surfer-ams (a7114921), release builds on
+Xvfb.  Time from start until Surfer applies the command file's last line
+(batch commands wait for the loads before them), best of 2 (the full VCD:
+1 run); memory is the peak anonymous RSS (wellen maps the VCD, so the
+total RSS also holds up to the file's size in page cache, which the
+kernel can drop).  "+ clk" adds `tb.clk`, "+ scope" a scope of 212
+variables (`scope_add`):
+
+| trace | size | upstream open | surfer-ams open | + clk | + scope | memory |
+|---|---|---|---|---|---|---|
+| FST, whole run | 437 MB | 0.45 s | 0.45 s | 0.55 / 0.55 s | 0.50 / 0.50 s | 0.33-0.38 GB |
+| VCD, 50,000 cycles | 3.7 GB | 4.9 s | 4.0 s | 5.7 / 4.1 s | 4.8 / 4.0 s | 1.03 GB |
+| VCD, whole run | 15.0 GB | 27.2 s (cold) | 16.3 s | 18.3 / 16.9 s | 17.9 / 15.6 s | 2.85 GB |
+
+The two read FST alike; surfer-ams reads VCD 10-25% faster with the
+same memory.  Neither reads a Verilator store: Surfer opens only nvc
+stores (`dialect 'verilator' cannot be read yet`).  Viewing one now
+takes `svcd export-vcd` (21.6 s for this run's 15.7 GB VCD, piped) and
+then the VCD's open.  Harness: `measure.py` and `runall.sh` in
+`~/build/svcd-bench/vortex/view` (not in the repository).
