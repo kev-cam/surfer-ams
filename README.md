@@ -14,6 +14,11 @@ A waveform viewer with a focus on a snappy usable interface, and extensibility.
 There are automatically generated [source documentation](https://docs.surfer-project.org/surfer/)
 and an extremely early version of [user documentation](https://docs.surfer-project.org/book/).
 
+This fork, surfer-ams, also opens Super-VCD stores (`run.svcd/`), written by Verilator, nvc,
+Xyce and VACASK or imported from any SPICE raw file, and can follow a simulation while it
+runs. See [Super-VCD stores](docs/svcd.md) for how to get a store from each simulator, open
+it, and compare two runs.
+
 ## Development Discussion
 
 Contributions are more than welcome! The easiest way is to just create an issue
